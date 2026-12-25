@@ -107,6 +107,8 @@ pub struct ImportSessionsModalState {
     pub import_origin_thread_id: Option<String>,
     /// Full local/remote/blank target identity + batch sequence captured at submit (`P2-04`).
     pub import_origin_target: Option<ImportOriginTarget>,
+    /// Authoritative dispatch sequence of the currently locked import batch (`G05`).
+    pub active_import_batch_seq: Option<u64>,
     /// Last terminal import failure sequence already consumed by this modal (`P1-13`).
     pub last_consumed_terminal_failure_seq: u64,
     /// Last uncertain-outcome import sequence already consumed by this modal (`B05`).
@@ -221,6 +223,7 @@ impl ImportSessionsModalState {
         self.last_import_summary = None;
         self.import_origin_thread_id = None;
         self.import_origin_target = None;
+        self.active_import_batch_seq = None;
         self.selected_keys.clear();
         self.engine_filter = None;
         self.query.clear();
@@ -237,6 +240,7 @@ impl ImportSessionsModalState {
         self.is_composing = false;
         self.import_origin_thread_id = None;
         self.import_origin_target = None;
+        self.active_import_batch_seq = None;
     }
 
     /// Clears import lock and origin snapshot upon terminal failure (disconnect / cancel / error).
@@ -244,6 +248,7 @@ impl ImportSessionsModalState {
         self.importing = false;
         self.import_origin_thread_id = None;
         self.import_origin_target = None;
+        self.active_import_batch_seq = None;
         self.error_message = Some(reason);
     }
 
@@ -287,6 +292,7 @@ impl ImportSessionsModalState {
     /// `already_imported = true`, clearing their selection keys, and surfacing errors/receipts.
     pub fn apply_import_outcome(&mut self, outcome: &LocalSessionImportOutcome) {
         self.importing = false;
+        self.active_import_batch_seq = None;
         self.apply_late_import_outcome_non_settling(outcome);
     }
 
@@ -516,6 +522,7 @@ pub fn submit_import_selected_sessions(cx: &FeatureCtx, state: &CommandsFeatureS
             ImportDispatchOutcome::Accepted | ImportDispatchOutcome::QueuedBackpressure => {
                 let mut imp = state.import_sessions.borrow_mut();
                 imp.importing = true;
+                imp.active_import_batch_seq = Some(r.seq);
                 imp.import_origin_thread_id = origin_tid;
                 imp.import_origin_target = Some(ImportOriginTarget {
                     batch_seq: r.seq,
@@ -545,10 +552,12 @@ pub fn submit_import_selected_sessions(cx: &FeatureCtx, state: &CommandsFeatureS
         None => {
             // Mock `cx.emit` path without `bridge::dispatch`: keep historical fallback behavior.
             let mut imp = state.import_sessions.borrow_mut();
+            let fallback_seq = origin_target.batch_seq;
             imp.import_origin_thread_id = origin_tid;
             imp.import_origin_target = Some(origin_target);
             if cx.store.core.is_some() {
                 imp.importing = true;
+                imp.active_import_batch_seq = Some(fallback_seq);
             }
         }
     }
@@ -563,9 +572,8 @@ pub fn withdraw_queued_import_from_modal(cx: &FeatureCtx, state: &CommandsFeatur
         if !imp.importing {
             return false;
         }
-        imp.import_origin_target
-            .as_ref()
-            .map(|o| o.batch_seq)
+        imp.active_import_batch_seq
+            .or_else(|| imp.import_origin_target.as_ref().map(|o| o.batch_seq))
             .or_else(|| {
                 cx.store
                     .transient

@@ -57,6 +57,26 @@ use crate::store::{ActivePageRequest, DirtyFlags, PageDirection, RowKey, UiStore
 use crate::theme::{FontConfig, NshTheme, ToastTone, UiPreferences};
 use crate::window::Backdrop;
 
+struct LocalPrefsTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: crate::theme::UiPreferences,
+}
+
+impl LocalPrefsTestGuard {
+    fn acquire() -> Self {
+        let lock = crate::theme::preferences::test_preferences_lock();
+        let saved = crate::theme::current_ui_preferences();
+        crate::theme::preferences::reset_test_ui_preferences(crate::theme::UiPreferences::default());
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for LocalPrefsTestGuard {
+    fn drop(&mut self) {
+        crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+    }
+}
+
 use super::annotations::{
     AnnotationPopoverState, DisplayProjection, MAX_SOURCEMAP_RESYNC_ATTEMPTS, PRIORITY_DRAFT,
     PRIORITY_FOCUSED, PRIORITY_SEARCH, PRIORITY_SUBMITTED, build_item_range_highlights,
@@ -4955,6 +4975,7 @@ fn wo213j_d13_prompt_rail_exits_loading_on_sync_disconnect_and_async_page_failur
 
 #[test]
 fn wo213l_e03_and_f07_real_207_208_210_pump_isolated_late_error_and_late_reply() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use crate::contracts::{DraftSubmitSource, SendDraftPayload};
     use crate::features::composer::preflight::{ComposerSubmitDecision, submit_with_preflight};
     use crate::features::composer::state::runtime_for_store as composer_runtime_for_store;
@@ -5418,5 +5439,324 @@ fn wo213l_e03_and_f07_real_207_208_210_pump_isolated_late_error_and_late_reply()
     assert_eq!(
         remote_send_count, 1,
         "208 must relay SendRemoteAnnotatedPrompt EXACTLY once after real P_new lands"
+    );
+}
+
+#[test]
+fn g02_same_batch_isolated_error_before_partial_page_keeps_207_208_210_rail_continuation() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
+    use crate::contracts::{DraftSubmitSource, SendDraftPayload};
+    use crate::features::composer::preflight::{ComposerSubmitDecision, submit_with_preflight};
+    use crate::features::composer::state::runtime_for_store as composer_runtime_for_store;
+    use workbench_core::command::{SendDisposition, SequencedEvent};
+    use workbench_core::control::SubscriberFrame;
+    use workbench_core::model::ThinkingLevel;
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let remote_summary = RemoteThreadSummary {
+        host_id: "peer-g02".to_owned(),
+        shared_workspace_id: "sw-g02".to_owned(),
+        thread_id: "thr-g02".to_owned(),
+        title: "Remote G02".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1_700_000_000_000,
+        total_transcript_items: 40,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    let make_remote_tail = || TranscriptPage {
+        thread_id: "thr-g02".to_owned(),
+        items: vec![SequencedTranscriptItem {
+            item_seq: 40,
+            item: TranscriptItem::assistant("r-40", "远端最新尾页", "10:00", false),
+        }],
+        earliest_seq: Some(40),
+        latest_seq: Some(40),
+        total_items: 40,
+        has_more: true,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+
+    let mut model = WorkbenchStore::empty_state();
+    model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-g02".to_owned(),
+        "Peer G02".to_owned(),
+        remote_summary.clone(),
+        make_remote_tail(),
+        1,
+    ));
+    let remote_draft_key = WorkbenchStore::remote_draft_key("peer-g02", "thr-g02");
+    let ann = DraftAnnotation::new(
+        "ann-g02",
+        "m-15",
+        0.."深层目标正文".len(),
+        "深层目标正文",
+        "核对",
+    );
+    let _ = model.upsert_draft_annotation(Some(&remote_draft_key), ann.clone());
+    let draft_version = model.draft_version_for(Some(&remote_draft_key));
+
+    // Mount REAL 207 + 208 + 210 + PromptRail + PumpDriver!
+    let cx = make_real_dispatch_ctx(model);
+    crate::features::composer::install(&cx);
+    let ui = Rc::clone(&cx.store);
+    let extras_ctrl = ensure_controller(&ui);
+    let transcript_ctrl = crate::features::transcript::stream::ensure_controller(&cx);
+    let composer_rt = composer_runtime_for_store(&ui);
+
+    let sent_cmds: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let cmds_c = Rc::clone(&sent_cmds);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            cmds_c.borrow_mut().push(cmd);
+            Ok(SendDisposition::Queued)
+        }));
+    }
+
+    let revalidate_notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let rn_c = Rc::clone(&revalidate_notices);
+    cx.register_preflight_revalidate_listener("test_g02_observer", move |_, n| {
+        rn_c.borrow_mut().push(n.clone());
+    });
+
+    // 1. Organically create abandoned_remote_count("peer-g02", "thr-g02") == 1.
+    cx.dispatch(UiIntent::DispatchCore(Box::new(
+        UiCommand::LoadRemoteTranscriptPage {
+            host_id: "peer-g02".to_owned(),
+            shared_workspace_id: Some("sw-g02".to_owned()),
+            thread_id: "thr-g02".to_owned(),
+            before_seq: Some(50),
+            after_seq: None,
+            limit: 50,
+        },
+    )));
+    cx.dispatch(UiIntent::DispatchCore(Box::new(
+        UiCommand::CloseRemoteThread,
+    )));
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .abandoned_remote_count("peer-g02", "thr-g02"),
+        1
+    );
+    ui.model.borrow_mut().active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-g02".to_owned(),
+        "Peer G02".to_owned(),
+        remote_summary,
+        make_remote_tail(),
+        2,
+    ));
+    sent_cmds.borrow_mut().clear();
+
+    // 2. Arm 208+210 preflight (`P1(before=40)` in flight), 207 tool reveal (`tool-15`), and
+    //    210 PromptRail `LoadingTarget` (`u-15`).
+    let payload = SendDraftPayload {
+        workspace_id: "sw-g02".to_owned(),
+        thread_id: Some("thr-g02".to_owned()),
+        remote_host_id: Some("peer-g02".to_owned()),
+        remote_shared_workspace_id: Some("sw-g02".to_owned()),
+        content: "请检查深层目标正文".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: Some("gpt-5.3-codex".to_owned()),
+        thinking_level: Some(ThinkingLevel::High),
+        references: Vec::new(),
+        annotations: vec![ann],
+        images: Vec::new(),
+        files: Vec::new(),
+        request_next_prompts: false,
+        draft_key: remote_draft_key,
+        draft_version,
+        submit_source: DraftSubmitSource::Direct,
+    };
+    let submit_req_id = match submit_with_preflight(&ui, &composer_rt, payload, None) {
+        ComposerSubmitDecision::AwaitingPage { request_id, .. } => request_id,
+        other => panic!("expected AwaitingPage from 208+210 preflight, got {other:?}"),
+    };
+    assert_eq!(
+        extras_ctrl.pending_preflights.borrow()[0].pages_loaded,
+        1,
+        "G02: initial P1(before=40) dispatch initializes pages_loaded == 1"
+    );
+    let unloaded_anchor = ThreadPromptAnchor {
+        item_seq: 15,
+        item_id: "u-15".to_owned(),
+        turn_index: 1,
+        prompt_preview: "深层远端提问".to_owned(),
+        reply_preview: None,
+        timestamp: "09:15".to_owned(),
+    };
+    let rail_host = PromptRailHostContext {
+        viewport_width: 1440.0,
+        main_width: 960.0,
+        scroll_to_anchor: Rc::new(|_, _| {}),
+    };
+    assert!(dispatch_prompt_anchor_jump(
+        &cx,
+        &extras_ctrl,
+        &rail_host,
+        CardTargetContext::remote("peer-g02", Some("sw-g02".to_owned()), "thr-g02"),
+        &unloaded_anchor,
+        false,
+    ));
+    assert!(transcript_ctrl.handle_jump_tool_item(&cx, &ui, Some("thr-g02|tool-15")));
+    sent_cmds.borrow_mut().clear();
+
+    // 3. SINGLE `drv.process_frames` batch: `[Old Error, P1(20..=39, has_more=true)]`!
+    //    Old error is isolated at reduce-time (NO NotifyObservers), P1 lands and triggers
+    //    continuation `P2(before=20)` without killing 207/208/210/Rail!
+    let mut drv = crate::bridge::pump::PumpDriver::new();
+    let batch1 = drv.process_frames(
+        &ui,
+        vec![
+            SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::Error {
+                    operation: "LoadRemoteTranscriptPage(peer-g02/thr-g02)".to_owned(),
+                    message: "old abandoned error".to_owned(),
+                },
+            }),
+            SubscriberFrame::Event(SequencedEvent {
+                seq: 2,
+                event: CoreEvent::RemoteThreadResynced {
+                    host_id: "peer-g02".to_owned(),
+                    thread_id: "thr-g02".to_owned(),
+                    items: (20..=39)
+                        .map(|s| SequencedTranscriptItem {
+                            item_seq: s,
+                            item: TranscriptItem::assistant(
+                                format!("r-{s}"),
+                                format!("中段历史 {s}"),
+                                "09:30",
+                                false,
+                            ),
+                        })
+                        .collect(),
+                    latest_seq: Some(40),
+                    thread: None,
+                    pending_interactions: Vec::new(),
+                    reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+                },
+            }),
+        ],
+        1,
+    );
+    // Execute any outcome commands via real pump exit (must NOT include duplicate P1 confirm!).
+    for cmd in batch1.commands {
+        let _ = crate::bridge::dispatch::dispatch_core_command(&ui, cmd);
+    }
+
+    assert!(
+        revalidate_notices.borrow().is_empty(),
+        "G02: isolated same-batch error MUST NOT emit failure PreflightRevalidateNotice"
+    );
+    assert_eq!(
+        extras_ctrl.pending_preflights.borrow().len(),
+        1,
+        "G02: 210 pending preflight must survive same-batch isolated error + partial P1"
+    );
+    assert_eq!(
+        extras_ctrl.pending_preflights.borrow()[0].pages_loaded,
+        2,
+        "G02: 210 pagination budget must advance EXACTLY once on P1 (1 -> 2)"
+    );
+    assert!(
+        transcript_ctrl.active_reveal.borrow().is_some(),
+        "G02: 207 tool reveal must NOT be cancelled by same-batch isolated error"
+    );
+    assert_eq!(
+        extras_ctrl
+            .prompt_rail
+            .borrow()
+            .pending_jump_item_id
+            .as_deref(),
+        Some("u-15"),
+        "G02: PromptRail LoadingTarget must remain active until P2 lands"
+    );
+    let p2_page_cmds: Vec<Option<i64>> = sent_cmds
+        .borrow()
+        .iter()
+        .filter_map(|c| match c {
+            UiCommand::LoadRemoteTranscriptPage { before_seq, .. } => Some(*before_seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        p2_page_cmds,
+        vec![Some(20)],
+        "G01+G02: only continuation P2(before=20) may be sent (zero duplicate P1 confirm read)"
+    );
+
+    // 4. Deliver P2(10..=19) containing `tool-15`, `m-15`, `u-15` -> 210 revalidates ONCE,
+    //    208 sends ONCE, 207 & PromptRail settle cleanly!
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 3,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-g02".to_owned(),
+                thread_id: "thr-g02".to_owned(),
+                items: vec![
+                    SequencedTranscriptItem {
+                        item_seq: 10,
+                        item: TranscriptItem::assistant("r-10", "更早正文", "09:10", false),
+                    },
+                    SequencedTranscriptItem {
+                        item_seq: 14,
+                        item: TranscriptItem::assistant("tool-15", "工具目标", "09:14", false),
+                    },
+                    SequencedTranscriptItem {
+                        item_seq: 15,
+                        item: TranscriptItem::assistant("m-15", "深层目标正文", "09:15", false),
+                    },
+                    SequencedTranscriptItem {
+                        item_seq: 16,
+                        item: TranscriptItem::user("u-15", "深层远端提问", "09:15"),
+                    },
+                    SequencedTranscriptItem {
+                        item_seq: 19,
+                        item: TranscriptItem::assistant("r-19", "邻接正文", "09:19", false),
+                    },
+                ],
+                latest_seq: Some(40),
+                thread: None,
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: false },
+            },
+        })],
+        2,
+    );
+    assert_eq!(
+        revalidate_notices.borrow().len(),
+        1,
+        "G02: 210 must revalidate EXACTLY once when P2 lands"
+    );
+    assert_eq!(revalidate_notices.borrow()[0].request_id, submit_req_id);
+    assert!(extras_ctrl.pending_preflights.borrow().is_empty());
+    assert!(transcript_ctrl.pagination.borrow().pending_older.is_none());
+    assert!(
+        extras_ctrl
+            .prompt_rail
+            .borrow()
+            .pending_jump_item_id
+            .is_none()
+    );
+    let remote_send_count = sent_cmds
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, UiCommand::SendRemoteAnnotatedPrompt { .. }))
+        .count();
+    assert_eq!(
+        remote_send_count, 1,
+        "G02: 208 must dispatch SendRemoteAnnotatedPrompt EXACTLY once"
     );
 }

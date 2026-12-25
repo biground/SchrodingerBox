@@ -500,6 +500,38 @@ impl PageCoordinatorState {
         self.invalidated_generations.remove(&key);
     }
 
+    /// Records an explicitly invalidated local page generation while enforcing a strict 256-entry
+    /// cap by evicting the oldest generation for the same `(consumer, direction)` first (`H10`).
+    pub fn record_invalidated_generation(
+        &mut self,
+        consumer: PageConsumer,
+        direction: PageDirection,
+        generation: u64,
+    ) {
+        const MAX_INVALIDATED_GENERATIONS: usize = 256;
+        self.invalidated_generations
+            .insert((consumer, direction, generation));
+        while self.invalidated_generations.len() > MAX_INVALIDATED_GENERATIONS {
+            let victim = self
+                .invalidated_generations
+                .iter()
+                .filter(|(c, d, _)| *c == consumer && *d == direction)
+                .min_by_key(|(_, _, g)| *g)
+                .copied()
+                .or_else(|| {
+                    self.invalidated_generations
+                        .iter()
+                        .min_by_key(|(_, _, g)| *g)
+                        .copied()
+                });
+            if let Some(key) = victim {
+                self.invalidated_generations.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn request_matches_scope(&self, req: &ActivePageRequest, current_scope: Option<&str>) -> bool {
         if req.host_id.is_some() {
             return true;
@@ -544,8 +576,8 @@ impl PageCoordinatorState {
         if let Some(req) = in_flight_slot.as_ref()
             && scope_mismatches(&self.request_workspace_scopes, req)
         {
-            self.invalidated_generations
-                .insert((req.consumer, req.direction, req.generation));
+            let (c, d, g) = (req.consumer, req.direction, req.generation);
+            self.record_invalidated_generation(c, d, g);
         }
 
         let pending_mismatch = match direction {
@@ -674,6 +706,21 @@ impl PageCoordinatorState {
             for key in inactive.into_iter().take(excess) {
                 self.abandoned_remote_in_flight_counts.remove(&key);
             }
+            if self.abandoned_remote_in_flight_counts.len() > MAX_REMOTE_AUX_TARGET_KEYS {
+                let mut all_keys: Vec<(String, String)> = self
+                    .abandoned_remote_in_flight_counts
+                    .keys()
+                    .cloned()
+                    .collect();
+                all_keys.sort();
+                let rem_excess = self
+                    .abandoned_remote_in_flight_counts
+                    .len()
+                    .saturating_sub(MAX_REMOTE_AUX_TARGET_KEYS);
+                for key in all_keys.into_iter().take(rem_excess) {
+                    self.abandoned_remote_in_flight_counts.remove(&key);
+                }
+            }
         }
         if self.remote_duplicate_twin_counts.len() > MAX_REMOTE_AUX_TARGET_KEYS {
             let mut inactive: Vec<(String, String)> = self
@@ -694,6 +741,18 @@ impl PageCoordinatorState {
                 .saturating_sub(MAX_REMOTE_AUX_TARGET_KEYS);
             for key in inactive.into_iter().take(excess) {
                 self.remote_duplicate_twin_counts.remove(&key);
+            }
+            if self.remote_duplicate_twin_counts.len() > MAX_REMOTE_AUX_TARGET_KEYS {
+                let mut all_keys: Vec<(String, String)> =
+                    self.remote_duplicate_twin_counts.keys().cloned().collect();
+                all_keys.sort();
+                let rem_excess = self
+                    .remote_duplicate_twin_counts
+                    .len()
+                    .saturating_sub(MAX_REMOTE_AUX_TARGET_KEYS);
+                for key in all_keys.into_iter().take(rem_excess) {
+                    self.remote_duplicate_twin_counts.remove(&key);
+                }
             }
         }
     }
@@ -766,6 +825,47 @@ impl PageCoordinatorState {
                 req.direction,
                 req.generation,
             ))
+        })
+    }
+
+    /// Returns `true` strictly when `(host_id, thread_id, direction, generation)` is still in
+    /// `remote_pending_dispatch_pages` awaiting disambiguation confirmation dispatch (`G01`).
+    pub fn has_remote_disambiguating_pending(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        direction: PageDirection,
+        generation: u64,
+    ) -> bool {
+        let key = (
+            host_id.to_owned(),
+            thread_id.to_owned(),
+            direction,
+            generation,
+        );
+        self.remote_disambiguating_pending_gens.contains(&key)
+            && self.remote_pending_dispatch_pages.iter().any(|(r, _)| {
+                r.host_id.as_deref() == Some(host_id)
+                    && r.thread_id == thread_id
+                    && r.direction == direction
+                    && r.generation == generation
+            })
+    }
+
+    /// Returns `true` strictly when a matching `(host_id, thread_id, direction, cursor_seq)` slot
+    /// is still present in `remote_pending_dispatch_pages` (`G01`).
+    pub fn has_remote_pending_slot(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        direction: PageDirection,
+        cursor_seq: i64,
+    ) -> bool {
+        self.remote_pending_dispatch_pages.iter().any(|(req, _)| {
+            req.host_id.as_deref() == Some(host_id)
+                && req.thread_id == thread_id
+                && req.direction == direction
+                && req.cursor_seq == cursor_seq
         })
     }
 
@@ -2507,6 +2607,26 @@ pub struct TransientPayloads {
     /// Matched `(ticket, covered_thread_ids)` handed from `PumpDriver::recovery` to `reduce()`
     /// for the current `PinnedThreadsHydrated` frame (`E04`).
     pub current_frame_matched_hydrate_permit: Option<(u64, BTreeSet<String>)>,
+    /// True when the current `AwaitingPinnedHydration` frame only partially covered the expected
+    /// recovery hydration set so `reducer` preserves `pending_initial_hydration` and borrows
+    /// (without consuming) `pending_lag_hydrate_reconcile_ticket` (`G03`).
+    pub current_frame_partial_recovery_hydrate: bool,
+    /// Remaining expected recovery thread IDs confirmed absent/archived by the completing
+    /// `AwaitingPinnedHydration` frame so their lingering local locks can be cleared (`G03`).
+    pub current_frame_recovery_absent_ids: Vec<String>,
+    /// Authoritative page-0 local thread IDs delivered by the most recent `InitialStateLoaded`
+    /// snapshot (`G03`: separates page-0 covered tabs from off-page recovery targets and confirms
+    /// truly absent threads during recovery hydration).
+    pub last_initial_state_page0_local_ids: BTreeSet<String>,
+    /// Core-accepted remote interaction keys whose outcome became uncertain due to `Lagged` /
+    /// forward gap (`G04`): automatic recovery reopen snapshots MUST NOT unlock these while still
+    /// pending (because the async remote write may still be flying on the wire).
+    pub lag_uncertain_remote_keys: HashSet<SharedInteractionKey>,
+    /// Explicit reconcile tickets initiated by user-triggered manual card refresh (`G04`).
+    pub manual_reconcile_tickets: HashSet<u64>,
+    /// Per-`(host_id, thread_id)` budget of late `ResolveRemoteInteraction` errors expected from
+    /// previously `Lagged` slow writes unlocked manually via card refresh (`G04`).
+    pub abandoned_lag_remote_write_errors: HashMap<(String, String), usize>,
     /// Per-`(host_id, thread_id)` queue of `(skip_prior_opens, ticket)` for Core-accepted remote
     /// reconcile `OpenRemoteThread` reads, ensuring pre-existing in-flight opens never unlock newer
     /// uncertain interactions (`C06`).
@@ -2571,10 +2691,15 @@ pub struct TransientPayloads {
     /// FIFO queue of Core-accepted import batches (retaining `marked_uncertain == true` batches
     /// until their late reply/error arrives so they never hijack a newer active batch `B`, `E07`).
     pub accepted_import_batches: VecDeque<AcceptedImportBatch>,
-    /// Classification recorded by `bridge::reducer` for the current `LocalSessionsImported` event (`E07`).
-    pub last_import_outcome_attribution: Option<ImportOutcomeAttribution>,
-    /// Classification recorded by `bridge::reducer` for the current `ImportLocalSessions` error (`E07`).
-    pub last_import_error_attribution: Option<ImportOutcomeAttribution>,
+    /// FIFO queue of per-event classifications recorded by `bridge::reducer` for
+    /// `LocalSessionsImported` events so same-batch multi-receipts never overwrite each other (`G05`).
+    pub import_outcome_attributions: VecDeque<ImportOutcomeAttribution>,
+    /// FIFO queue of per-event classifications recorded by `bridge::reducer` for
+    /// `Error("ImportLocalSessions*")` events (`G05`).
+    pub import_error_attributions: VecDeque<ImportOutcomeAttribution>,
+    /// Unattributed terminal credits accumulated when an ambiguous import error or indeterminate
+    /// outcome arrives while multiple accepted batches could still be running (`G07`).
+    pub ambiguous_import_terminal_credits: usize,
     /// True when `SubscriberFrame::Lagged` occurred while `accepted_in_flight_import_seq` was set (`B05`).
     pub import_lagged_while_in_flight: bool,
     /// Uncertain-outcome notice `(batch_seq, reason)` emitted when an accepted import's reply may
@@ -2727,6 +2852,7 @@ impl TransientPayloads {
             self.shared_interaction_attempt_tokens.remove(&rem_key);
             self.accepted_interaction_attempts.remove(&rem_key);
             self.uncertain_accepted_interactions.remove(&rem_key);
+            self.lag_uncertain_remote_keys.remove(&rem_key);
             self.shared_interaction_kinds.remove(&rem_key);
             if matches!(
                 self.shared_interaction_submissions.get(&rem_key),
@@ -2747,6 +2873,41 @@ impl TransientPayloads {
             self.reconcile_remote_write_counters_for(host_id, thread_id);
         }
         unlocked
+    }
+
+    /// Reconciles remaining `marked_uncertain` import batches against accumulated
+    /// `ambiguous_import_terminal_credits` (`G07`): once `uncertain_left <= credits`, every
+    /// remaining uncertain batch has been accounted for by prior ambiguous terminal events.
+    pub(crate) fn reconcile_uncertain_import_credits(&mut self) {
+        let uncertain_left = self
+            .accepted_import_batches
+            .iter()
+            .filter(|b| b.marked_uncertain)
+            .count();
+        if uncertain_left == 0 {
+            self.ambiguous_import_terminal_credits = 0;
+        } else if uncertain_left <= self.ambiguous_import_terminal_credits {
+            self.accepted_import_batches.retain(|b| !b.marked_uncertain);
+            self.ambiguous_import_terminal_credits = 0;
+        }
+    }
+
+    /// Appends one per-event `LocalSessionsImported` attribution into the bounded FIFO queue (`G05`).
+    pub(crate) fn push_import_outcome_attribution(&mut self, attr: ImportOutcomeAttribution) {
+        const MAX_ATTRIBUTION_QUEUE: usize = 64;
+        while self.import_outcome_attributions.len() >= MAX_ATTRIBUTION_QUEUE {
+            let _ = self.import_outcome_attributions.pop_front();
+        }
+        self.import_outcome_attributions.push_back(attr);
+    }
+
+    /// Appends one per-event `Error("ImportLocalSessions*")` attribution into the bounded FIFO queue (`G05`).
+    pub(crate) fn push_import_error_attribution(&mut self, attr: ImportOutcomeAttribution) {
+        const MAX_ATTRIBUTION_QUEUE: usize = 64;
+        while self.import_error_attributions.len() >= MAX_ATTRIBUTION_QUEUE {
+            let _ = self.import_error_attributions.pop_front();
+        }
+        self.import_error_attributions.push_back(attr);
     }
 }
 
@@ -3824,6 +3985,8 @@ impl UiStore {
         tr.accepted_solicited_hydrate_permits.clear();
         tr.queued_solicited_hydrate_permits.clear();
         tr.current_frame_matched_hydrate_permit = None;
+        tr.current_frame_partial_recovery_hydrate = false;
+        tr.current_frame_recovery_absent_ids.clear();
         tr.accepted_remote_reconcile_opens.clear();
         tr.queued_remote_reconcile_opens.clear();
         tr.deferred_remote_reconcile_tickets.clear();
@@ -3900,13 +4063,44 @@ impl UiStore {
         ticket: u64,
     ) {
         let mut tr = self.transient.borrow_mut();
-        let q = tr
-            .accepted_remote_reconcile_opens
-            .entry((host_id, thread_id))
-            .or_default();
-        if !q.iter().any(|(_, t)| *t == ticket) {
-            q.push_front((0, ticket));
+        let coalesced = {
+            let q = tr
+                .accepted_remote_reconcile_opens
+                .entry((host_id, thread_id))
+                .or_default();
+            if let Some((front_skip, front_ticket)) = q.front_mut()
+                && *front_skip == 0
+            {
+                let old_t = *front_ticket;
+                let merged_t = old_t.max(ticket);
+                *front_ticket = merged_t;
+                Some((old_t, merged_t))
+            } else {
+                if !q.iter().any(|(_, t)| *t == ticket) {
+                    q.push_front((0, ticket));
+                }
+                None
+            }
+        };
+        if let Some((old_t, merged_t)) = coalesced {
+            let was_manual = tr.manual_reconcile_tickets.remove(&old_t)
+                || tr.manual_reconcile_tickets.contains(&ticket);
+            if was_manual {
+                tr.manual_reconcile_tickets.insert(merged_t);
+            }
         }
+    }
+
+    /// Marks `ticket` as an explicit user-triggered manual card refresh reconcile ticket (`G04`).
+    pub fn record_manual_reconcile_ticket(&self, ticket: u64) {
+        const MAX_MANUAL_RECONCILE_TICKETS: usize = 64;
+        let mut tr = self.transient.borrow_mut();
+        if tr.manual_reconcile_tickets.len() >= MAX_MANUAL_RECONCILE_TICKETS
+            && let Some(&oldest) = tr.manual_reconcile_tickets.iter().min()
+        {
+            tr.manual_reconcile_tickets.remove(&oldest);
+        }
+        tr.manual_reconcile_tickets.insert(ticket);
     }
 
     /// Returns `true` when `(host_id, thread_id)` already has at least one Core-accepted in-flight
@@ -4180,12 +4374,35 @@ impl UiStore {
         skip_prior_opens: usize,
         ticket: u64,
     ) {
-        self.transient
-            .borrow_mut()
-            .accepted_remote_reconcile_opens
-            .entry((host_id, thread_id))
-            .or_default()
-            .push_back((skip_prior_opens, ticket));
+        let mut tr = self.transient.borrow_mut();
+        // H12 + P2-4: Core cancels superseded `OpenRemoteThread` streams, so coalesce consecutive
+        // `skip_prior_opens == 0` entries into the latest max ticket while preserving manual
+        // refresh privilege if either ticket originated from manual card refresh.
+        let coalesced = {
+            let queue = tr
+                .accepted_remote_reconcile_opens
+                .entry((host_id, thread_id))
+                .or_default();
+            if skip_prior_opens == 0
+                && let Some((last_skip, last_ticket)) = queue.back_mut()
+                && *last_skip == 0
+            {
+                let old_t = *last_ticket;
+                let merged_t = old_t.max(ticket);
+                *last_ticket = merged_t;
+                Some((old_t, merged_t))
+            } else {
+                queue.push_back((skip_prior_opens, ticket));
+                None
+            }
+        };
+        if let Some((old_t, merged_t)) = coalesced {
+            let was_manual = tr.manual_reconcile_tickets.remove(&old_t)
+                || tr.manual_reconcile_tickets.contains(&ticket);
+            if was_manual {
+                tr.manual_reconcile_tickets.insert(merged_t);
+            }
+        }
     }
 
     /// Consumes one arriving `RemoteThreadOpened(host_id, thread_id)` against pending reconcile
@@ -4396,6 +4613,7 @@ impl UiStore {
             tr.shared_interaction_attempt_tokens.remove(key);
             tr.accepted_interaction_attempts.remove(key);
             tr.uncertain_accepted_interactions.remove(key);
+            tr.lag_uncertain_remote_keys.remove(key);
             tr.shared_interaction_kinds.remove(key);
             tr.queued_approval_attempts
                 .retain(|(k, tok)| !(k == key && *tok == expected_attempt));
@@ -4440,6 +4658,7 @@ impl UiStore {
             tr.shared_interaction_attempt_tokens.remove(key);
             tr.accepted_interaction_attempts.remove(key);
             tr.uncertain_accepted_interactions.remove(key);
+            tr.lag_uncertain_remote_keys.remove(key);
             tr.shared_interaction_kinds.remove(key);
             tr.queued_approval_attempts.retain(|(k, _)| k != key);
             tr.shared_interaction_submissions
@@ -4459,6 +4678,7 @@ impl UiStore {
         tr.shared_interaction_attempt_tokens.remove(key);
         tr.accepted_interaction_attempts.remove(key);
         tr.uncertain_accepted_interactions.remove(key);
+        tr.lag_uncertain_remote_keys.remove(key);
         tr.shared_interaction_kinds.remove(key);
         tr.queued_approval_attempts.retain(|(k, _)| k != key);
         let removed = tr.shared_interaction_submissions.remove(key).is_some();
@@ -4484,10 +4704,15 @@ impl UiStore {
         tr.reconcile_ticket_seq = tr.reconcile_ticket_seq.saturating_add(1);
         let lag_ticket = tr.reconcile_ticket_seq;
         for key in keys {
+            if key.host_id.is_some() {
+                tr.lag_uncertain_remote_keys.insert(key.clone());
+            }
             tr.uncertain_accepted_interactions.insert(key, lag_ticket);
         }
-        // E06: events may have been dropped in `Lagged`, so wire-write counters cannot be relied
-        // upon; rely strictly on post-`Lagged` authoritative snapshots carrying `lag_ticket`.
+        // E06 + G04: wire-write counters cannot be relied upon after `Lagged`, while remote
+        // accepted writes recorded in `lag_uncertain_remote_keys` remain protected from premature
+        // auto-unlock on recovery reopen snapshots (only disappearance, real result, or explicit
+        // manual refresh unlocks them).
         tr.remote_unsettled_write_counts.clear();
         tr.remote_unattributed_error_counts.clear();
         tr.deferred_wire_reconcile_snapshots.clear();
@@ -4497,7 +4722,7 @@ impl UiStore {
         Some(lag_ticket)
     }
 
-    /// Fails all Core-accepted in-flight interactions when the event subscription channel closes (`B05`, `C05`).
+    /// Fails all Core-accepted in-flight interactions when the event subscription channel closes (`B05`, `C05`, `H09`).
     pub fn fail_all_accepted_interactions_on_channel_closed(&self, reason: &str) -> usize {
         let mut tr = self.transient.borrow_mut();
         let keys: Vec<SharedInteractionKey> =
@@ -4506,14 +4731,21 @@ impl UiStore {
         for key in keys {
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
+            tr.lag_uncertain_remote_keys.remove(&key);
             tr.shared_interaction_attempt_tokens.remove(&key);
-            tr.shared_interaction_kinds.remove(&key);
+            let kind = tr.shared_interaction_kinds.remove(&key);
             if matches!(
                 tr.shared_interaction_submissions.get(&key),
                 Some(SharedSubmissionState::InFlight)
             ) {
+                let effective_reason = match kind {
+                    Some(SharedInteractionKind::Question) => {
+                        "事件订阅通道已关闭，已受理问答提交结果未知，请重连核对后再操作".to_owned()
+                    }
+                    _ => reason.to_owned(),
+                };
                 tr.shared_interaction_submissions
-                    .insert(key, SharedSubmissionState::Failed(reason.to_owned()));
+                    .insert(key, SharedSubmissionState::Failed(effective_reason));
                 changed += 1;
             }
         }
@@ -4525,6 +4757,12 @@ impl UiStore {
         tr.accepted_solicited_hydrate_permits.clear();
         tr.queued_solicited_hydrate_permits.clear();
         tr.current_frame_matched_hydrate_permit = None;
+        tr.current_frame_partial_recovery_hydrate = false;
+        tr.current_frame_recovery_absent_ids.clear();
+        tr.last_initial_state_page0_local_ids.clear();
+        tr.lag_uncertain_remote_keys.clear();
+        tr.manual_reconcile_tickets.clear();
+        tr.abandoned_lag_remote_write_errors.clear();
         tr.accepted_remote_reconcile_opens.clear();
         tr.queued_remote_reconcile_opens.clear();
         tr.deferred_remote_reconcile_tickets.clear();
@@ -4668,6 +4906,18 @@ impl UiStore {
                 .collect()
         };
         if tracked.is_empty() {
+            // H12: purge stale deferred snapshots and orphan reconcile open tickets when no
+            // accepted interactions remain on `(host_id, thread_id)`.
+            let rt_key = (host_id.to_owned(), thread_id.to_owned());
+            let mut tr = self.transient.borrow_mut();
+            tr.deferred_wire_reconcile_snapshots.remove(&rt_key);
+            let has_any_tracked = tr
+                .accepted_interaction_attempts
+                .keys()
+                .any(|k| k.host_id.as_deref() == Some(host_id) && k.thread_id == thread_id);
+            if !has_any_tracked {
+                tr.accepted_remote_reconcile_opens.remove(&rt_key);
+            }
             return 0;
         }
         let mut to_clear = Vec::new();
@@ -4682,10 +4932,12 @@ impl UiStore {
                 still_pending_tracked.push((key, marked_ticket));
             }
         }
-        // E06: Pass 1 deducts cleared interactions from `remote_unsettled_write_counts`; Pass 2
-        // NEVER unlocks still-pending uncertain interactions while any accepted write for
-        // `(host_id, thread_id)` is still flying on the wire (`remaining_in_flight > 0`)!
-        let remaining_in_flight = {
+        // E06 + G04: Pass 1 deducts cleared interactions from `remote_unsettled_write_counts`;
+        // Pass 2 NEVER unlocks still-pending uncertain interactions while any accepted write is
+        // flying on the wire (`remaining_in_flight > 0`) OR when the key is a post-`Lagged` remote
+        // slow write (`lag_uncertain_remote_keys`) and `confirmed_ticket` is NOT an explicit
+        // user-initiated manual refresh ticket!
+        let (remaining_in_flight, is_manual_ticket, lag_remote_flags) = {
             let rt_key = (host_id.to_owned(), thread_id.to_owned());
             let mut tr = self.transient.borrow_mut();
             if !to_clear.is_empty()
@@ -4696,18 +4948,34 @@ impl UiStore {
                     tr.remote_unsettled_write_counts.remove(&rt_key);
                 }
             }
-            tr.remote_unsettled_write_counts
+            let rem = tr
+                .remote_unsettled_write_counts
                 .get(&rt_key)
                 .copied()
-                .unwrap_or(0)
+                .unwrap_or(0);
+            let is_manual =
+                confirmed_ticket.is_some_and(|t| tr.manual_reconcile_tickets.remove(&t));
+            let flags: Vec<bool> = still_pending_tracked
+                .iter()
+                .map(|(k, _)| tr.lag_uncertain_remote_keys.contains(k))
+                .collect();
+            (rem, is_manual, flags)
         };
         let mut to_fail = Vec::new();
         let mut blocked_by_in_flight = false;
-        for (key, marked_ticket) in still_pending_tracked {
+        for ((key, marked_ticket), is_lag_remote) in still_pending_tracked
+            .into_iter()
+            .zip(lag_remote_flags.into_iter())
+        {
             let ticket_ready = matches!(
                 (marked_ticket, confirmed_ticket),
                 (Some(marked), Some(confirmed)) if confirmed >= marked
             );
+            if is_lag_remote && !is_manual_ticket {
+                // G04: auto recovery reopen snapshot CANNOT distinguish a dropped error from an
+                // async remote write still flying on the wire — keep `InFlight + uncertain`!
+                continue;
+            }
             if remaining_in_flight == 0 && ticket_ready {
                 to_fail.push(key);
             } else if remaining_in_flight > 0 && ticket_ready {
@@ -4815,6 +5083,7 @@ impl UiStore {
             }
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
+            tr.lag_uncertain_remote_keys.remove(&key);
             tr.shared_interaction_attempt_tokens.remove(&key);
             tr.shared_interaction_kinds.remove(&key);
             if tr.shared_interaction_submissions.remove(&key).is_some() {
@@ -4826,6 +5095,7 @@ impl UiStore {
             if let Some(ref rt) = remote_target {
                 touched_remotes.insert(rt.clone());
             }
+            let was_lag_remote = tr.lag_uncertain_remote_keys.remove(&key);
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
             tr.shared_interaction_attempt_tokens.remove(&key);
@@ -4841,7 +5111,14 @@ impl UiStore {
                     ),
                 );
                 if let Some(rt) = remote_target {
-                    *failed_remote_counts.entry(rt).or_insert(0) += 1;
+                    *failed_remote_counts.entry(rt.clone()).or_insert(0) += 1;
+                    if was_lag_remote {
+                        const MAX_ABANDONED_LAG_REMOTE_ERRORS: usize = 16;
+                        let budget = tr.abandoned_lag_remote_write_errors.entry(rt).or_insert(0);
+                        *budget = budget
+                            .saturating_add(1)
+                            .min(MAX_ABANDONED_LAG_REMOTE_ERRORS);
+                    }
                 }
                 changed += 1;
             }
@@ -4964,6 +5241,7 @@ impl UiStore {
                 removed_accepted_remote += 1;
             }
             tr.uncertain_accepted_interactions.remove(&key);
+            tr.lag_uncertain_remote_keys.remove(&key);
             tr.shared_interaction_kinds.remove(&key);
             tr.queued_approval_attempts.retain(|(k, _)| k != &key);
             if tr.shared_interaction_submissions.remove(&key).is_some() {
@@ -5070,6 +5348,27 @@ impl UiStore {
         } else {
             None
         };
+        // G04: if a previously `Lagged` slow remote write was manually unlocked via card refresh,
+        // absorb at most 1 late `ResolveRemoteInteraction(H/T)` error per unlocked slow write so
+        // it NEVER blindly kills a newly promoted successor `Q`!
+        if let Some(ref rt_key) = remote_err_key
+            && let Some(budget) = tr.abandoned_lag_remote_write_errors.get_mut(rt_key)
+            && *budget > 0
+        {
+            *budget -= 1;
+            if *budget == 0 {
+                tr.abandoned_lag_remote_write_errors.remove(rt_key);
+            }
+            if !candidates.is_empty() {
+                tr.reconcile_ticket_seq = tr.reconcile_ticket_seq.saturating_add(1);
+                let ticket = tr.reconcile_ticket_seq;
+                for key in candidates {
+                    tr.lag_uncertain_remote_keys.insert(key.clone());
+                    tr.uncertain_accepted_interactions.insert(key, ticket);
+                }
+            }
+            return InteractionErrorAttribution::default();
+        }
         if let Some(ref rt_key) = remote_err_key
             && let Some(cnt) = tr.remote_unsettled_write_counts.get_mut(rt_key)
         {
@@ -5083,6 +5382,7 @@ impl UiStore {
             tr.shared_interaction_attempt_tokens.remove(key);
             tr.accepted_interaction_attempts.remove(key);
             tr.uncertain_accepted_interactions.remove(key);
+            tr.lag_uncertain_remote_keys.remove(key);
             tr.shared_interaction_kinds.remove(key);
             tr.shared_interaction_submissions.insert(
                 key.clone(),
@@ -5265,7 +5565,14 @@ impl UiStore {
     }
 
     /// Classifies and consumes one arriving `LocalSessionImportOutcome` against
-    /// `accepted_import_batches` (`E07`).
+    /// `accepted_import_batches` (`E07`, `G06`, `G07`).
+    ///
+    /// Enforces positive session-key / error-ID / total-count compatibility veto so an outcome
+    /// with contradictory keys or counts can NEVER match an active batch by coincidence, preserves
+    /// all potentially in-flight uncertain candidates across ambiguous terminal events via
+    /// `ambiguous_import_terminal_credits`, and returns `LateUncertainBatch` (never `Unattributed`)
+    /// whenever uncertain Core-accepted batches exist while a new batch may still be queued in
+    /// backpressure.
     pub fn classify_and_consume_imported_outcome(
         &self,
         outcome: &LocalSessionImportOutcome,
@@ -5284,66 +5591,208 @@ impl UiStore {
             .saturating_add(outcome.skipped_duplicate_count)
             .saturating_add(outcome.failed_count);
         let mut tr = self.transient.borrow_mut();
+
+        if tr.accepted_import_batches.is_empty() {
+            return ImportOutcomeAttribution::Unattributed;
+        }
+
+        let all_known_external_ids: BTreeSet<String> = tr
+            .accepted_import_batches
+            .iter()
+            .flat_map(|b| b.external_ids.iter().cloned())
+            .collect();
+
+        let is_batch_compatible = |batch: &AcceptedImportBatch| -> bool {
+            // Law B1: positive imported session-key veto.
+            if !outcome_keys.is_empty()
+                && !batch.session_keys.is_empty()
+                && outcome_keys.iter().any(|k| !batch.session_keys.contains(k))
+            {
+                return false;
+            }
+            // Law B2: error-ID veto against all tracked batches' external IDs.
+            if !outcome.errors.is_empty() && !batch.external_ids.is_empty() {
+                for err in &outcome.errors {
+                    let mentions_known_id = all_known_external_ids
+                        .iter()
+                        .any(|id| !id.is_empty() && err.contains(id.as_str()));
+                    if mentions_known_id
+                        && !batch
+                            .external_ids
+                            .iter()
+                            .any(|id| !id.is_empty() && err.contains(id.as_str()))
+                    {
+                        return false;
+                    }
+                }
+            }
+            // Law B3 (P2-1): strict total item-count hard veto across all cases.
+            if batch.item_count > 0 && outcome_total > 0 && outcome_total != batch.item_count {
+                return false;
+            }
+            true
+        };
+
         let active_idx = tr
             .accepted_import_batches
             .iter()
             .rposition(|b| !b.marked_uncertain);
-        let has_uncertain = tr
-            .accepted_import_batches
-            .iter()
-            .any(|b| b.marked_uncertain);
 
         let Some(b_idx) = active_idx else {
-            if !tr.accepted_import_batches.is_empty() {
-                let matched_u = if !outcome_keys.is_empty() {
-                    tr.accepted_import_batches
-                        .iter()
-                        .position(|b| outcome_keys.iter().any(|k| b.session_keys.contains(k)))
-                } else {
-                    None
-                };
-                if let Some(pos) = matched_u {
-                    tr.accepted_import_batches.remove(pos);
-                } else {
-                    let _ = tr.accepted_import_batches.pop_front();
-                }
-            }
-            return ImportOutcomeAttribution::Unattributed;
-        };
-
-        if !has_uncertain {
-            let seq = tr
+            // G06: NO active Core-accepted batch exists (a newer batch B may still be sitting
+            // unaccepted in `pending_backpressure`), while earlier uncertain accepted batch(es)
+            // exist -> MUST return `LateUncertainBatch`, NEVER `Unattributed`!
+            let compatible_u: Vec<usize> = tr
                 .accepted_import_batches
-                .remove(b_idx)
-                .map(|b| b.seq)
-                .unwrap_or(0);
-            return ImportOutcomeAttribution::ActiveBatch { seq };
-        }
-
-        // Both an earlier `marked_uncertain` batch `A` AND an active batch `B` exist.
-        let b_seq = tr.accepted_import_batches[b_idx].seq;
-        let b_item_count = tr.accepted_import_batches[b_idx].item_count;
-
-        if !outcome_keys.is_empty() {
-            let b_matches = outcome_keys
                 .iter()
-                .any(|k| tr.accepted_import_batches[b_idx].session_keys.contains(k));
-            let u_match_idx = tr.accepted_import_batches.iter().position(|b| {
-                b.marked_uncertain && outcome_keys.iter().any(|k| b.session_keys.contains(k))
-            });
-            if let Some(u_idx) = u_match_idx
-                && !b_matches
-            {
-                let u_seq = tr
+                .enumerate()
+                .filter_map(|(i, b)| is_batch_compatible(b).then_some(i))
+                .collect();
+            let u_seq = if compatible_u.len() == 1 {
+                let pos = compatible_u[0];
+                let seq = tr
                     .accepted_import_batches
-                    .remove(u_idx)
+                    .remove(pos)
                     .map(|b| b.seq)
                     .unwrap_or(0);
-                return ImportOutcomeAttribution::LateUncertainBatch { seq: u_seq };
-            }
-            if b_matches && u_match_idx.is_none() {
+                tr.reconcile_uncertain_import_credits();
+                seq
+            } else if compatible_u.len() > 1 {
+                let key_matches: Vec<usize> = if !outcome_keys.is_empty() {
+                    compatible_u
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            outcome_keys
+                                .iter()
+                                .any(|k| tr.accepted_import_batches[i].session_keys.contains(k))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if key_matches.len() == 1 {
+                    let pos = key_matches[0];
+                    let seq = tr
+                        .accepted_import_batches
+                        .remove(pos)
+                        .map(|b| b.seq)
+                        .unwrap_or(0);
+                    tr.reconcile_uncertain_import_credits();
+                    seq
+                } else {
+                    let seq = tr.accepted_import_batches[compatible_u[0]].seq;
+                    tr.ambiguous_import_terminal_credits =
+                        tr.ambiguous_import_terminal_credits.saturating_add(1);
+                    tr.reconcile_uncertain_import_credits();
+                    seq
+                }
+            } else {
+                if tr.ambiguous_import_terminal_credits > 0 {
+                    tr.ambiguous_import_terminal_credits -= 1;
+                }
+                tr.reconcile_uncertain_import_credits();
+                0
+            };
+            return ImportOutcomeAttribution::LateUncertainBatch { seq: u_seq };
+        };
+
+        let b_seq = tr.accepted_import_batches[b_idx].seq;
+        let b_compatible = is_batch_compatible(&tr.accepted_import_batches[b_idx]);
+        let compatible_uncertain: Vec<usize> = tr
+            .accepted_import_batches
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| (b.marked_uncertain && is_batch_compatible(b)).then_some(i))
+            .collect();
+
+        // Law B: if active batch `C` is positively vetoed (`!b_compatible`), this outcome 100%
+        // CANNOT belong to `C` — NEVER settle `C`!
+        if !b_compatible {
+            let u_seq = if compatible_uncertain.len() == 1 {
+                let pos = compatible_uncertain[0];
+                let seq = tr
+                    .accepted_import_batches
+                    .remove(pos)
+                    .map(|b| b.seq)
+                    .unwrap_or(0);
+                tr.reconcile_uncertain_import_credits();
+                seq
+            } else if compatible_uncertain.len() > 1 {
+                let key_matches: Vec<usize> = if !outcome_keys.is_empty() {
+                    compatible_uncertain
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            outcome_keys
+                                .iter()
+                                .any(|k| tr.accepted_import_batches[i].session_keys.contains(k))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if key_matches.len() == 1 {
+                    let pos = key_matches[0];
+                    let seq = tr
+                        .accepted_import_batches
+                        .remove(pos)
+                        .map(|b| b.seq)
+                        .unwrap_or(0);
+                    tr.reconcile_uncertain_import_credits();
+                    seq
+                } else {
+                    let seq = tr.accepted_import_batches[compatible_uncertain[0]].seq;
+                    tr.ambiguous_import_terminal_credits =
+                        tr.ambiguous_import_terminal_credits.saturating_add(1);
+                    tr.reconcile_uncertain_import_credits();
+                    seq
+                }
+            } else {
+                if tr.ambiguous_import_terminal_credits > 0 {
+                    tr.ambiguous_import_terminal_credits -= 1;
+                }
+                tr.reconcile_uncertain_import_credits();
+                0
+            };
+            return ImportOutcomeAttribution::LateUncertainBatch { seq: u_seq };
+        }
+
+        // Active batch `C` IS compatible and NO uncertain batch is compatible -> uniquely `C`!
+        if compatible_uncertain.is_empty() {
+            let _ = tr.accepted_import_batches.remove(b_idx);
+            tr.reconcile_uncertain_import_credits();
+            return ImportOutcomeAttribution::ActiveBatch { seq: b_seq };
+        }
+
+        // Both active `C` AND at least one uncertain batch `U` are compatible: check whether
+        // positive key or error-ID evidence uniquely distinguishes `C` vs `U`.
+        if !outcome_keys.is_empty() {
+            let b_has_key = outcome_keys
+                .iter()
+                .any(|k| tr.accepted_import_batches[b_idx].session_keys.contains(k));
+            let u_key_matches: Vec<usize> = compatible_uncertain
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    outcome_keys
+                        .iter()
+                        .any(|k| tr.accepted_import_batches[i].session_keys.contains(k))
+                })
+                .collect();
+            if b_has_key && u_key_matches.is_empty() {
                 let _ = tr.accepted_import_batches.remove(b_idx);
+                tr.reconcile_uncertain_import_credits();
                 return ImportOutcomeAttribution::ActiveBatch { seq: b_seq };
+            }
+            if !b_has_key && u_key_matches.len() == 1 {
+                let u_seq = tr
+                    .accepted_import_batches
+                    .remove(u_key_matches[0])
+                    .map(|b| b.seq)
+                    .unwrap_or(0);
+                tr.reconcile_uncertain_import_credits();
+                return ImportOutcomeAttribution::LateUncertainBatch { seq: u_seq };
             }
         }
 
@@ -5352,65 +5801,46 @@ impl UiStore {
                 tr.accepted_import_batches[b_idx]
                     .external_ids
                     .iter()
-                    .any(|id| err.contains(id.as_str()))
+                    .any(|id| !id.is_empty() && err.contains(id.as_str()))
             });
-            let u_err_idx = tr.accepted_import_batches.iter().position(|b| {
-                b.marked_uncertain
-                    && outcome
-                        .errors
-                        .iter()
-                        .any(|err| b.external_ids.iter().any(|id| err.contains(id.as_str())))
-            });
-            if let Some(u_idx) = u_err_idx
-                && !b_err_matches
-            {
-                let u_seq = tr
-                    .accepted_import_batches
-                    .remove(u_idx)
-                    .map(|b| b.seq)
-                    .unwrap_or(0);
-                return ImportOutcomeAttribution::LateUncertainBatch { seq: u_seq };
-            }
-            if b_err_matches && u_err_idx.is_none() {
-                let _ = tr.accepted_import_batches.remove(b_idx);
-                return ImportOutcomeAttribution::ActiveBatch { seq: b_seq };
-            }
-        }
-
-        if outcome_total > 0 {
-            let b_count_matches = b_item_count == outcome_total;
-            let u_count_idx = tr
-                .accepted_import_batches
+            let u_err_matches: Vec<usize> = compatible_uncertain
                 .iter()
-                .position(|b| b.marked_uncertain && b.item_count == outcome_total);
-            if let Some(u_idx) = u_count_idx
-                && !b_count_matches
-            {
+                .copied()
+                .filter(|&i| {
+                    outcome.errors.iter().any(|err| {
+                        tr.accepted_import_batches[i]
+                            .external_ids
+                            .iter()
+                            .any(|id| !id.is_empty() && err.contains(id.as_str()))
+                    })
+                })
+                .collect();
+            if b_err_matches && u_err_matches.is_empty() {
+                let _ = tr.accepted_import_batches.remove(b_idx);
+                tr.reconcile_uncertain_import_credits();
+                return ImportOutcomeAttribution::ActiveBatch { seq: b_seq };
+            }
+            if !b_err_matches && u_err_matches.len() == 1 {
                 let u_seq = tr
                     .accepted_import_batches
-                    .remove(u_idx)
+                    .remove(u_err_matches[0])
                     .map(|b| b.seq)
                     .unwrap_or(0);
+                tr.reconcile_uncertain_import_credits();
                 return ImportOutcomeAttribution::LateUncertainBatch { seq: u_seq };
-            }
-            if b_count_matches && u_count_idx.is_none() {
-                let _ = tr.accepted_import_batches.remove(b_idx);
-                return ImportOutcomeAttribution::ActiveBatch { seq: b_seq };
             }
         }
 
-        // Indeterminate attribution: mark active `B` uncertain (never steal focus or assert `B`
-        // finished cleanly) and pop the oldest uncertain `A`.
+        // Law A: truly indeterminate attribution between compatible uncertain candidate(s) and
+        // active `C`: mark `C` uncertain, RETAIN all uncertain candidates (never blindly delete
+        // oldest `A`), and record 1 unattributed terminal credit!
         if let Some(b_entry) = tr.accepted_import_batches.get_mut(b_idx) {
             b_entry.marked_uncertain = true;
         }
-        let u_seq = tr
-            .accepted_import_batches
-            .iter()
-            .position(|b| b.marked_uncertain && b.seq != b_seq)
-            .and_then(|pos| tr.accepted_import_batches.remove(pos))
-            .map(|b| b.seq)
-            .unwrap_or(0);
+        let u_seq = tr.accepted_import_batches[compatible_uncertain[0]].seq;
+        tr.ambiguous_import_terminal_credits =
+            tr.ambiguous_import_terminal_credits.saturating_add(1);
+        tr.reconcile_uncertain_import_credits();
         ImportOutcomeAttribution::AmbiguousWithActiveBatch {
             uncertain_seq: u_seq,
             active_seq: b_seq,
@@ -5418,7 +5848,12 @@ impl UiStore {
     }
 
     /// Classifies and consumes a batchless `CoreEvent::Error("ImportLocalSessions*")` against
-    /// `accepted_import_batches` (`E07`).
+    /// `accepted_import_batches` (`E07`, `G06`, `G07`).
+    ///
+    /// Law A: when both uncertain batch(es) and an active batch exist, marks the active batch
+    /// uncertain and increments `ambiguous_import_terminal_credits` WITHOUT deleting old
+    /// uncertain candidates (because the error may have terminated the newer batch while the
+    /// older batch is still running in Core).
     pub fn classify_and_consume_import_error(&self) -> ImportOutcomeAttribution {
         let mut tr = self.transient.borrow_mut();
         let active_idx = tr
@@ -5432,14 +5867,13 @@ impl UiStore {
         match (active_idx, first_uncertain) {
             (Some(b_idx), Some(u_idx)) => {
                 let active_seq = tr.accepted_import_batches[b_idx].seq;
+                let uncertain_seq = tr.accepted_import_batches[u_idx].seq;
                 if let Some(b_entry) = tr.accepted_import_batches.get_mut(b_idx) {
                     b_entry.marked_uncertain = true;
                 }
-                let uncertain_seq = tr
-                    .accepted_import_batches
-                    .remove(u_idx)
-                    .map(|b| b.seq)
-                    .unwrap_or(0);
+                tr.ambiguous_import_terminal_credits =
+                    tr.ambiguous_import_terminal_credits.saturating_add(1);
+                tr.reconcile_uncertain_import_credits();
                 ImportOutcomeAttribution::AmbiguousWithActiveBatch {
                     uncertain_seq,
                     active_seq,
@@ -5451,11 +5885,33 @@ impl UiStore {
                     .remove(b_idx)
                     .map(|b| b.seq)
                     .unwrap_or(0);
+                tr.reconcile_uncertain_import_credits();
                 ImportOutcomeAttribution::ActiveBatch { seq }
             }
             (None, Some(u_idx)) => {
-                let _ = tr.accepted_import_batches.remove(u_idx);
-                ImportOutcomeAttribution::Unattributed
+                // G06 + G07: only uncertain accepted batch(es) exist (any newer batch B may still
+                // be queued unaccepted in `pending_backpressure`) -> return `LateUncertainBatch`!
+                let uncertain_count = tr
+                    .accepted_import_batches
+                    .iter()
+                    .filter(|b| b.marked_uncertain)
+                    .count();
+                let u_seq = if uncertain_count == 1 {
+                    let seq = tr
+                        .accepted_import_batches
+                        .remove(u_idx)
+                        .map(|b| b.seq)
+                        .unwrap_or(0);
+                    tr.reconcile_uncertain_import_credits();
+                    seq
+                } else {
+                    let seq = tr.accepted_import_batches[u_idx].seq;
+                    tr.ambiguous_import_terminal_credits =
+                        tr.ambiguous_import_terminal_credits.saturating_add(1);
+                    tr.reconcile_uncertain_import_credits();
+                    seq
+                };
+                ImportOutcomeAttribution::LateUncertainBatch { seq: u_seq }
             }
             (None, None) => ImportOutcomeAttribution::Unattributed,
         }
@@ -6065,6 +6521,13 @@ impl UiStore {
             tr.remote_unattributed_error_counts
                 .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
             tr.deferred_wire_reconcile_snapshots
+                .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+            tr.lag_uncertain_remote_keys.retain(|k| {
+                k.host_id
+                    .as_deref()
+                    .is_none_or(|h| !hosts.iter().any(|target| target == h))
+            });
+            tr.abandoned_lag_remote_write_errors
                 .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
         }
         let _ = self.drain_serialized_remote_interactions_for_hosts(

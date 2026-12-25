@@ -337,7 +337,7 @@ pub(crate) fn notify_failed_pages(
     }
 }
 
-fn remote_page_direction_and_cursor(
+pub(crate) fn remote_page_direction_and_cursor(
     before_seq: Option<i64>,
     after_seq: Option<i64>,
 ) -> (PageDirection, i64) {
@@ -509,17 +509,23 @@ pub(crate) fn dispatch_solicited_interaction_reconcile(
 /// Safe read-only state verification trigger exposed to interaction cards (`C06`, `C07`, `E05`, `F13`).
 /// Never replays any write command (`ResolveApproval` / `ResolveQuestion` / `ResolveRemoteInteraction`).
 pub fn request_manual_interaction_reconcile(ui: &UiStore, key: &SharedInteractionKey) -> bool {
-    if *ui.transport_disconnected.borrow() || *ui.event_channel_closed.borrow() {
+    if *ui.transport_disconnected.borrow()
+        || *ui.event_channel_closed.borrow()
+        || !has_live_command_transport(ui)
+    {
+        return false;
+    }
+    if let Some(ref host_id) = key.host_id
+        && !ui.is_remote_host_valid_for_open(host_id)
+    {
         return false;
     }
     let ticket = ui.next_reconcile_ticket();
+    ui.record_manual_reconcile_ticket(ticket);
     if let Some(ref host_id) = key.host_id {
-        if !ui.is_remote_host_valid_for_open(host_id) {
-            return false;
-        }
-        // E05: when manually refreshing a remote card that is not the currently viewed remote
-        // thread, explicitly switch `latest_selection` to `(host_id, thread_id)` so the manual
-        // reopen matches user intent cleanly (never silently switching behind the user's back).
+        // E05 + H11: when manually refreshing a remote card that is not the currently viewed remote
+        // thread, explicitly switch `latest_selection` to `(host_id, thread_id)` and invalidate
+        // both stale local Transcript pagination and remote pagination cleanly.
         if !ui.is_currently_viewing_remote_thread(host_id, &key.thread_id) {
             let generation = ui.next_request_generation();
             *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
@@ -529,6 +535,7 @@ pub fn request_manual_interaction_reconcile(ui: &UiStore, key: &SharedInteractio
                 target_local_seq: None,
                 generation,
             });
+            invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
             cancel_remote_pages_except(ui, None, true, "远端会话视图已切换或关闭，历史分页已取消");
             ui.notify_recovery_target(
                 None,
@@ -1698,6 +1705,28 @@ where
         }
     }
 
+    // G01 + R-213m P1-1: before sending any `LoadRemoteTranscriptPage` (including disambiguation
+    // confirm reads or queued successors), verify its pending slot still exists in
+    // `remote_pending_dispatch_pages`. If already settled or drained, silently skip as a no-op
+    // (`0` sends, NEVER returning `Disconnected` or triggering global transport-disconnect cleanup!).
+    if let UiCommand::LoadRemoteTranscriptPage {
+        host_id,
+        thread_id,
+        before_seq,
+        after_seq,
+        ..
+    } = &cmd
+    {
+        let (dir, cursor) = remote_page_direction_and_cursor(*before_seq, *after_seq);
+        if !ui
+            .page_coordinator
+            .borrow()
+            .has_remote_pending_slot(host_id, thread_id, dir, cursor)
+        {
+            return Ok(SendDisposition::Coalesced);
+        }
+    }
+
     let idempotent = is_idempotent_command(&cmd);
     let has_manual_head = !ui.exhausted_backpressure.borrow().is_empty();
     let has_pending_mutating = !idempotent
@@ -2008,8 +2037,8 @@ where
                 continue;
             }
         }
-        // B01/B02/P1-1: atomically remove and fail fenced remote page retries while read-isolated
-        // so `remote_pending_dispatch_pages` never leaks orphans or poisons same-cursor dedup!
+        // B01/B02/P1-1/G01: atomically remove and fail fenced remote page retries while
+        // read-isolated, and drop any remote page whose pending slot was already settled/drained!
         if let UiCommand::LoadRemoteTranscriptPage {
             host_id,
             thread_id,
@@ -2017,17 +2046,28 @@ where
             after_seq,
             ..
         } = &entry.command
-            && ui.page_coordinator.borrow().is_read_isolated()
         {
             let (dir, cursor) = remote_page_direction_and_cursor(*before_seq, *after_seq);
-            if let Some(pair) = ui
-                .page_coordinator
-                .borrow_mut()
-                .take_remote_pending(host_id, thread_id, dir, cursor)
-            {
-                isolated_remote_pages.push(pair);
+            let (is_isolated, has_pending) = {
+                let coord = ui.page_coordinator.borrow();
+                (
+                    coord.is_read_isolated(),
+                    coord.has_remote_pending_slot(host_id, thread_id, dir, cursor),
+                )
+            };
+            if is_isolated {
+                if let Some(pair) = ui
+                    .page_coordinator
+                    .borrow_mut()
+                    .take_remote_pending(host_id, thread_id, dir, cursor)
+                {
+                    isolated_remote_pages.push(pair);
+                }
+                continue;
             }
-            continue;
+            if !has_pending {
+                continue;
+            }
         }
         // R2-06: drop invalidated ordinary navigation commands before retrying so revoked,
         // removed, archived, or superseded targets are NEVER sent at batch tail or timer retry.

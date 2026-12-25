@@ -59,6 +59,26 @@ use super::files_tree::{
     REMOTE_FILES_PERMISSION_DENIED_MESSAGE, RemoteFileBrowserState,
     collect_visible_local_tree_rows, render_workspace_tree_subtab,
 };
+
+struct LocalPrefsTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: crate::theme::UiPreferences,
+}
+
+impl LocalPrefsTestGuard {
+    fn acquire() -> Self {
+        let lock = crate::theme::preferences::test_preferences_lock();
+        let saved = crate::theme::current_ui_preferences();
+        crate::theme::preferences::reset_test_ui_preferences(crate::theme::UiPreferences::default());
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for LocalPrefsTestGuard {
+    fn drop(&mut self) {
+        crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+    }
+}
 use super::review_diff::DiffSectionMode;
 use super::review_pending::{
     PendingCompareState, PendingRequest, PendingTarget, collect_pending_requests,
@@ -4800,6 +4820,7 @@ fn wo213j_d09_remote_pending_reason_clear_isolates_shared_workspace_id() {
 
 #[test]
 fn wo213l_f06_real_library_root_migration_same_cursor_binds_new_gen_and_caches_first_try() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::SequencedEvent;
     use workbench_core::control::SubscriberFrame;
 
@@ -4960,6 +4981,7 @@ fn wo213l_f06_real_library_root_migration_same_cursor_binds_new_gen_and_caches_f
 #[test]
 fn wo213l_f09_real_pump_dual_workspace_remote_interaction_resolved_preserves_both_without_active_view()
  {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::SequencedEvent;
     use workbench_core::control::SubscriberFrame;
 

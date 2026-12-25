@@ -3349,10 +3349,11 @@ fn e07_late_uncertain_import_batch_a_never_settles_or_steals_focus_from_active_b
                 skipped_samples: Vec::new(),
             }),
         );
-        state
-            .import_sessions
-            .borrow_mut()
-            .toggle_selection(HarnessKind::Codex, "ext-b");
+        {
+            let mut imp = state.import_sessions.borrow_mut();
+            imp.selected_keys.clear();
+            imp.toggle_selection(HarnessKind::Codex, "ext-b");
+        }
         submit_import_selected_sessions(&h.cx, &state);
         assert!(state.import_sessions.borrow().importing);
         let b_origin = state.import_sessions.borrow().import_origin_target.clone();
@@ -3446,6 +3447,7 @@ fn e07_late_uncertain_import_batch_a_never_settles_or_steals_focus_from_active_b
 
 #[test]
 fn f11_event_channel_closed_blocks_reopen_scan_and_manual_rescan() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use crate::bridge::pump::PumpDriver;
 
     let mut store = WorkbenchStore::empty_state();
@@ -3496,6 +3498,483 @@ fn f11_event_channel_closed_blocks_reopen_scan_and_manual_rescan() {
             scan_sends.get(),
             0,
             "F11: manual rescan after event channel closed MUST send 0 ScanLocalSessions"
+        );
+    });
+}
+
+#[test]
+fn g05_g06_g07_h08_import_multibatch_same_batch_backpressure_ambiguity_and_scan_interrupt() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
+    use workbench_core::command::{CommandSendError, SequencedEvent};
+    use workbench_core::control::SubscriberFrame;
+
+    use super::import_modal::withdraw_queued_import_from_modal;
+    use crate::bridge::dispatch::retry_backpressured_commands;
+    use crate::bridge::pump::{PumpDriver, install_driver_recovery_hooks};
+
+    let make_outcome = |tid: &str, ext_id: &str| {
+        let mut t = sample_thread(tid, "ws-1", tid, HarnessKind::Codex);
+        t.native_session_id = Some(ext_id.to_owned());
+        LocalSessionImportOutcome {
+            imported_count: 1,
+            skipped_duplicate_count: 0,
+            failed_count: 0,
+            created_workspaces: Vec::new(),
+            workspaces: vec![WorkspaceProject::from_local_path("ws-1", "/repo/g05")],
+            imported_threads: vec![t],
+            errors: Vec::new(),
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // Part 1 (G05): Same-batch `[A ok, B ok]` AND `[B ok, A ok]` settle ONLY B
+    // and navigate strictly to B's thread!
+    // -------------------------------------------------------------------------
+    for reverse_order in [false, true] {
+        let mut store = WorkbenchStore::empty_state();
+        store
+            .workspaces
+            .push(WorkspaceProject::from_local_path("ws-1", "/repo/g05"));
+        store.active_workspace_id = "ws-1".to_owned();
+
+        with_test_harness(store, |h| {
+            let state = state_for_store(&h.ui);
+            *h.ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            let drv = Rc::new(RefCell::new(PumpDriver::new()));
+            install_driver_recovery_hooks(&drv, &h.ui, None);
+
+            h.cx.dispatch(UiIntent::OpenImportModal);
+            sync_overlay_transitions(&h.cx, &state);
+            let scan_ab = || LocalSessionScanSummary {
+                sessions: vec![
+                    sample_discovered(HarnessKind::Codex, "ext-a", "A", "/repo/g05", false, None),
+                    sample_discovered(HarnessKind::Codex, "ext-b", "B", "/repo/g05", false, None),
+                ],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            };
+            deliver_core_event(&h.ui, CoreEvent::LocalSessionsScanned(scan_ab()));
+            state
+                .import_sessions
+                .borrow_mut()
+                .toggle_selection(HarnessKind::Codex, "ext-a");
+            submit_import_selected_sessions(&h.cx, &state);
+            assert!(state.import_sessions.borrow().importing);
+
+            // Lagged + recovery abort marks A uncertain and unlocks modal.
+            let _ = drv.borrow_mut().process_frames(
+                &h.ui,
+                vec![
+                    SubscriberFrame::Lagged { missed_from_seq: 1 },
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 2,
+                        event: CoreEvent::Error {
+                            operation: "LoadInitialState".to_owned(),
+                            message: "db busy".to_owned(),
+                        },
+                    }),
+                ],
+                1,
+            );
+            sync_overlay_transitions(&h.cx, &state);
+            deliver_core_event(&h.ui, CoreEvent::LocalSessionsScanned(scan_ab()));
+
+            // Submit accepted batch B (`ext-b`).
+            {
+                let mut imp = state.import_sessions.borrow_mut();
+                imp.selected_keys.clear();
+                imp.toggle_selection(HarnessKind::Codex, "ext-b");
+            }
+            submit_import_selected_sessions(&h.cx, &state);
+            assert!(state.import_sessions.borrow().importing);
+            assert!(
+                state
+                    .import_sessions
+                    .borrow()
+                    .active_import_batch_seq
+                    .is_some()
+            );
+
+            let intents_before = h.emitted_intents.borrow().len();
+            let ev_a = CoreEvent::LocalSessionsImported(make_outcome("thr-g05-a", "ext-a"));
+            let ev_b = CoreEvent::LocalSessionsImported(make_outcome("thr-g05-b", "ext-b"));
+            let frames = if reverse_order {
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 3,
+                        event: ev_b,
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 4,
+                        event: ev_a,
+                    }),
+                ]
+            } else {
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 3,
+                        event: ev_a,
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 4,
+                        event: ev_b,
+                    }),
+                ]
+            };
+            let _ = drv.borrow_mut().process_frames(&h.ui, frames, 2);
+
+            assert!(!state.import_sessions.borrow().importing);
+            assert!(
+                state
+                    .import_sessions
+                    .borrow()
+                    .active_import_batch_seq
+                    .is_none()
+            );
+            let new_intents = &h.emitted_intents.borrow()[intents_before..];
+            let close_count = new_intents
+                .iter()
+                .filter(|i| matches!(i, UiIntent::CloseImportModal))
+                .count();
+            assert_eq!(
+                close_count, 1,
+                "G05(reverse={reverse_order}): modal must close EXACTLY once for B"
+            );
+            let selected_tids: Vec<String> = new_intents
+                .iter()
+                .filter_map(|i| match i {
+                    UiIntent::SelectThread { thread_id, .. } => Some(thread_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                selected_tids,
+                vec!["thr-g05-b".to_owned()],
+                "G05(reverse={reverse_order}): must navigate strictly to B's thread, NEVER A"
+            );
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 2 (G06): B queued in Backpressure (unaccepted) while A is uncertain.
+    // A's outcome or error MUST NOT settle B; test BOTH withdraw (0 sends) AND
+    // backpressure release (1 send + clean settlement)!
+    // -------------------------------------------------------------------------
+    for withdraw_b in [true, false] {
+        let mut store = WorkbenchStore::empty_state();
+        store
+            .workspaces
+            .push(WorkspaceProject::from_local_path("ws-1", "/repo/g06"));
+        store.active_workspace_id = "ws-1".to_owned();
+
+        with_test_harness(store, |h| {
+            let state = state_for_store(&h.ui);
+            let bp_on = Rc::new(Cell::new(false));
+            let b_sends = Rc::new(Cell::new(0usize));
+            {
+                let bp_c = Rc::clone(&bp_on);
+                let bs_c = Rc::clone(&b_sends);
+                *h.ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                    if bp_c.get() {
+                        return Err(CommandSendError::Backpressure {
+                            command: Box::new(cmd),
+                            capacity: 1,
+                        });
+                    }
+                    if let UiCommand::ImportLocalSessions { ref items, .. } = cmd
+                        && items.iter().any(|it| it.external_session_id == "ext-b")
+                    {
+                        bs_c.set(bs_c.get() + 1);
+                    }
+                    Ok(SendDisposition::Queued)
+                }));
+            }
+            let drv = Rc::new(RefCell::new(PumpDriver::new()));
+            install_driver_recovery_hooks(&drv, &h.ui, None);
+
+            h.cx.dispatch(UiIntent::OpenImportModal);
+            sync_overlay_transitions(&h.cx, &state);
+            let scan_ab = || LocalSessionScanSummary {
+                sessions: vec![
+                    sample_discovered(HarnessKind::Codex, "ext-a", "A", "/repo/g06", false, None),
+                    sample_discovered(HarnessKind::Codex, "ext-b", "B", "/repo/g06", false, None),
+                ],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            };
+            deliver_core_event(&h.ui, CoreEvent::LocalSessionsScanned(scan_ab()));
+            state
+                .import_sessions
+                .borrow_mut()
+                .toggle_selection(HarnessKind::Codex, "ext-a");
+            submit_import_selected_sessions(&h.cx, &state);
+
+            // Mark A uncertain via Lagged + abort.
+            let _ = drv.borrow_mut().process_frames(
+                &h.ui,
+                vec![
+                    SubscriberFrame::Lagged { missed_from_seq: 1 },
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 2,
+                        event: CoreEvent::Error {
+                            operation: "LoadInitialState".to_owned(),
+                            message: "busy".to_owned(),
+                        },
+                    }),
+                ],
+                1,
+            );
+            sync_overlay_transitions(&h.cx, &state);
+            deliver_core_event(&h.ui, CoreEvent::LocalSessionsScanned(scan_ab()));
+
+            // Submit B while backpressure is armed -> B is queued UNACCEPTED!
+            bp_on.set(true);
+            {
+                let mut imp = state.import_sessions.borrow_mut();
+                imp.selected_keys.clear();
+                imp.toggle_selection(HarnessKind::Codex, "ext-b");
+            }
+            submit_import_selected_sessions(&h.cx, &state);
+            let b_seq = state
+                .import_sessions
+                .borrow()
+                .active_import_batch_seq
+                .expect("B active_import_batch_seq");
+            assert!(h.ui.is_import_batch_queued_unaccepted(b_seq));
+            let b_origin = state.import_sessions.borrow().import_origin_target.clone();
+
+            // A's late outcome (when withdraw_b) or A's late error (when !withdraw_b) arrives
+            // while B is still queued unaccepted -> MUST NOT unlock/settle/jump B!
+            let intents_before_a = h.emitted_intents.borrow().len();
+            let ev_a = if withdraw_b {
+                CoreEvent::LocalSessionsImported(make_outcome("thr-g06-a", "ext-a"))
+            } else {
+                CoreEvent::Error {
+                    operation: "ImportLocalSessions".to_owned(),
+                    message: "late A error".to_owned(),
+                }
+            };
+            let _ = drv.borrow_mut().process_frames(
+                &h.ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 3,
+                    event: ev_a,
+                })],
+                2,
+            );
+            assert!(
+                state.import_sessions.borrow().importing,
+                "G06: late A event MUST NOT unlock queued-unaccepted B"
+            );
+            assert_eq!(
+                state.import_sessions.borrow().active_import_batch_seq,
+                Some(b_seq)
+            );
+            assert_eq!(
+                state.import_sessions.borrow().import_origin_target,
+                b_origin
+            );
+            assert!(h.ui.is_import_batch_queued_unaccepted(b_seq));
+            assert!(
+                !h.emitted_intents.borrow()[intents_before_a..]
+                    .iter()
+                    .any(|i| matches!(
+                        i,
+                        UiIntent::CloseImportModal | UiIntent::SelectThread { .. }
+                    ))
+            );
+
+            if withdraw_b {
+                assert!(withdraw_queued_import_from_modal(&h.cx, &state));
+                assert!(!state.import_sessions.borrow().importing);
+                bp_on.set(false);
+                let _ = retry_backpressured_commands(&h.ui);
+                assert_eq!(b_sends.get(), 0, "G06: withdrawn B must have 0 sends");
+            } else {
+                bp_on.set(false);
+                let sent = retry_backpressured_commands(&h.ui);
+                assert_eq!(sent, 1);
+                assert_eq!(b_sends.get(), 1, "G06: released B must send EXACTLY once");
+                let intents_before_b = h.emitted_intents.borrow().len();
+                let _ = drv.borrow_mut().process_frames(
+                    &h.ui,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: 4,
+                        event: CoreEvent::LocalSessionsImported(make_outcome("thr-g06-b", "ext-b")),
+                    })],
+                    3,
+                );
+                assert!(!state.import_sessions.borrow().importing);
+                assert!(
+                    h.emitted_intents.borrow()[intents_before_b..]
+                        .iter()
+                        .any(|i| matches!(i, UiIntent::SelectThread { thread_id, .. } if thread_id == "thr-g06-b"))
+                );
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 3 (G07 + H08): Three-batch sequence A(1: ext-a) -> B(2: ext-b1,b2) error ->
+    // C(1: ext-c) -> A late ok -> C real ok, PLUS H08 in-flight scan channel close!
+    // -------------------------------------------------------------------------
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/g07"));
+    store.active_workspace_id = "ws-1".to_owned();
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        *h.ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        let drv = Rc::new(RefCell::new(PumpDriver::new()));
+        install_driver_recovery_hooks(&drv, &h.ui, None);
+
+        let scan_all = || LocalSessionScanSummary {
+            sessions: vec![
+                sample_discovered(HarnessKind::Codex, "ext-a", "A", "/repo/g07", false, None),
+                sample_discovered(HarnessKind::Codex, "ext-b1", "B1", "/repo/g07", false, None),
+                sample_discovered(HarnessKind::Codex, "ext-b2", "B2", "/repo/g07", false, None),
+                sample_discovered(HarnessKind::Codex, "ext-c", "C", "/repo/g07", false, None),
+            ],
+            skipped_count: 0,
+            skipped_samples: Vec::new(),
+        };
+
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(&h.ui, CoreEvent::LocalSessionsScanned(scan_all()));
+
+        // 1. A(1: ext-a) accepted, then Lagged+abort -> A uncertain.
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-a");
+        submit_import_selected_sessions(&h.cx, &state);
+        let _ = drv.borrow_mut().process_frames(
+            &h.ui,
+            vec![
+                SubscriberFrame::Lagged { missed_from_seq: 1 },
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::Error {
+                        operation: "LoadInitialState".to_owned(),
+                        message: "lag abort".to_owned(),
+                    },
+                }),
+            ],
+            1,
+        );
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(&h.ui, CoreEvent::LocalSessionsScanned(scan_all()));
+
+        // 2. B(2: ext-b1, ext-b2) accepted -> Error("ImportLocalSessions") unlocks modal safely
+        //    WITHOUT deleting A from candidate pool!
+        {
+            let mut imp = state.import_sessions.borrow_mut();
+            imp.selected_keys.clear();
+            imp.toggle_selection(HarnessKind::Codex, "ext-b1");
+            imp.toggle_selection(HarnessKind::Codex, "ext-b2");
+        }
+        submit_import_selected_sessions(&h.cx, &state);
+        let _ = drv.borrow_mut().process_frames(
+            &h.ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 3,
+                event: CoreEvent::Error {
+                    operation: "ImportLocalSessions".to_owned(),
+                    message: "B map read failed".to_owned(),
+                },
+            })],
+            2,
+        );
+        assert!(!state.import_sessions.borrow().importing);
+
+        // 3. C(1: ext-c) accepted!
+        deliver_core_event(&h.ui, CoreEvent::LocalSessionsScanned(scan_all()));
+        {
+            let mut imp = state.import_sessions.borrow_mut();
+            imp.selected_keys.clear();
+            imp.toggle_selection(HarnessKind::Codex, "ext-c");
+        }
+        submit_import_selected_sessions(&h.cx, &state);
+        let c_seq = state
+            .import_sessions
+            .borrow()
+            .active_import_batch_seq
+            .expect("C active_import_batch_seq");
+        let c_origin = state.import_sessions.borrow().import_origin_target.clone();
+
+        // 4. Late A(1: ext-a) arrives -> positive key veto rejects C despite count 1 == 1!
+        let intents_before_a = h.emitted_intents.borrow().len();
+        let _ = drv.borrow_mut().process_frames(
+            &h.ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 4,
+                event: CoreEvent::LocalSessionsImported(make_outcome("thr-g07-a", "ext-a")),
+            })],
+            3,
+        );
+        assert!(
+            state.import_sessions.borrow().importing,
+            "G07: late A(1: ext-a) MUST NOT mis-settle active C(1: ext-c)"
+        );
+        assert_eq!(
+            state.import_sessions.borrow().active_import_batch_seq,
+            Some(c_seq)
+        );
+        assert_eq!(
+            state.import_sessions.borrow().import_origin_target,
+            c_origin
+        );
+        assert!(
+            !h.emitted_intents.borrow()[intents_before_a..]
+                .iter()
+                .any(|i| matches!(
+                    i,
+                    UiIntent::CloseImportModal | UiIntent::SelectThread { .. }
+                ))
+        );
+
+        // 5. Real C(1: ext-c) arrives -> settles C ONCE and focuses thr-g07-c!
+        let intents_before_c = h.emitted_intents.borrow().len();
+        let _ = drv.borrow_mut().process_frames(
+            &h.ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 5,
+                event: CoreEvent::LocalSessionsImported(make_outcome("thr-g07-c", "ext-c")),
+            })],
+            4,
+        );
+        assert!(!state.import_sessions.borrow().importing);
+        assert!(
+            h.emitted_intents.borrow()[intents_before_c..]
+                .iter()
+                .any(|i| matches!(i, UiIntent::CloseImportModal))
+        );
+        assert!(h.emitted_intents.borrow()[intents_before_c..].iter().any(
+            |i| matches!(i, UiIntent::SelectThread { thread_id, .. } if thread_id == "thr-g07-c")
+        ));
+
+        // 6. H08: in-flight scanning interrupted by event-channel closure clears `scanning` and
+        //    surfaces explicit interruption error on sync!
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        state.import_sessions.borrow_mut().scanning = true;
+        drv.borrow_mut().handle_event_channel_closed(&h.ui);
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(
+            !state.import_sessions.borrow().scanning,
+            "H08: handle_event_channel_closed must interrupt active local-session scan"
+        );
+        assert!(
+            state
+                .import_sessions
+                .borrow()
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("中断")),
+            "H08: interruption notice must be surfaced in modal"
         );
     });
 }

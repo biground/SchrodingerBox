@@ -305,6 +305,10 @@ impl PumpDriver {
             "后台事件通道已关闭，未送达请求已取消",
         );
         let mut dirty = DirtyFlags::default();
+        // H08: always bump overlay & transient domains on event-channel closure so active
+        // local-session scans (`imp.scanning == true`) immediately surface interruption state.
+        dirty.overlay = true;
+        dirty.transient = true;
         let accepted_import_seq = ui
             .transient
             .borrow_mut()
@@ -674,7 +678,48 @@ impl PumpDriver {
                     self.stopped = true;
                 }
                 EffectRequest::DispatchCommand(cmd) => {
-                    outcome.push_command(*cmd);
+                    // G01 + P1-1: re-verify live remote pending slot before pushing ordinary
+                    // `LoadRemoteTranscriptPage` successors to `outcome.commands` as well!
+                    let allow = match &*cmd {
+                        UiCommand::LoadRemoteTranscriptPage {
+                            host_id,
+                            thread_id,
+                            before_seq,
+                            after_seq,
+                            ..
+                        } => {
+                            let (dir, cursor) = super::dispatch::remote_page_direction_and_cursor(
+                                *before_seq,
+                                *after_seq,
+                            );
+                            ui.page_coordinator
+                                .borrow()
+                                .has_remote_pending_slot(host_id, thread_id, dir, cursor)
+                        }
+                        _ => true,
+                    };
+                    if allow {
+                        outcome.push_command(*cmd);
+                    }
+                }
+                EffectRequest::DispatchRemoteDisambiguationConfirm {
+                    host_id,
+                    thread_id,
+                    direction,
+                    generation,
+                    command,
+                } => {
+                    // G01: re-verify that the disambiguating pending slot was NOT already settled
+                    // or drained by a later frame in this same batch before pushing to `outcome`.
+                    let still_pending = ui
+                        .page_coordinator
+                        .borrow()
+                        .has_remote_disambiguating_pending(
+                            &host_id, &thread_id, direction, generation,
+                        );
+                    if still_pending {
+                        outcome.push_command(*command);
+                    }
                 }
                 EffectRequest::DispatchTrackedRead {
                     command,
@@ -970,8 +1015,21 @@ impl PumpDriver {
                 // before `reduce()` AND emit one bounded confirmation re-fetch so recovery still
                 // succeeds if the old reply was genuinely lost in a second `Lagged` overflow!
                 let prefs_for_classify = ui.preferences.get_untracked();
-                let current_stage_queued_in_backpressure =
-                    ui.pending_backpressure.borrow().iter().any(|entry| {
+                // G03: during `AwaitingPinnedHydration`, treat a current-stage recovery command
+                // still sitting unsent in this same batch's `outcome.recovery_commands` /
+                // `outcome.post_ack_commands` identically to a backpressured unaccepted command so
+                // an earlier/delegated frame in the same batch can NEVER consume or skip a
+                // not-yet-dispatched recovery hydration read!
+                let current_stage_pending_in_batch = matches!(
+                    self.recovery.stage,
+                    RecoveryStage::AwaitingPinnedHydration { .. }
+                ) && outcome
+                    .recovery_commands
+                    .iter()
+                    .chain(outcome.post_ack_commands.iter())
+                    .any(|rcmd| self.recovery.is_command_valid(rcmd));
+                let current_stage_queued_in_backpressure = current_stage_pending_in_batch
+                    || ui.pending_backpressure.borrow().iter().any(|entry| {
                         entry
                             .recovery
                             .as_ref()
@@ -1040,12 +1098,16 @@ impl PumpDriver {
                     _ => None,
                 };
                 if matches!(&other, CoreEvent::PinnedThreadsHydrated { .. }) {
-                    // E04: hand the exact classifier-matched `(ticket, covered_thread_ids)` to
-                    // `reduce()` so reducer and RecoveryCoordinator share one authoritative owner.
+                    // E04 + G03: hand the exact classifier-matched `(ticket, covered_thread_ids)`
+                    // and partial/absent recovery hydration metadata to `reduce()` so reducer and
+                    // RecoveryCoordinator share one authoritative owner.
                     let matched_permit = self.recovery.take_last_matched_hydrate_permit();
-                    ui.transient
-                        .borrow_mut()
-                        .current_frame_matched_hydrate_permit = matched_permit;
+                    let is_partial_recovery = self.recovery.is_last_recovery_hydrate_partial();
+                    let recovery_absent_ids = self.recovery.take_last_recovery_hydrate_absent_ids();
+                    let mut tr = ui.transient.borrow_mut();
+                    tr.current_frame_matched_hydrate_permit = matched_permit;
+                    tr.current_frame_partial_recovery_hydrate = is_partial_recovery;
+                    tr.current_frame_recovery_absent_ids = recovery_absent_ids;
                 }
                 let effects_before = effects.len();
                 reduce(ui, other, dirty, effects);
@@ -1106,6 +1168,12 @@ impl PumpDriver {
                                     self.recovery.add_expected_recovery_hydrate_ids(
                                         &missing_uncertain_locals,
                                     );
+                                    let page0_covered = ui
+                                        .transient
+                                        .borrow()
+                                        .last_initial_state_page0_local_ids
+                                        .clone();
+                                    self.recovery.mark_initial_page0_covered(&page0_covered);
                                     let _ = ui.arm_hydration_guard(&prefs_snapshot);
                                 } else if !missing_uncertain_locals.is_empty() {
                                     let reload_local = self
@@ -1538,11 +1606,11 @@ fn reset_in_flight_reads_on_lagged(
         // `Lagged` never silently skips an earlier-numbered queued successor (`C3`)!
         if let Some(lost) = coord.older_in_flight.take() {
             coord.remove_request_tracking(lost.consumer, PageDirection::Older, lost.generation);
-            coord.invalidated_generations.insert((
+            coord.record_invalidated_generation(
                 lost.consumer,
                 PageDirection::Older,
                 lost.generation,
-            ));
+            );
             coord.last_error =
                 Some("事件通道 Lagged 溢出，已暂停读后继直至恢复快照确认".to_owned());
             coord.fence_notice_active = true;
@@ -1550,11 +1618,11 @@ fn reset_in_flight_reads_on_lagged(
         }
         if let Some(lost) = coord.newer_in_flight.take() {
             coord.remove_request_tracking(lost.consumer, PageDirection::Newer, lost.generation);
-            coord.invalidated_generations.insert((
+            coord.record_invalidated_generation(
                 lost.consumer,
                 PageDirection::Newer,
                 lost.generation,
-            ));
+            );
             coord.last_error =
                 Some("事件通道 Lagged 溢出，已暂停读后继直至恢复快照确认".to_owned());
             coord.fence_notice_active = true;
@@ -1663,12 +1731,15 @@ fn reset_in_flight_reads_on_lagged(
     // same batch (both in `effects` and in `outcome.commands`), keeping `command_read_metas` 1:1
     // aligned so zero read/remote-page commands can escape under the newly-armed fence!
     effects.retain(|eff| {
-        !matches!(eff, EffectRequest::DispatchTrackedRead { .. })
-            && !matches!(
-                eff,
-                EffectRequest::DispatchCommand(cmd)
-                    if matches!(**cmd, UiCommand::LoadRemoteTranscriptPage { .. })
-            )
+        !matches!(
+            eff,
+            EffectRequest::DispatchTrackedRead { .. }
+                | EffectRequest::DispatchRemoteDisambiguationConfirm { .. }
+        ) && !matches!(
+            eff,
+            EffectRequest::DispatchCommand(cmd)
+                if matches!(**cmd, UiCommand::LoadRemoteTranscriptPage { .. })
+        )
     });
     if outcome.command_read_metas.iter().any(Option::is_some)
         || outcome
@@ -5644,6 +5715,579 @@ mod wave2b_r2_tests {
                 assert!(
                     coord.abandoned_remote_in_flight_counts.len() <= 32,
                     "F14: abandoned_remote_in_flight_counts must stay bounded <= 32"
+                );
+            }
+        });
+        owner.dispose();
+    }
+
+    #[test]
+    fn g01_and_h10_same_batch_disambiguation_confirm_cancelled_and_aux_caps_enforced() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
+        use workbench_core::model::ActiveRemoteThreadState;
+        use workbench_core::peer::{RemoteResyncReason, RemoteThreadSummary};
+
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {
+            let make_remote_model = |host: &str, tid: &str| {
+                let mut model = WorkbenchStore::empty_state();
+                let rem_summary = RemoteThreadSummary {
+                    host_id: host.to_owned(),
+                    shared_workspace_id: "sw-g01".to_owned(),
+                    thread_id: tid.to_owned(),
+                    title: format!("远端 {tid}"),
+                    harness: workbench_core::model::HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
+                    state: workbench_core::model::ThreadRunState::Idle,
+                    updated_label: "刚刚".to_owned(),
+                    updated_at_ms: 1,
+                    total_transcript_items: 100,
+                    parent_thread_id: None,
+                    delegation_request_id: None,
+                    delegation_phase: None,
+                    pending_interaction_count: 0,
+                };
+                model.active_remote_thread =
+                    Some(ActiveRemoteThreadState::from_opened_with_pending(
+                        host.to_owned(),
+                        "Peer G01".to_owned(),
+                        rem_summary,
+                        TranscriptPage {
+                            thread_id: tid.to_owned(),
+                            items: make_seq_items("g01", 50..=59),
+                            total_items: 100,
+                            earliest_seq: Some(50),
+                            latest_seq: Some(59),
+                            has_more: true,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        },
+                        Vec::new(),
+                        1,
+                    ));
+                model
+            };
+
+            // 1. Sub-case A: Same-batch `[Old Error, P(before=50) success]` -> ONLY Q(before=40)
+            //    is emitted & sent (ZERO duplicate P confirm read!), then Q's error cleanly fails Q.
+            {
+                let ui = make_ui(make_remote_model("peer-g01a", "thr-g01a"));
+                let sent_cursors: Rc<RefCell<Vec<Option<i64>>>> = Rc::new(RefCell::new(Vec::new()));
+                {
+                    let sc_c = Rc::clone(&sent_cursors);
+                    *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                        if let UiCommand::LoadRemoteTranscriptPage { before_seq, .. } = cmd {
+                            sc_c.borrow_mut().push(before_seq);
+                        }
+                        Ok(SendDisposition::Queued)
+                    }));
+                }
+                let notices = Rc::new(RefCell::new(Vec::<PageOutcomeNotice>::new()));
+                let n_c = Rc::clone(&notices);
+                ui.page_outcomes
+                    .subscribe(move |_, notice| n_c.borrow_mut().push(notice.clone()));
+
+                ui.page_coordinator
+                    .borrow_mut()
+                    .note_abandoned_remote_in_flight("peer-g01a".to_owned(), "thr-g01a".to_owned());
+                handle_intent(
+                    &ui,
+                    UiIntent::DispatchCore(Box::new(UiCommand::LoadRemoteTranscriptPage {
+                        host_id: "peer-g01a".to_owned(),
+                        shared_workspace_id: Some("sw-g01".to_owned()),
+                        thread_id: "thr-g01a".to_owned(),
+                        before_seq: Some(50),
+                        after_seq: None,
+                        limit: 10,
+                    })),
+                );
+                handle_intent(
+                    &ui,
+                    UiIntent::DispatchCore(Box::new(UiCommand::LoadRemoteTranscriptPage {
+                        host_id: "peer-g01a".to_owned(),
+                        shared_workspace_id: Some("sw-g01".to_owned()),
+                        thread_id: "thr-g01a".to_owned(),
+                        before_seq: Some(40),
+                        after_seq: None,
+                        limit: 10,
+                    })),
+                );
+                sent_cursors.borrow_mut().clear();
+
+                let mut drv = PumpDriver::new();
+                let out = drv.process_frames(
+                    &ui,
+                    vec![
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 1,
+                            event: CoreEvent::Error {
+                                operation: "LoadRemoteTranscriptPage(peer-g01a/thr-g01a)"
+                                    .to_owned(),
+                                message: "old abandoned error".to_owned(),
+                            },
+                        }),
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 2,
+                            event: CoreEvent::RemoteThreadResynced {
+                                host_id: "peer-g01a".to_owned(),
+                                thread_id: "thr-g01a".to_owned(),
+                                items: make_seq_items("g01a", 40..=49),
+                                latest_seq: Some(59),
+                                thread: None,
+                                pending_interactions: Vec::new(),
+                                reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+                            },
+                        }),
+                    ],
+                    1,
+                );
+                assert_eq!(
+                    out.commands.len(),
+                    1,
+                    "G01: out.commands must contain ONLY Q(before=40), pruning P's confirm read"
+                );
+                for cmd in out.commands {
+                    assert!(dispatch_core_command(&ui, cmd).is_ok());
+                }
+                assert_eq!(
+                    *sent_cursors.borrow(),
+                    vec![Some(40)],
+                    "G01: dispatch count must be +1 for Q(before=40) ONLY (zero P confirm read!)"
+                );
+                assert_eq!(
+                    ui.page_coordinator
+                        .borrow()
+                        .remote_duplicate_twin_count("peer-g01a", "thr-g01a"),
+                    0
+                );
+                assert_eq!(notices.borrow().len(), 1);
+                assert_eq!(notices.borrow()[0].cursor_seq, 50);
+                assert!(matches!(
+                    notices.borrow()[0].outcome,
+                    PageOutcomeKind::Landed { .. }
+                ));
+
+                // Q's own error cleanly fails Q (single terminal notice).
+                let _ = drv.process_frames(
+                    &ui,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: 3,
+                        event: CoreEvent::Error {
+                            operation: "LoadRemoteTranscriptPage(peer-g01a/thr-g01a)".to_owned(),
+                            message: "real Q error".to_owned(),
+                        },
+                    })],
+                    2,
+                );
+                assert_eq!(notices.borrow().len(), 2);
+                assert_eq!(notices.borrow()[1].cursor_seq, 40);
+                assert!(matches!(
+                    notices.borrow()[1].outcome,
+                    PageOutcomeKind::Failed { .. }
+                ));
+            }
+
+            // 2. Sub-case B: Same-batch `[Old Error, P real Error]` -> ONLY Q(before=40) sent,
+            //    P gets 1 Failed, and Q's real page cleanly lands!
+            {
+                let ui = make_ui(make_remote_model("peer-g01b", "thr-g01b"));
+                let sent_cursors: Rc<RefCell<Vec<Option<i64>>>> = Rc::new(RefCell::new(Vec::new()));
+                {
+                    let sc_c = Rc::clone(&sent_cursors);
+                    *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                        if let UiCommand::LoadRemoteTranscriptPage { before_seq, .. } = cmd {
+                            sc_c.borrow_mut().push(before_seq);
+                        }
+                        Ok(SendDisposition::Queued)
+                    }));
+                }
+                let notices = Rc::new(RefCell::new(Vec::<PageOutcomeNotice>::new()));
+                let n_c = Rc::clone(&notices);
+                ui.page_outcomes
+                    .subscribe(move |_, notice| n_c.borrow_mut().push(notice.clone()));
+
+                ui.page_coordinator
+                    .borrow_mut()
+                    .note_abandoned_remote_in_flight("peer-g01b".to_owned(), "thr-g01b".to_owned());
+                handle_intent(
+                    &ui,
+                    UiIntent::DispatchCore(Box::new(UiCommand::LoadRemoteTranscriptPage {
+                        host_id: "peer-g01b".to_owned(),
+                        shared_workspace_id: Some("sw-g01".to_owned()),
+                        thread_id: "thr-g01b".to_owned(),
+                        before_seq: Some(50),
+                        after_seq: None,
+                        limit: 10,
+                    })),
+                );
+                handle_intent(
+                    &ui,
+                    UiIntent::DispatchCore(Box::new(UiCommand::LoadRemoteTranscriptPage {
+                        host_id: "peer-g01b".to_owned(),
+                        shared_workspace_id: Some("sw-g01".to_owned()),
+                        thread_id: "thr-g01b".to_owned(),
+                        before_seq: Some(40),
+                        after_seq: None,
+                        limit: 10,
+                    })),
+                );
+                sent_cursors.borrow_mut().clear();
+
+                let mut drv = PumpDriver::new();
+                let out = drv.process_frames(
+                    &ui,
+                    vec![
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 1,
+                            event: CoreEvent::Error {
+                                operation: "LoadRemoteTranscriptPage(peer-g01b/thr-g01b)"
+                                    .to_owned(),
+                                message: "old error".to_owned(),
+                            },
+                        }),
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 2,
+                            event: CoreEvent::Error {
+                                operation: "LoadRemoteTranscriptPage(peer-g01b/thr-g01b)"
+                                    .to_owned(),
+                                message: "real P error".to_owned(),
+                            },
+                        }),
+                    ],
+                    1,
+                );
+                assert_eq!(out.commands.len(), 1);
+                for cmd in out.commands {
+                    assert!(dispatch_core_command(&ui, cmd).is_ok());
+                }
+                assert_eq!(*sent_cursors.borrow(), vec![Some(40)]);
+                assert_eq!(notices.borrow().len(), 1);
+                assert_eq!(notices.borrow()[0].cursor_seq, 50);
+                assert!(matches!(
+                    notices.borrow()[0].outcome,
+                    PageOutcomeKind::Failed { .. }
+                ));
+
+                // Q's real page lands cleanly!
+                let _ = drv.process_frames(
+                    &ui,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: 3,
+                        event: CoreEvent::RemoteThreadResynced {
+                            host_id: "peer-g01b".to_owned(),
+                            thread_id: "thr-g01b".to_owned(),
+                            items: make_seq_items("g01b", 30..=39),
+                            latest_seq: Some(59),
+                            thread: None,
+                            pending_interactions: Vec::new(),
+                            reason: RemoteResyncReason::OlderHistoryPage { has_more: false },
+                        },
+                    })],
+                    2,
+                );
+                assert_eq!(notices.borrow().len(), 2);
+                assert_eq!(notices.borrow()[1].cursor_seq, 40);
+                assert!(matches!(
+                    notices.borrow()[1].outcome,
+                    PageOutcomeKind::Landed { .. }
+                ));
+            }
+
+            // 3. Sub-case C: Same-batch `[Old Error, RemoteThreadClosed]` -> 0 commands sent!
+            //    Plus backpressure send-time guard + H10 hard caps!
+            {
+                let ui = make_ui(make_remote_model("peer-g01c", "thr-g01c"));
+                let sent_pages = Rc::new(Cell::new(0usize));
+                {
+                    let sp_c = Rc::clone(&sent_pages);
+                    *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                        if matches!(cmd, UiCommand::LoadRemoteTranscriptPage { .. }) {
+                            sp_c.set(sp_c.get() + 1);
+                        }
+                        Ok(SendDisposition::Queued)
+                    }));
+                }
+                let notices = Rc::new(RefCell::new(Vec::<PageOutcomeNotice>::new()));
+                let n_c = Rc::clone(&notices);
+                ui.page_outcomes
+                    .subscribe(move |_, notice| n_c.borrow_mut().push(notice.clone()));
+
+                ui.page_coordinator
+                    .borrow_mut()
+                    .note_abandoned_remote_in_flight("peer-g01c".to_owned(), "thr-g01c".to_owned());
+                handle_intent(
+                    &ui,
+                    UiIntent::DispatchCore(Box::new(UiCommand::LoadRemoteTranscriptPage {
+                        host_id: "peer-g01c".to_owned(),
+                        shared_workspace_id: Some("sw-g01".to_owned()),
+                        thread_id: "thr-g01c".to_owned(),
+                        before_seq: Some(50),
+                        after_seq: None,
+                        limit: 10,
+                    })),
+                );
+                sent_pages.set(0);
+
+                let mut drv = PumpDriver::new();
+                let out = drv.process_frames(
+                    &ui,
+                    vec![
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 1,
+                            event: CoreEvent::Error {
+                                operation: "LoadRemoteTranscriptPage(peer-g01c/thr-g01c)"
+                                    .to_owned(),
+                                message: "old error".to_owned(),
+                            },
+                        }),
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 2,
+                            event: CoreEvent::RemoteThreadClosed {
+                                host_id: "peer-g01c".to_owned(),
+                                thread_id: "thr-g01c".to_owned(),
+                            },
+                        }),
+                    ],
+                    1,
+                );
+                assert!(
+                    out.commands.is_empty(),
+                    "G01: same-batch RemoteThreadClosed must prune pending confirm read"
+                );
+                assert_eq!(sent_pages.get(), 0);
+                assert_eq!(notices.borrow().len(), 1);
+                assert!(matches!(
+                    notices.borrow()[0].outcome,
+                    PageOutcomeKind::Failed { .. }
+                ));
+
+                // Stale backpressured LoadRemoteTranscriptPage with no pending slot sends 0!
+                ui.pending_backpressure
+                    .borrow_mut()
+                    .push(crate::store::BackpressuredCommand::new(
+                        UiCommand::LoadRemoteTranscriptPage {
+                            host_id: "peer-g01c".to_owned(),
+                            shared_workspace_id: Some("sw-g01".to_owned()),
+                            thread_id: "thr-g01c".to_owned(),
+                            before_seq: Some(50),
+                            after_seq: None,
+                            limit: 10,
+                        },
+                        true,
+                    ));
+                assert_eq!(retry_backpressured_commands(&ui), 0);
+                assert_eq!(sent_pages.get(), 0);
+
+                // H10: hard caps on `invalidated_generations` (<= 256) and remote aux maps (<= 32)
+                // even when all targets have active slots!
+                let mut coord = ui.page_coordinator.borrow_mut();
+                for g in 1..=300u64 {
+                    coord.record_invalidated_generation(
+                        PageConsumer::Transcript,
+                        PageDirection::Older,
+                        g,
+                    );
+                }
+                assert!(
+                    coord.invalidated_generations.len() <= 256,
+                    "H10: invalidated_generations must be strictly capped <= 256"
+                );
+                assert!(
+                    coord.invalidated_generations.contains(&(
+                        PageConsumer::Transcript,
+                        PageDirection::Older,
+                        300
+                    )),
+                    "H10: newest invalidated generations must be preserved when evicting oldest"
+                );
+                for idx in 0..40usize {
+                    let h = format!("peer-h10-{idx:02}");
+                    let t = format!("thr-h10-{idx:02}");
+                    coord.remote_in_flight_pages.push_back((
+                        crate::store::ActivePageRequest {
+                            consumer: PageConsumer::Transcript,
+                            host_id: Some(h.clone()),
+                            thread_id: t.clone(),
+                            direction: PageDirection::Older,
+                            cursor_seq: 10,
+                            limit: 10,
+                            until_seq: None,
+                            generation: (idx as u64) + 1,
+                        },
+                        None,
+                    ));
+                    coord.note_abandoned_remote_in_flight(h.clone(), t.clone());
+                    coord.note_remote_duplicate_twin(h, t);
+                }
+                assert!(
+                    coord.abandoned_remote_in_flight_counts.len() <= 32,
+                    "H10: abandoned_remote_in_flight_counts must stay strictly <= 32 even with active slots"
+                );
+                assert!(
+                    coord.remote_duplicate_twin_counts.len() <= 32,
+                    "H10: remote_duplicate_twin_counts must stay strictly <= 32 even with active slots"
+                );
+            }
+
+            // 4. Sub-case D & E (R-213m P1-1): Same-batch `[P ok promoting queued Q, ThreadSelected(local)]`
+            //    AND `[P ok promoting queued Q, RemoteThreadClosed]`:
+            //    Q MUST be pruned from `out.commands` (0 sends), `transport_disconnected` MUST
+            //    stay `false`, NO `"core-disconnected"` Toast, and pre-queued approval/import locks
+            //    MUST stay intact; direct stale `dispatch_core_command(LoadRemoteTranscriptPage)`
+            //    also returns `Ok(Coalesced)` with 0 sends and 0 disconnect side effects!
+            for close_via_local_select in [true, false] {
+                let host = if close_via_local_select {
+                    "peer-g01d"
+                } else {
+                    "peer-g01e"
+                };
+                let tid = if close_via_local_select {
+                    "thr-g01d"
+                } else {
+                    "thr-g01e"
+                };
+                let mut m = make_remote_model(host, tid);
+                let local_thr = make_local_thread_with_window("thr-local-switch", 1, 10);
+                m.threads.push(local_thr.clone());
+                let ui = make_ui(m);
+                let sent_pages = Rc::new(Cell::new(0usize));
+                {
+                    let sp_c = Rc::clone(&sent_pages);
+                    *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                        if matches!(cmd, UiCommand::LoadRemoteTranscriptPage { .. }) {
+                            sp_c.set(sp_c.get() + 1);
+                        }
+                        Ok(SendDisposition::Queued)
+                    }));
+                }
+
+                // Pre-arm a queued approval lock to verify no fake disconnect wipes it!
+                let queued_key = crate::store::SharedInteractionKey {
+                    host_id: None,
+                    shared_workspace_id: None,
+                    thread_id: "thr-local-switch".to_owned(),
+                    interaction_id: "ia-keep".to_owned(),
+                };
+                let tok = ui
+                    .begin_interaction_submission_with_token(queued_key.clone())
+                    .expect("acquire keep lock");
+                ui.record_queued_approval_attempt(queued_key.clone(), tok);
+
+                // P(before=50) in flight, Q(before=40) queued.
+                handle_intent(
+                    &ui,
+                    UiIntent::DispatchCore(Box::new(UiCommand::LoadRemoteTranscriptPage {
+                        host_id: host.to_owned(),
+                        shared_workspace_id: Some("sw-g01".to_owned()),
+                        thread_id: tid.to_owned(),
+                        before_seq: Some(50),
+                        after_seq: None,
+                        limit: 10,
+                    })),
+                );
+                handle_intent(
+                    &ui,
+                    UiIntent::DispatchCore(Box::new(UiCommand::LoadRemoteTranscriptPage {
+                        host_id: host.to_owned(),
+                        shared_workspace_id: Some("sw-g01".to_owned()),
+                        thread_id: tid.to_owned(),
+                        before_seq: Some(40),
+                        after_seq: None,
+                        limit: 10,
+                    })),
+                );
+                sent_pages.set(0);
+
+                let second_event = if close_via_local_select {
+                    CoreEvent::ThreadSelected {
+                        thread: local_thr,
+                        tail_page: TranscriptPage {
+                            thread_id: "thr-local-switch".to_owned(),
+                            items: make_seq_items("loc", 1..=10),
+                            total_items: 10,
+                            earliest_seq: Some(1),
+                            latest_seq: Some(10),
+                            has_more: false,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        },
+                        draft: None,
+                        usage: None,
+                    }
+                } else {
+                    CoreEvent::RemoteThreadClosed {
+                        host_id: host.to_owned(),
+                        thread_id: tid.to_owned(),
+                    }
+                };
+                let mut drv = PumpDriver::new();
+                let out = drv.process_frames(
+                    &ui,
+                    vec![
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 1,
+                            event: CoreEvent::RemoteThreadResynced {
+                                host_id: host.to_owned(),
+                                thread_id: tid.to_owned(),
+                                items: make_seq_items("g01de", 40..=49),
+                                latest_seq: Some(59),
+                                thread: None,
+                                pending_interactions: Vec::new(),
+                                reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+                            },
+                        }),
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 2,
+                            event: second_event,
+                        }),
+                    ],
+                    1,
+                );
+                assert!(
+                    !out.commands
+                        .iter()
+                        .any(|c| matches!(c, UiCommand::LoadRemoteTranscriptPage { .. })),
+                    "P1-1: drained successor Q must be pruned from out.commands"
+                );
+                for cmd in out.commands {
+                    assert!(dispatch_core_command(&ui, cmd).is_ok());
+                }
+                // Even a direct stale dispatch of Q must return Ok(Coalesced) with 0 sends and
+                // ZERO global transport-disconnect side effects!
+                let stale_res = dispatch_core_command(
+                    &ui,
+                    UiCommand::LoadRemoteTranscriptPage {
+                        host_id: host.to_owned(),
+                        shared_workspace_id: Some("sw-g01".to_owned()),
+                        thread_id: tid.to_owned(),
+                        before_seq: Some(40),
+                        after_seq: None,
+                        limit: 10,
+                    },
+                );
+                assert!(matches!(stale_res, Ok(SendDisposition::Coalesced)));
+                assert_eq!(
+                    sent_pages.get(),
+                    0,
+                    "P1-1: drained successor Q must send 0 times"
+                );
+                assert!(
+                    !*ui.transport_disconnected.borrow(),
+                    "P1-1: drained remote page MUST NOT set transport_disconnected = true"
+                );
+                assert!(
+                    ui.toast
+                        .borrow()
+                        .current()
+                        .is_none_or(|t| !t.message.contains("后台核心已断开")),
+                    "P1-1: drained remote page MUST NOT emit core-disconnected Toast"
+                );
+                assert_eq!(
+                    ui.interaction_submission_state(&queued_key),
+                    Some(crate::store::SharedSubmissionState::InFlight),
+                    "P1-1: pre-queued approval lock MUST remain intact"
                 );
             }
         });
