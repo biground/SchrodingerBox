@@ -9892,6 +9892,26 @@ mod tests {
                 assert_eq!(*ui_pg.latest_selection.borrow(), sel_y_pg);
                 assert!(ui_pg.model.borrow().active_remote_thread.is_none());
 
+                // Malformed non-empty payload MUST be rejected without silently falling back to
+                // clearing the active remote draft target (`R-205f P2-5`)!
+                handle_intent(
+                    &ui_pg,
+                    UiIntent::Custom {
+                        domain: "composer",
+                        action: "acknowledge_unresolved_remote_creates".to_owned(),
+                        payload: Some("malformed-payload-no-sep".to_owned()),
+                    },
+                );
+                assert_eq!(
+                    ui_pg
+                        .unresolved_expired_remote_creates
+                        .borrow()
+                        .get(&(h_pg.to_owned(), sw_pg.to_owned()))
+                        .map(|q| q.len()),
+                    Some(1),
+                    "P2-5: unparseable non-empty payload must NOT silently clear current remote target"
+                );
+
                 // Explicit Custom intent WITHOUT payload resolves current remote draft target!
                 handle_intent(
                     &ui_pg,
@@ -9902,6 +9922,22 @@ mod tests {
                     },
                 );
                 assert!(ui_pg.unresolved_expired_remote_creates.borrow().is_empty());
+
+                // P2-5: when queue is already empty (`cleared == 0`) but a non-destructive
+                // verification reminder remains in `last_submit_rejection`, acknowledging clears
+                // the reminder cleanly!
+                ui_pg.transient.borrow_mut().last_submit_rejection = Some(
+                    "远端列表已加载到候选会话，已保留待核验保护；请核对侧栏后手动确认退出核验"
+                        .to_owned(),
+                );
+                assert_eq!(
+                    acknowledge_unresolved_remote_creates(&ui_pg, h_pg, sw_pg),
+                    0
+                );
+                assert!(
+                    ui_pg.transient.borrow().last_submit_rejection.is_none(),
+                    "P2-5: acknowledge with cleared==0 must clear stale verification reminder"
+                );
 
                 // Subsequent Z claims cleanly on first RemoteThreadOpened!
                 let vz_cur = ui_pg.model.borrow().draft_version_for(Some(&rkey_pg));
@@ -12935,6 +12971,217 @@ mod tests {
             }
         }
 
+        // 7. R-205f P2-2 & P2-3:
+        //    (a) After `InitialStateLoaded` succeeds, if `AwaitingActiveThreadReload` times out
+        //        and aborts, any deferred Transcript pages for that thread MUST be explicitly
+        //        cleared with a visible `last_error` (never left silently stranded!).
+        //    (b) Transitioning to `UiIntent::NewThread` while a thread's Transcript page is
+        //        deferred MUST invalidate pagination BEFORE cancelling recovery so ZERO redundant
+        //        page commands are emitted for the abandoned thread!
+        {
+            // (a) Post-snapshot `AwaitingActiveThreadReload` timeout abort fails deferred pages.
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui_def = make_test_ui_store(make_active_thread_store("thr-def-abort"));
+            *ui_def.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            handle_intent(
+                &ui_def,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::LibraryInspector,
+                    thread_id: "thr-def-abort".to_owned(),
+                    before_seq: 20,
+                    limit: 10,
+                },
+            );
+            handle_intent(
+                &ui_def,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-def-abort".to_owned(),
+                    before_seq: 50,
+                    limit: 10,
+                },
+            );
+            handle_intent(
+                &ui_def,
+                UiIntent::LoadNewerTranscript {
+                    consumer: PageConsumer::LibraryInspector,
+                    thread_id: "thr-def-abort".to_owned(),
+                    after_seq: 80,
+                    limit: 10,
+                },
+            );
+            handle_intent(
+                &ui_def,
+                UiIntent::LoadNewerTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-def-abort".to_owned(),
+                    after_seq: 59,
+                    limit: 10,
+                },
+            );
+
+            let mut drv_def = PumpDriver::new();
+            let lag_def = drv_def.process_frames(
+                &ui_def,
+                vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+                0,
+            );
+            drv_def
+                .recovery
+                .record_command_accepted(&lag_def.post_ack_commands[0].meta());
+
+            let mut snap_def = empty_initial_snapshot();
+            snap_def
+                .threads_page
+                .threads
+                .push(make_active_thread_store("thr-def-abort").threads.remove(0));
+            let s_def = drv_def.process_frames(
+                &ui_def,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 10,
+                    event: CoreEvent::InitialStateLoaded(snap_def),
+                })],
+                1,
+            );
+            assert!(matches!(
+                drv_def.recovery.stage,
+                RecoveryStage::AwaitingActiveThreadReload { .. }
+            ));
+            assert!(s_def.commands.is_empty());
+            assert_eq!(
+                ui_def
+                    .page_coordinator
+                    .borrow()
+                    .deferred_until_active_reload_thread
+                    .as_deref(),
+                Some("thr-def-abort")
+            );
+            assert!(
+                ui_def
+                    .page_coordinator
+                    .borrow()
+                    .queued_older_transcript
+                    .is_some()
+            );
+            assert!(
+                ui_def
+                    .page_coordinator
+                    .borrow()
+                    .queued_newer_transcript
+                    .is_some()
+            );
+
+            let ws_rev_before = ui_def.signals.workspace_rev.get_untracked();
+            let tr_rev_before = ui_def.signals.transient_rev.get_untracked();
+            let expired_def = Instant::now() + RECOVERY_STAGE_TIMEOUT + Duration::from_secs(1);
+            assert!(
+                drv_def
+                    .check_recovery_timeout(&ui_def, expired_def)
+                    .is_some()
+            );
+            {
+                let pc = ui_def.page_coordinator.borrow();
+                assert!(pc.deferred_until_active_reload_thread.is_none());
+                assert!(!pc.unconfirmed_live_channel_lag);
+                assert!(
+                    pc.queued_older_transcript.is_none(),
+                    "P2-2: deferred Older transcript page must be cleared on reload timeout abort"
+                );
+                assert!(
+                    pc.queued_newer_transcript.is_none(),
+                    "P2-2: deferred Newer transcript page must be cleared on reload timeout abort"
+                );
+                assert!(
+                    pc.last_error.is_some(),
+                    "P2-2: failing deferred pages must record explicit error for waiting consumers"
+                );
+            }
+            assert!(ui_def.signals.workspace_rev.get_untracked() > ws_rev_before);
+            assert!(ui_def.signals.transient_rev.get_untracked() > tr_rev_before);
+
+            // (b) P2-3: `UiIntent::NewThread` invalidates Transcript pagination BEFORE cancelling
+            //     recovery so `sync_deferred_page_reload_outside_batch` sends ZERO wasted pages!
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui_nt_def = Rc::new(make_test_ui_store(make_active_thread_store("thr-nt-def")));
+            let sent_nt = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let sn = Rc::clone(&sent_nt);
+            *ui_nt_def.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                sn.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }));
+            let drv_nt = Rc::new(RefCell::new(PumpDriver::new()));
+            super::pump::install_driver_recovery_hooks(&drv_nt, &ui_nt_def, None);
+
+            handle_intent(
+                &ui_nt_def,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::LibraryInspector,
+                    thread_id: "thr-nt-def".to_owned(),
+                    before_seq: 20,
+                    limit: 10,
+                },
+            );
+            handle_intent(
+                &ui_nt_def,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-nt-def".to_owned(),
+                    before_seq: 50,
+                    limit: 10,
+                },
+            );
+            let lag_nt = drv_nt.borrow_mut().process_frames(
+                &ui_nt_def,
+                vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+                0,
+            );
+            let _ = dispatch_recovery_command(&ui_nt_def, lag_nt.post_ack_commands[0].clone());
+            let mut snap_nt = empty_initial_snapshot();
+            snap_nt
+                .threads_page
+                .threads
+                .push(make_active_thread_store("thr-nt-def").threads.remove(0));
+            let _ = drv_nt.borrow_mut().process_frames(
+                &ui_nt_def,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 10,
+                    event: CoreEvent::InitialStateLoaded(snap_nt),
+                })],
+                1,
+            );
+            assert_eq!(
+                ui_nt_def
+                    .page_coordinator
+                    .borrow()
+                    .deferred_until_active_reload_thread
+                    .as_deref(),
+                Some("thr-nt-def")
+            );
+            sent_nt.borrow_mut().clear();
+
+            handle_intent(
+                &ui_nt_def,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: None,
+                    host_id: None,
+                    shared_workspace_id: None,
+                },
+            );
+            assert_eq!(drv_nt.borrow().recovery.stage, RecoveryStage::Idle);
+            assert!(
+                sent_nt.borrow().is_empty(),
+                "P2-3: switching to NewThread must NOT emit a wasted deferred page for abandoned thread"
+            );
+            assert!(
+                ui_nt_def
+                    .page_coordinator
+                    .borrow()
+                    .queued_older_transcript
+                    .is_none()
+            );
+        }
+
         owner.dispose();
     }
 
@@ -14429,6 +14676,50 @@ mod tests {
                     assert_eq!(driver.borrow().recovery.stage, RecoveryStage::Idle);
                 }
             }
+        }
+
+        // R-205f P2-1: when `paired_peers` has not finished loading yet (empty at startup), a
+        // backpressured ordinary `OpenRemoteThread` whose `latest_selection` still targets `(H,T)`
+        // MUST NOT be falsely pruned on retry!
+        {
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui_early = make_test_ui_store(WorkbenchStore::empty_state());
+            assert!(ui_early.model.borrow().paired_peers.is_empty());
+            let channel_full = Rc::new(Cell::new(true));
+            let sent_early = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let cf = Rc::clone(&channel_full);
+            let se = Rc::clone(&sent_early);
+            *ui_early.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                if cf.get() {
+                    Err(CommandSendError::Backpressure {
+                        command: Box::new(cmd),
+                        capacity: 1,
+                    })
+                } else {
+                    se.borrow_mut().push(cmd);
+                    Ok(SendDisposition::Queued)
+                }
+            }));
+            handle_intent(
+                &ui_early,
+                UiIntent::SelectThread {
+                    host_id: Some("peer-early".to_owned()),
+                    shared_workspace_id: Some("sw-early".to_owned()),
+                    thread_id: "rem-early".to_owned(),
+                    target_seq: None,
+                },
+            );
+            assert_eq!(ui_early.pending_backpressure.borrow().len(), 1);
+            channel_full.set(false);
+            assert_eq!(retry_backpressured_commands(&ui_early), 1);
+            assert!(matches!(
+                sent_early.borrow().as_slice(),
+                [UiCommand::OpenRemoteThread {
+                    host_id,
+                    thread_id,
+                    ..
+                }] if host_id == "peer-early" && thread_id == "rem-early"
+            ));
         }
 
         owner.dispose();

@@ -23,8 +23,8 @@ use workbench_core::model::DEFAULT_THREAD_SEARCH_PAGE_SIZE;
 use workbench_core::peer::RemoteThreadViewUpdate;
 
 use crate::contracts::{
-    LatencyContentKey, LatencyFlushKind, LatencyPresentState, RenderLatencySample, UiIntent,
-    lookup_replay_enqueued_at, record_render_latency,
+    LatencyContentKey, LatencyFlushKind, LatencyPresentState, PageConsumer, RenderLatencySample,
+    UiIntent, lookup_replay_enqueued_at, record_render_latency,
 };
 use crate::store::{
     DirtyFlags, LatestSelectionTarget, Origin, PageDirection, ReadTrackMeta, UiStore,
@@ -1634,9 +1634,52 @@ fn fail_fenced_reads_on_recovery_abort(ui: &UiStore, operation: &str, reason: &s
     if any_fenced {
         fail_reads_on_unconfirmed_recovery_abort(ui, reason);
     } else {
-        ui.page_coordinator
-            .borrow_mut()
-            .deferred_until_active_reload_thread = None;
+        // R-205f P2-2: if `InitialStateLoaded` already succeeded but `AwaitingPinnedHydration` or
+        // `AwaitingActiveThreadReload` aborted (timeout/error), explicitly fail and drain any
+        // Transcript pagination requests that were deferred for that thread instead of leaving
+        // them silently stranded in the queue!
+        let failed_deferred = {
+            let mut coord = ui.page_coordinator.borrow_mut();
+            let deferred_tid = coord.deferred_until_active_reload_thread.take();
+            let mut dropped = false;
+            if let Some(ref tid) = deferred_tid {
+                if coord
+                    .queued_older_transcript
+                    .as_ref()
+                    .is_some_and(|req| req.thread_id == *tid)
+                {
+                    coord.queued_older_transcript = None;
+                    let _ = coord.bump_generation(PageConsumer::Transcript, PageDirection::Older);
+                    dropped = true;
+                }
+                if coord
+                    .queued_newer_transcript
+                    .as_ref()
+                    .is_some_and(|req| req.thread_id == *tid)
+                {
+                    coord.queued_newer_transcript = None;
+                    let _ = coord.bump_generation(PageConsumer::Transcript, PageDirection::Newer);
+                    dropped = true;
+                }
+            }
+            if dropped {
+                coord.fence_notice_active = false;
+                coord.last_error = Some(reason.to_owned());
+                *ui.active_page_request.borrow_mut() = coord
+                    .older_in_flight
+                    .clone()
+                    .or_else(|| coord.older_pending_dispatch.clone())
+                    .or_else(|| coord.newer_in_flight.clone())
+                    .or_else(|| coord.newer_pending_dispatch.clone());
+            }
+            dropped
+        };
+        if failed_deferred {
+            let mut dirty = DirtyFlags::default();
+            dirty.workspace = true;
+            dirty.transient = true;
+            ui.commit_dirty(&dirty);
+        }
     }
 }
 

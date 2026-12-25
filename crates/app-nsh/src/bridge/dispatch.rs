@@ -198,12 +198,14 @@ pub(crate) fn is_ordinary_navigation_command_valid(ui: &UiStore, cmd: &UiCommand
         UiCommand::OpenRemoteThread {
             host_id, thread_id, ..
         } => {
-            let peer_valid = ui
-                .model
-                .borrow()
-                .paired_peers
-                .iter()
-                .any(|p| p.host_id == *host_id && !p.revoked);
+            let peer_valid = {
+                let model = ui.model.borrow();
+                model.paired_peers.is_empty()
+                    || model
+                        .paired_peers
+                        .iter()
+                        .any(|p| p.host_id == *host_id && !p.revoked)
+            };
             if !peer_valid {
                 return false;
             }
@@ -2064,8 +2066,10 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
         if *domain == "composer" && action == "finish_expired_create_verification" {
             let _ = finish_expired_pending_create_verification(ui);
         } else if *domain == "composer" && action == "acknowledge_unresolved_remote_creates" {
-            let target = parse_remote_workspace_payload(payload.as_deref())
-                .or_else(|| current_remote_draft_workspace_target(ui));
+            let target = match payload.as_deref() {
+                Some(raw) => parse_remote_workspace_payload(Some(raw)),
+                None => current_remote_draft_workspace_target(ui),
+            };
             if let Some((host_id, shared_workspace_id)) = target {
                 let _ = acknowledge_unresolved_remote_creates(ui, &host_id, &shared_workspace_id);
             }
@@ -2192,10 +2196,11 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 host_id: clean_host.clone(),
                 shared_workspace_id: clean_sw.clone(),
             });
-            // R2-03 / R2-05: entering blank local/remote new-thread composer cancels stale thread
-            // recovery reload and invalidates Transcript pagination.
-            ui.notify_recovery_target(None, None);
+            // R2-03 / R2-05 / R2-04: invalidate Transcript pagination BEFORE cancelling stale
+            // thread recovery reload so `recovery_target_hook` never promotes a deferred page for
+            // the old session during the transition to blank NewThread.
             invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
+            ui.notify_recovery_target(None, None);
             {
                 let mut model = ui.model.borrow_mut();
                 if let (Some(hid), Some(sw_id)) = (clean_host, clean_sw) {
@@ -2924,6 +2929,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     None,
                 );
             }
+            UiCommand::SelectThread { .. } | UiCommand::SelectThreadAtSeq { .. } => {
+                let _ = dispatch_navigation_command(ui, (**cmd).clone());
+            }
             UiCommand::OpenRemoteThread {
                 host_id,
                 thread_id,
@@ -3389,6 +3397,12 @@ pub fn finish_expired_pending_create_verification(ui: &UiStore) -> bool {
     true
 }
 
+fn is_remote_create_verification_reminder(msg: &str) -> bool {
+    msg.contains("已保留待核验保护")
+        || msg.contains("已保留防误认保护")
+        || msg.contains("未确认的旧创建结果")
+}
+
 /// Explicitly acknowledges and clears all queued [`crate::store::UnresolvedExpiredRemoteCreate`]
 /// entries for `(host_id, shared_workspace_id)` once the user has confirmed the sidebar has no
 /// remaining orphaned creations, restoring clean automatic creation claiming (`R2-03`, `R3-1`).
@@ -3403,8 +3417,23 @@ pub fn acknowledge_unresolved_remote_creates(
         .borrow_mut()
         .remove(&key)
         .map_or(0, |q| q.len());
-    if cleared > 0 {
+    let cleared_notice = if cleared > 0 {
         ui.transient.borrow_mut().last_submit_rejection = None;
+        true
+    } else {
+        let mut tr = ui.transient.borrow_mut();
+        if tr
+            .last_submit_rejection
+            .as_deref()
+            .is_some_and(is_remote_create_verification_reminder)
+        {
+            tr.last_submit_rejection = None;
+            true
+        } else {
+            false
+        }
+    };
+    if cleared > 0 || cleared_notice {
         let mut dirty = DirtyFlags::default();
         dirty.composer = true;
         dirty.transient = true;
