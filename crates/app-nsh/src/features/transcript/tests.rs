@@ -25,7 +25,9 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
-use nsh_base::{Affinity, TableScrollContext, TextViewAnnotations};
+use nsh_base::{
+    Affinity, BlockMap, MapKind, Piece, SourceMap, TableScrollContext, TextViewAnnotations,
+};
 use nsh_core::element::create_root;
 use nsh_core::element::reactive::Runtime;
 use nsh_core::prelude::*;
@@ -45,8 +47,12 @@ use workbench_core::peer::{PairedPeerRecord, RemoteThreadViewUpdate};
 use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 use workbench_core::watch::{WatchdogAlertEntry, WatchdogEntryPhase};
 
+use crate::contracts::ports::{
+    ACTION_DOMAIN_AUXILIARY, ACTION_DOMAIN_WORKSPACE, ACTION_ENQUEUE_BTW_SELECTION,
+    ACTION_INSPECT_APPROVAL, BtwSelectionPayload, InspectApprovalPayload,
+};
 use crate::contracts::{
-    CardRenderPort, CardTargetContext, FeatureCtx, FeaturePorts, LatencyContentKey,
+    CardRenderPort, CardTargetContext, DraftMutation, FeatureCtx, FeaturePorts, LatencyContentKey,
     LatencyFlushKind, LatencyPresentState, LightboxOpenRequest, MessageExtrasPort,
     MessageHostContext, OverlayDismissTarget, PageConsumer, PaletteCommandRegistry,
     RenderLatencySample, RevealAnnotationRequest, ReviewSubTab, RightPanelRoute,
@@ -56,12 +62,12 @@ use crate::contracts::{
 };
 use crate::features::build_feature_ports;
 use crate::shell::shortcuts::ShellFocusRegion;
-use crate::store::{DirtyFlags, Origin, RowKey, UiStore};
-use crate::theme::{UiPreferences, current_theme_untracked};
+use crate::store::{ActivePageRequest, DirtyFlags, Origin, PageDirection, RowKey, UiStore};
+use crate::theme::{ToastTone, UiPreferences, current_theme_untracked};
 
 use super::coords::{
-    OuterTranscriptSelection, TranscriptViewportSnapshot, format_user_message_markdown,
-    utf8_byte_to_utf16_unit, utf16_unit_to_utf8_byte,
+    OuterTranscriptSelection, StructuredAnnotationSelectionPayload, TranscriptViewportSnapshot,
+    format_user_message_markdown, utf8_byte_to_utf16_unit, utf16_unit_to_utf8_byte,
 };
 use super::empty_state::{QuickStartMode, derive_quick_start_mode};
 use super::links::{
@@ -1720,6 +1726,24 @@ fn unfocused_selection_actions_overlay_rev_and_f6_focus_consumer_lifecycle() {
         // Update outer selection -> `has_clearable_selection = true` + `overlay_rev` increments.
         let rev0 = ui.signals.overlay_rev.get_untracked();
         let rk = make_row_key(&Origin::Local, "t-sel", "a-1");
+        let sel_text_full = "selectable text";
+        ctrl.register_test_source_map(
+            rk.clone(),
+            Rc::new(SourceMap::from_blocks(
+                1,
+                sel_text_full.len(),
+                sel_text_full.len() as u32,
+                vec![BlockMap::new(
+                    0,
+                    0,
+                    Rc::from([Piece {
+                        src: 0..sel_text_full.len(),
+                        plain: 0..(sel_text_full.len() as u32),
+                        kind: MapKind::Literal,
+                    }]),
+                )],
+            )),
+        );
         let mut anchor_ep = TextSelectionEndpoint::default();
         anchor_ep.key = "0".to_owned();
         anchor_ep.offset = 0;
@@ -1766,11 +1790,32 @@ fn unfocused_selection_actions_overlay_rev_and_f6_focus_consumer_lifecycle() {
                 .iter()
                 .any(|i| matches!(i, UiIntent::MutateDraft { .. }))
         );
+        assert!(dispatched.borrow().iter().any(|i| matches!(
+            i,
+            UiIntent::Custom {
+                domain,
+                action,
+                payload: Some(raw),
+            } if *domain == "message_extras"
+                && action == "open_annotation_popover"
+                && StructuredAnnotationSelectionPayload::decode(raw).is_some()
+        )));
+        assert!(dispatched.borrow().iter().any(|i| matches!(
+            i,
+            UiIntent::Custom {
+                domain,
+                action,
+                payload: Some(raw),
+            } if *domain == ACTION_DOMAIN_AUXILIARY
+                && action == ACTION_ENQUEUE_BTW_SELECTION
+                && BtwSelectionPayload::decode(raw).is_some_and(|p| p.item_id == "a-1" && p.selected_text == "selectable")
+        )));
         assert!(
-            dispatched
+            !dispatched
                 .borrow()
                 .iter()
-                .any(|i| matches!(i, UiIntent::OpenRightRoute(_)))
+                .any(|i| matches!(i, UiIntent::OpenRightRoute(_))),
+            "SendToBtw must not emit redundant OpenRightRoute"
         );
 
         // `ClearSelection` clears selection + `has_clearable_selection` + bumps `overlay_rev`.
@@ -2654,6 +2699,7 @@ fn p1_6_reveal_dedup_cross_thread_resume_post_mount_and_folded_intra_row_offset(
         let mut m = ui.model.borrow_mut();
         let dst = m.threads.iter_mut().find(|t| t.id == "t-dst").unwrap();
         dst.has_older_history = false;
+        dst.earliest_loaded_seq = Some(1);
         dst.transcript = vec![
             TranscriptItem::user("u-dst", "ask", "10:00"),
             make_tool_call("sub-1", "read", ToolCategory::Read, ToolStatus::Succeeded),
@@ -3614,6 +3660,1438 @@ fn r2_p1_03_inline_edit_and_composer_survive_background_remote_opened_and_stale_
             }
         ));
         assert_eq!(ctrl.edit_rev.get_untracked(), rev_before_explicit + 1);
+    });
+    owner.dispose();
+}
+
+fn make_literal_test_sourcemap(raw: &str) -> Rc<SourceMap> {
+    let mut pieces = Vec::new();
+    let mut u16_cursor = 0u32;
+    for (byte_idx, ch) in raw.char_indices() {
+        let b_end = byte_idx + ch.len_utf8();
+        let u_end = u16_cursor + ch.len_utf16() as u32;
+        let kind = if ch.is_ascii() {
+            MapKind::Literal
+        } else {
+            MapKind::Decoded
+        };
+        pieces.push(Piece {
+            src: byte_idx..b_end,
+            plain: u16_cursor..u_end,
+            kind,
+        });
+        u16_cursor = u_end;
+    }
+    Rc::new(SourceMap::from_blocks(
+        1,
+        raw.len(),
+        u16_cursor,
+        vec![BlockMap::new(0, 0, Rc::from(pieces))],
+    ))
+}
+
+#[test]
+fn wo213d_p1_03_and_p1_04_quote_annotate_and_btw_use_sourcemap_and_exact_payloads() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "t-sel-213d",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![
+                TranscriptItem::assistant("a-abc", "abc def", "10:00", false),
+                TranscriptItem::user("u-sep-1", "next turn", "10:00"),
+                TranscriptItem::assistant("a-dup", "foo xx foo", "10:01", false),
+                TranscriptItem::user("u-sep-2", "tail turn", "10:01"),
+                TranscriptItem::assistant("a-tail", "tail newest message", "10:02", false),
+            ],
+        ));
+        model.threads[0].earliest_loaded_seq = Some(10);
+        model.active_thread_id = Some("t-sel-213d".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        crate::features::message_extras::install(&cx);
+        let ctrl = ensure_controller(&cx);
+        let extras_ctrl = crate::features::message_extras::ensure_controller(&ui);
+
+        // 1. SourceMap NOT ready yet -> Q refuses cleanly (ZERO `MutateDraft`, never `0..len`!).
+        let rk_abc = make_row_key(&Origin::Local, "t-sel-213d", "a-abc");
+        let mut ep_a = TextSelectionEndpoint::default();
+        ep_a.key = "0".to_owned();
+        ep_a.offset = 4;
+        let mut ep_f = TextSelectionEndpoint::default();
+        ep_f.key = "0".to_owned();
+        ep_f.offset = 7;
+        ctrl.update_outer_selection(
+            &ui,
+            OuterTranscriptSelection {
+                text: "def".to_owned(),
+                row_key: Some(rk_abc.clone()),
+                display_row_index: Some(0),
+                start_utf16: Some(4),
+                anchor: Some(ep_a.clone()),
+                focus: Some(ep_f.clone()),
+                bounds: None,
+                page_bounds: None,
+                dragging: false,
+            },
+        );
+        assert!(
+            !ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote),
+            "Quote must refuse when SourceMap is not ready"
+        );
+        assert!(dispatched.borrow().is_empty());
+
+        // 2. Register authoritative SourceMap for `"abc def"` -> Q produces exact `4..7` (`"def"`).
+        ctrl.register_test_source_map(rk_abc.clone(), make_literal_test_sourcemap("abc def"));
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        let quote_ann = dispatched
+            .borrow()
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::MutateDraft {
+                    mutation: DraftMutation::UpsertAnnotation(ann),
+                    ..
+                } => Some(ann.clone()),
+                _ => None,
+            })
+            .expect("Quote must emit UpsertAnnotation");
+        assert_eq!(quote_ann.target_item_id, "a-abc");
+        assert_eq!(quote_ann.source_start, 4);
+        assert_eq!(quote_ann.source_end, 7);
+        assert_eq!(quote_ann.quote, "def");
+
+        // 3. Duplicate word `"foo xx foo"`, select SECOND `"foo"` (`7..10`) -> A emits structured
+        //    JSON payload and 210 opens popover strictly at `7..10` (NEVER first `0..3`!).
+        dispatched.borrow_mut().clear();
+        let rk_dup = make_row_key(&Origin::Local, "t-sel-213d", "a-dup");
+        ctrl.register_test_source_map(rk_dup.clone(), make_literal_test_sourcemap("foo xx foo"));
+        let mut dup_a = TextSelectionEndpoint::default();
+        dup_a.key = "2".to_owned();
+        dup_a.offset = 7;
+        let mut dup_f = TextSelectionEndpoint::default();
+        dup_f.key = "2".to_owned();
+        dup_f.offset = 10;
+        ctrl.update_outer_selection(
+            &ui,
+            OuterTranscriptSelection {
+                text: "foo".to_owned(),
+                row_key: Some(rk_dup.clone()),
+                display_row_index: Some(2),
+                start_utf16: Some(7),
+                anchor: Some(dup_a),
+                focus: Some(dup_f),
+                bounds: None,
+                page_bounds: None,
+                dragging: false,
+            },
+        );
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
+        let pop_intent = dispatched
+            .borrow()
+            .iter()
+            .find(|i| {
+                matches!(
+                    i,
+                    UiIntent::Custom {
+                        domain: "message_extras",
+                        action,
+                        ..
+                    } if action == "open_annotation_popover"
+                )
+            })
+            .cloned()
+            .expect("Annotate must emit open_annotation_popover");
+        assert!(ui.intent_handlers.dispatch(&ui, &pop_intent));
+        let pop = extras_ctrl
+            .annotation_popover
+            .borrow()
+            .clone()
+            .expect("popover opened");
+        assert_eq!(pop.row_key, rk_dup);
+        assert_eq!(pop.source_range, 7..10);
+        assert_eq!(pop.quote, "foo");
+
+        // 4. B key on older message `a-abc` (while `a-tail` is at end) emits ONLY structured
+        //    `ACTION_DOMAIN_AUXILIARY / ACTION_ENQUEUE_BTW_SELECTION` for `a-abc` with ZERO
+        //    redundant `OpenRightRoute` and NEVER falls back to `a-tail`.
+        dispatched.borrow_mut().clear();
+        ctrl.update_outer_selection(
+            &ui,
+            OuterTranscriptSelection {
+                text: "def".to_owned(),
+                row_key: Some(rk_abc),
+                display_row_index: Some(0),
+                start_utf16: Some(4),
+                anchor: Some(ep_a),
+                focus: Some(ep_f),
+                bounds: None,
+                page_bounds: None,
+                dragging: false,
+            },
+        );
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
+        assert_eq!(dispatched.borrow().len(), 1);
+        let btw_payload = match &dispatched.borrow()[0] {
+            UiIntent::Custom {
+                domain,
+                action,
+                payload: Some(raw),
+            } if *domain == ACTION_DOMAIN_AUXILIARY && action == ACTION_ENQUEUE_BTW_SELECTION => {
+                BtwSelectionPayload::decode(raw).expect("valid BtwSelectionPayload")
+            }
+            other => panic!("unexpected SendToBtw intent: {other:?}"),
+        };
+        assert_eq!(btw_payload.host_id, None);
+        assert_eq!(btw_payload.thread_id.as_deref(), Some("t-sel-213d"));
+        assert_eq!(btw_payload.item_id, "a-abc");
+        assert_eq!(btw_payload.item_seq, Some(10));
+        assert_eq!(btw_payload.start_utf16, 4);
+        assert_eq!(btw_payload.end_utf16, 7);
+        assert_eq!(btw_payload.selected_text, "def");
+
+        // 5. No-row selection refuses SendToBtw cleanly without falling back to `a-tail`.
+        dispatched.borrow_mut().clear();
+        ctrl.update_outer_selection(
+            &ui,
+            OuterTranscriptSelection {
+                text: "orphan".to_owned(),
+                row_key: None,
+                display_row_index: None,
+                start_utf16: None,
+                anchor: None,
+                focus: None,
+                bounds: None,
+                page_bounds: None,
+                dragging: false,
+            },
+        );
+        assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
+        assert!(dispatched.borrow().is_empty());
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213d_p1_06_and_p1_12_watch_inspect_approval_jump_tool_item_and_focus_locate() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) =
+        create_root(|| {
+            let mut model = WorkbenchStore::empty_state();
+            let mut child_thr = make_thread(
+                "t-child-213d",
+                HarnessKind::Codex,
+                ThreadRunState::NeedsAttention,
+                vec![
+                    TranscriptItem::user("u-1", "请检查 @src/main.rs 里的配置", "10:00"),
+                    make_tool_call(
+                        "tool-42",
+                        "read_file",
+                        ToolCategory::Read,
+                        ToolStatus::Succeeded,
+                    ),
+                    TranscriptItem::assistant("a-1", "已完成检查", "10:01", false),
+                ],
+            );
+            child_thr.workspace_id = "ws-1".to_owned();
+            child_thr.pending_interactions.push(PendingInteractionRef {
+                id: "appr-99".to_owned(),
+                kind: PendingInteractionKind::Approval,
+                summary: "Run cargo test".to_owned(),
+            });
+            model.threads.push(child_thr);
+            model.active_thread_id = Some("t-child-213d".to_owned());
+            model.set_draft(Some("t-child-213d"), "草稿里的 /plan 命令".to_owned());
+
+            let ui = make_ui_store(model);
+            let dispatched = Rc::new(RefCell::new(Vec::new()));
+            let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+            install_transcript_hooks(&cx);
+            let ctrl = ensure_controller(&cx);
+
+            // 1. P1-06: Watch approval click emits OpenRightRoute(Pending) + structured
+            //    `ACTION_DOMAIN_WORKSPACE / ACTION_INSPECT_APPROVAL` with `InspectApprovalPayload`.
+            let branch = WatchBranch {
+                number: 1,
+                title: "Child".to_owned(),
+                engine: "Codex".to_owned(),
+                fact: BranchFact::Pending,
+                reason: None,
+                target: Some(WatchTarget {
+                    host: None,
+                    workspace: Some("ws-1".to_owned()),
+                    thread: "t-child-213d".to_owned(),
+                    interaction: Some("appr-99".to_owned()),
+                }),
+                is_live: true,
+            };
+            let act = dispatch_watch_branch_click(&cx, &branch);
+            assert!(matches!(act, WatchTargetAction::InspectApproval { .. }));
+            assert!(dispatched.borrow().contains(&UiIntent::OpenRightRoute(
+                RightPanelRoute::Review(ReviewSubTab::Pending)
+            )));
+            let inspect = dispatched
+                .borrow()
+                .iter()
+                .find_map(|i| match i {
+                    UiIntent::Custom {
+                        domain,
+                        action,
+                        payload: Some(raw),
+                    } if *domain == ACTION_DOMAIN_WORKSPACE
+                        && action == ACTION_INSPECT_APPROVAL =>
+                    {
+                        InspectApprovalPayload::decode(raw)
+                    }
+                    _ => None,
+                })
+                .expect("must dispatch structured InspectApprovalPayload");
+            assert_eq!(
+                inspect,
+                InspectApprovalPayload {
+                    host_id: None,
+                    shared_workspace_id: Some("ws-1".to_owned()),
+                    thread_id: "t-child-213d".to_owned(),
+                    interaction_id: "appr-99".to_owned(),
+                }
+            );
+
+            // 2. P1-12: `transcript / jump_tool_item` expands TurnProcess and arms reveal on `tool-42`.
+            assert!(ui.intent_handlers.dispatch(
+                &ui,
+                &UiIntent::Custom {
+                    domain: "transcript",
+                    action: "jump_tool_item".to_owned(),
+                    payload: Some("t-child-213d|tool-42".to_owned()),
+                }
+            ));
+            assert_eq!(
+                ctrl.active_reveal
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.row_key.clone()),
+                Some(RowKey::local("t-child-213d", "tool-42"))
+            );
+            assert!(
+                ctrl.expanded_turn_processes
+                    .borrow()
+                    .contains(&turn_process_state_key("t-child-213d", "turn:u-1"))
+            );
+
+            // Invalid thread ID on `jump_tool_item` shows Toast and does NOT overwrite active reveal.
+            assert!(ui.intent_handlers.dispatch(
+                &ui,
+                &UiIntent::Custom {
+                    domain: "transcript",
+                    action: "jump_tool_item".to_owned(),
+                    payload: Some("other-thread|tool-42".to_owned()),
+                }
+            ));
+            assert_eq!(
+                ctrl.active_reveal
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.row_key.item.as_str()),
+                Some("tool-42")
+            );
+
+            // 3. P1-12: `composer / focus_locate` locates matching transcript row (`u-1`) when present.
+            assert!(ui.intent_handlers.dispatch(
+                &ui,
+                &UiIntent::Custom {
+                    domain: "composer",
+                    action: "focus_locate".to_owned(),
+                    payload: Some("@src/main.rs".to_owned()),
+                }
+            ));
+            assert_eq!(
+                ctrl.active_reveal
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.row_key.clone()),
+                Some(RowKey::local("t-child-213d", "u-1"))
+            );
+
+            // When needle exists only in composer draft, focuses `ShellFocusRegion::Composer`.
+            let composer_focused = Rc::new(Cell::new(0usize));
+            let cf_cb = Rc::clone(&composer_focused);
+            cx.register_focus_region_consumer(ShellFocusRegion::Composer, move || {
+                cf_cb.set(cf_cb.get() + 1);
+                true
+            });
+            assert!(ui.intent_handlers.dispatch(
+                &ui,
+                &UiIntent::Custom {
+                    domain: "composer",
+                    action: "focus_locate".to_owned(),
+                    payload: Some("/plan".to_owned()),
+                }
+            ));
+            assert_eq!(composer_focused.get(), 1);
+        });
+    owner.dispose();
+}
+
+#[test]
+fn wo213d_p2_03_inspector_and_inactive_pages_never_clear_transcript_pagination() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let mut thr = make_thread(
+            "t-pag-213d",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![TranscriptItem::assistant(
+                "a-20",
+                "当前尾页",
+                "10:20",
+                false,
+            )],
+        );
+        thr.earliest_loaded_seq = Some(20);
+        thr.has_older_history = true;
+        model.threads.push(thr);
+        model.active_thread_id = Some("t-pag-213d".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        let ctrl = ensure_controller(&cx);
+
+        // Arm main transcript `pending_older` and `pending_until_seq`.
+        {
+            let mut pag = ctrl.pagination.borrow_mut();
+            pag.pending_older = Some(super::pagination::PendingHistoryAnchor {
+                thread_key: "t-pag-213d".to_owned(),
+                top_anchor: None,
+            });
+            pag.pending_until_seq = Some(("t-pag-213d".to_owned(), 5));
+        }
+        let proj_rev_0 = ctrl.projection_rev.get_untracked();
+
+        // 1. LibraryInspector page arrives for the SAME thread -> MUST NOT clear main pagination
+        //    or bump `projection_rev`!
+        let inspector_page = TranscriptPage {
+            thread_id: "t-pag-213d".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 12,
+                item: TranscriptItem::assistant("a-insp", "检视器页", "10:12", false),
+            }],
+            earliest_seq: Some(12),
+            latest_seq: Some(12),
+            total_items: 2,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.transient.borrow_mut().library_inspector_page = Some(inspector_page.clone());
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(inspector_page));
+        assert!(ctrl.pagination.borrow().pending_older.is_some());
+        assert!(ctrl.pagination.borrow().pending_until_seq.is_some());
+        assert_eq!(ctrl.projection_rev.get_untracked(), proj_rev_0);
+
+        // 2. While `PageCoordinatorState` still tracks an in-flight `PageConsumer::Transcript`
+        //    older request for `"t-pag-213d"`, another page event MUST NOT prematurely clear!
+        ui.transient.borrow_mut().library_inspector_page = None;
+        ui.page_coordinator.borrow_mut().older_in_flight = Some(ActivePageRequest {
+            consumer: PageConsumer::Transcript,
+            host_id: None,
+            thread_id: "t-pag-213d".to_owned(),
+            direction: PageDirection::Older,
+            cursor_seq: 20,
+            limit: 40,
+            until_seq: None,
+            generation: 1,
+        });
+        let unrelated_page = TranscriptPage {
+            thread_id: "t-pag-213d".to_owned(),
+            items: Vec::new(),
+            earliest_seq: Some(15),
+            latest_seq: Some(15),
+            total_items: 2,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(unrelated_page));
+        assert!(ctrl.pagination.borrow().pending_older.is_some());
+        assert!(ctrl.pagination.borrow().pending_until_seq.is_some());
+        assert_eq!(ctrl.projection_rev.get_untracked(), proj_rev_0);
+
+        // 3. Once `older_in_flight` completes for active local `"t-pag-213d"`, genuine Transcript
+        //    page clears `pending_older` & `pending_until_seq` and bumps `projection_rev`.
+        ui.page_coordinator.borrow_mut().older_in_flight = None;
+        let genuine_page = TranscriptPage {
+            thread_id: "t-pag-213d".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 5,
+                item: TranscriptItem::assistant("a-5", "真实主流旧页", "10:05", false),
+            }],
+            earliest_seq: Some(5),
+            latest_seq: Some(5),
+            total_items: 2,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.model
+            .borrow_mut()
+            .apply_older_transcript_page(genuine_page.clone());
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(genuine_page));
+        assert!(ctrl.pagination.borrow().pending_older.is_none());
+        assert!(ctrl.pagination.borrow().pending_until_seq.is_none());
+        assert!(ctrl.projection_rev.get_untracked() > proj_rev_0);
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213d_r2_p1_1_and_p2_4_real_nsh_numeric_selection_event_and_zero_guessing_refusal() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "t-real-sel",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![
+                TranscriptItem::user("u-0", "第一行 hello world", "10:00"),
+                TranscriptItem::assistant("a-1", "foo 中🚀 foo", "10:01", false),
+            ],
+        ));
+        model.threads[0].earliest_loaded_seq = Some(20);
+        model.active_thread_id = Some("t-real-sel".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        crate::features::message_extras::install(&cx);
+        let ctrl = ensure_controller(&cx);
+        let extras_ctrl = crate::features::message_extras::ensure_controller(&ui);
+
+        let rk0 = make_row_key(&Origin::Local, "t-real-sel", "u-0");
+        let rk1 = make_row_key(&Origin::Local, "t-real-sel", "a-1");
+        ctrl.register_test_source_map(
+            rk0.clone(),
+            make_literal_test_sourcemap("第一行 hello world"),
+        );
+        ctrl.register_test_source_map(rk1.clone(), make_literal_test_sourcemap("foo 中🚀 foo"));
+
+        // 1. Real NSH `TextSelectionEvent` with 0-based numeric key `"1"` (`name_selection_ends`
+        //    format) targeting the SECOND `"foo"` after `"foo 中🚀 "` (UTF-16 offsets `8..11`).
+        let mut ev = TextSelectionEvent::default();
+        ev.text = "foo".to_owned();
+        let mut ep_a = TextSelectionEndpoint::default();
+        ep_a.key = "1".to_owned();
+        ep_a.offset = 8;
+        let mut ep_f = TextSelectionEndpoint::default();
+        ep_f.key = "1".to_owned();
+        ep_f.offset = 11;
+        ev.anchor = Some(ep_a);
+        ev.focus = Some(ep_f);
+
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-real-sel", &ev);
+        assert_eq!(ctrl.outer_selection.borrow().row_key.as_ref(), Some(&rk1));
+        assert_eq!(ctrl.outer_selection.borrow().display_row_index, Some(1));
+
+        // Quote resolves exact raw UTF-8 range of the second `"foo"` (`12..15`, NOT `0..3`!).
+        let second_foo_start = "foo 中🚀 ".len();
+        let second_foo_end = second_foo_start + "foo".len();
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        let quote_ann = dispatched
+            .borrow()
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::MutateDraft {
+                    mutation: DraftMutation::UpsertAnnotation(ann),
+                    ..
+                } => Some(ann.clone()),
+                _ => None,
+            })
+            .expect("Quote must emit UpsertAnnotation");
+        assert_eq!(quote_ann.target_item_id, "a-1");
+        assert_eq!(quote_ann.source_start, second_foo_start);
+        assert_eq!(quote_ann.source_end, second_foo_end);
+
+        // Annotate opens popover strictly at `12..15`.
+        dispatched.borrow_mut().clear();
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
+        let pop_intent = dispatched
+            .borrow()
+            .first()
+            .cloned()
+            .expect("Annotate must emit open_annotation_popover");
+        assert!(ui.intent_handlers.dispatch(&ui, &pop_intent));
+        let pop = extras_ctrl
+            .annotation_popover
+            .borrow()
+            .clone()
+            .expect("popover opened");
+        assert_eq!(pop.row_key, rk1);
+        assert_eq!(pop.source_range, second_foo_start..second_foo_end);
+
+        // SendToBtw emits exact UTF-16 `8..11` for `"a-1"`.
+        dispatched.borrow_mut().clear();
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
+        let btw = match &dispatched.borrow()[0] {
+            UiIntent::Custom {
+                domain,
+                action,
+                payload: Some(raw),
+            } if *domain == ACTION_DOMAIN_AUXILIARY && action == ACTION_ENQUEUE_BTW_SELECTION => {
+                BtwSelectionPayload::decode(raw).expect("valid BtwSelectionPayload")
+            }
+            other => panic!("unexpected SendToBtw intent: {other:?}"),
+        };
+        assert_eq!(btw.item_id, "a-1");
+        assert_eq!(btw.start_utf16, 8);
+        assert_eq!(btw.end_utf16, 11);
+
+        // 2. Structural keys `"S:u-0"` & `"S:a-1"` (and raw item key `"u-0"`) also resolve cleanly
+        //    via `apply_selection_event`.
+        let mut ev_struct = TextSelectionEvent::default();
+        ev_struct.text = "hello".to_owned();
+        let mut sa = TextSelectionEndpoint::default();
+        sa.key = "S:u-0".to_owned();
+        sa.offset = 4;
+        let mut sf = TextSelectionEndpoint::default();
+        sf.key = "S:u-0".to_owned();
+        sf.offset = 9;
+        ev_struct.anchor = Some(sa);
+        ev_struct.focus = Some(sf);
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-real-sel", &ev_struct);
+        assert_eq!(ctrl.outer_selection.borrow().row_key.as_ref(), Some(&rk0));
+        assert_eq!(ctrl.outer_selection.borrow().display_row_index, Some(0));
+
+        // 3. P2-4: Selection missing `anchor`/`focus` (even with `row_key` & global `start_utf16`)
+        //    is strictly REFUSED by Quote, Annotate (recycling `annotation_popover_open`), and
+        //    SendToBtw — ZERO endpoint guessing!
+        dispatched.borrow_mut().clear();
+        ui.overlays.borrow_mut().annotation_popover_open = true;
+        ctrl.update_outer_selection(
+            &ui,
+            OuterTranscriptSelection {
+                text: "hello".to_owned(),
+                row_key: Some(rk0),
+                display_row_index: Some(0),
+                start_utf16: Some(4),
+                anchor: None,
+                focus: None,
+                bounds: None,
+                page_bounds: None,
+                dragging: false,
+            },
+        );
+        assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
+        assert!(
+            !ui.overlays.borrow().annotation_popover_open,
+            "refused Annotate must recycle overlays.annotation_popover_open"
+        );
+        assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
+        assert!(dispatched.borrow().is_empty());
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213d_r2_p2_2_queued_next_page_not_swallowed_and_stale_inspector_ignored() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let mut thr = make_thread(
+            "t-p22",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![TranscriptItem::assistant(
+                "a-30",
+                "当前尾页",
+                "10:30",
+                false,
+            )],
+        );
+        thr.earliest_loaded_seq = Some(30);
+        thr.has_older_history = true;
+        model.threads.push(thr);
+        model.active_thread_id = Some("t-p22".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        let ctrl = ensure_controller(&cx);
+
+        {
+            let mut pag = ctrl.pagination.borrow_mut();
+            pag.pending_older = Some(super::pagination::PendingHistoryAnchor {
+                thread_key: "t-p22".to_owned(),
+                top_anchor: None,
+            });
+            pag.pending_until_seq = Some(("t-p22".to_owned(), 10));
+        }
+
+        // 1. Stale dropped LibraryInspector page (`inspector_older_generation = 2`,
+        //    `transcript_older_generation = 1`, `older_in_flight = None`, `library_inspector_page`
+        //    NOT set, page NOT applied to `ui.model`) -> MUST NOT clear main pagination!
+        {
+            let mut coord = ui.page_coordinator.borrow_mut();
+            coord.inspector_older_generation = 2;
+            coord.transcript_older_generation = 1;
+            coord.older_in_flight = None;
+            coord.older_pending_dispatch = Some(ActivePageRequest {
+                consumer: PageConsumer::Transcript,
+                host_id: None,
+                thread_id: "t-p22".to_owned(),
+                direction: PageDirection::Older,
+                cursor_seq: 30,
+                limit: 40,
+                until_seq: None,
+                generation: 1,
+            });
+        }
+        let proj_before = ctrl.projection_rev.get_untracked();
+        let stale_insp = TranscriptPage {
+            thread_id: "t-p22".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 18,
+                item: TranscriptItem::assistant("a-stale-insp", "陈旧检视器页", "10:18", false),
+            }],
+            earliest_seq: Some(18),
+            latest_seq: Some(18),
+            total_items: 3,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(stale_insp));
+        assert!(ctrl.pagination.borrow().pending_older.is_some());
+        assert!(ctrl.pagination.borrow().pending_until_seq.is_some());
+        assert_eq!(ctrl.projection_rev.get_untracked(), proj_before);
+
+        // 2. Genuine Transcript page 1 completes and reducer applies it to `ui.model` while
+        //    promoting queued next Transcript request into `older_pending_dispatch` -> MUST NOT
+        //    be swallowed! Clears `pending_older`, bumps `projection_rev`, and resumes reveal.
+        let page1 = TranscriptPage {
+            thread_id: "t-p22".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 20,
+                item: TranscriptItem::assistant("a-20", "第一页真实旧历史", "10:20", false),
+            }],
+            earliest_seq: Some(20),
+            latest_seq: Some(20),
+            total_items: 3,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.model
+            .borrow_mut()
+            .apply_older_transcript_page(page1.clone());
+        {
+            let mut coord = ui.page_coordinator.borrow_mut();
+            coord.older_in_flight = None;
+            coord.older_pending_dispatch = Some(ActivePageRequest {
+                consumer: PageConsumer::Transcript,
+                host_id: None,
+                thread_id: "t-p22".to_owned(),
+                direction: PageDirection::Older,
+                cursor_seq: 20,
+                limit: 40,
+                until_seq: None,
+                generation: 2,
+            });
+        }
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(page1));
+        assert!(
+            ctrl.pagination.borrow().pending_older.is_none(),
+            "completed page 1 must not be swallowed by promoted next Transcript older request"
+        );
+        assert!(ctrl.pagination.borrow().pending_until_seq.is_none());
+        assert!(ctrl.projection_rev.get_untracked() > proj_before);
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213d_r2_p2_3_jump_tool_item_and_focus_locate_history_terminal_states() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let mut thr = make_thread(
+            "t-p23",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![TranscriptItem::assistant(
+                "a-tail",
+                "当前尾页",
+                "10:10",
+                false,
+            )],
+        );
+        thr.earliest_loaded_seq = Some(20);
+        thr.has_older_history = true;
+        model.threads.push(thr);
+        model.active_thread_id = Some("t-p23".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        let ctrl = ensure_controller(&cx);
+
+        // 1. `jump_tool_item` for missing tool while `has_older_history = true` -> arms reveal
+        //    and loads older page; when history exhausts without finding it, clears BOTH
+        //    `active_reveal` & `pending_reveal_annotation` and shows terminal warning toast.
+        assert!(ui.intent_handlers.dispatch(
+            &ui,
+            &UiIntent::Custom {
+                domain: "transcript",
+                action: "jump_tool_item".to_owned(),
+                payload: Some("t-p23|tool-never-exists".to_owned()),
+            }
+        ));
+        assert!(ctrl.active_reveal.borrow().is_some());
+        assert!(
+            ui.signals
+                .pending_reveal_annotation
+                .get_untracked()
+                .is_some()
+        );
+
+        let final_page = TranscriptPage {
+            thread_id: "t-p23".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 10,
+                item: TranscriptItem::assistant(
+                    "a-old-hit",
+                    "这里藏着 legacy-needle 关键词",
+                    "10:00",
+                    false,
+                ),
+            }],
+            earliest_seq: Some(10),
+            latest_seq: Some(10),
+            total_items: 2,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.model
+            .borrow_mut()
+            .apply_older_transcript_page(final_page.clone());
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(final_page));
+        assert!(
+            ctrl.active_reveal.borrow().is_none(),
+            "exhausted jump_tool_item must clear stale active_reveal"
+        );
+        assert!(
+            ui.signals
+                .pending_reveal_annotation
+                .get_untracked()
+                .is_none(),
+            "exhausted jump_tool_item must clear pending_reveal_annotation"
+        );
+        let toast_after_jump = ui
+            .toast
+            .borrow()
+            .current()
+            .cloned()
+            .expect("terminal toast expected");
+        assert_eq!(toast_after_jump.tone, ToastTone::Warning);
+        assert!(toast_after_jump.message.contains("工具卡片"));
+
+        // 2. `focus_locate` when needle is in older unloaded history -> starts pagination, then
+        //    automatically locates & reveals once the older page arrives!
+        dispatched.borrow_mut().clear();
+        {
+            let mut m = ui.model.borrow_mut();
+            m.threads[0].transcript = vec![TranscriptItem::assistant(
+                "a-tail",
+                "当前尾页",
+                "10:10",
+                false,
+            )];
+            m.threads[0].earliest_loaded_seq = Some(20);
+            m.threads[0].has_older_history = true;
+        }
+        assert!(ui.intent_handlers.dispatch(
+            &ui,
+            &UiIntent::Custom {
+                domain: "composer",
+                action: "focus_locate".to_owned(),
+                payload: Some("legacy-needle".to_owned()),
+            }
+        ));
+        assert!(ctrl.pending_focus_locate.borrow().is_some());
+        assert!(
+            dispatched
+                .borrow()
+                .iter()
+                .any(|i| matches!(i, UiIntent::LoadOlderTranscript { .. })),
+            "focus_locate must initiate older page load when resident misses and history exists"
+        );
+        let hit_page = TranscriptPage {
+            thread_id: "t-p23".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 10,
+                item: TranscriptItem::assistant(
+                    "a-old-hit",
+                    "这里藏着 legacy-needle 关键词",
+                    "10:00",
+                    false,
+                ),
+            }],
+            earliest_seq: Some(10),
+            latest_seq: Some(10),
+            total_items: 2,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.model
+            .borrow_mut()
+            .apply_older_transcript_page(hit_page.clone());
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(hit_page));
+        assert!(ctrl.pending_focus_locate.borrow().is_none());
+        assert_eq!(
+            ctrl.active_reveal
+                .borrow()
+                .as_ref()
+                .map(|r| r.row_key.item.as_str()),
+            Some("a-old-hit")
+        );
+
+        // 3. `focus_locate` for nonexistent needle across history exhaustion -> clears pending
+        //    and emits terminal warning toast!
+        assert!(ui.intent_handlers.dispatch(
+            &ui,
+            &UiIntent::Custom {
+                domain: "transcript",
+                action: "focus_locate".to_owned(),
+                payload: Some("never-in-history".to_owned()),
+            }
+        ));
+        assert!(ctrl.pending_focus_locate.borrow().is_some());
+        let empty_end_page = TranscriptPage {
+            thread_id: "t-p23".to_owned(),
+            items: Vec::new(),
+            earliest_seq: Some(1),
+            latest_seq: Some(1),
+            total_items: 2,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.model
+            .borrow_mut()
+            .apply_older_transcript_page(empty_end_page.clone());
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(empty_end_page));
+        assert!(ctrl.pending_focus_locate.borrow().is_none());
+        let toast_after_focus = ui
+            .toast
+            .borrow()
+            .current()
+            .cloned()
+            .expect("terminal focus_locate toast expected");
+        assert_eq!(toast_after_focus.tone, ToastTone::Warning);
+        assert!(toast_after_focus.message.contains("已加载全部历史消息"));
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213d_r3_p1_1_expanded_turn_process_subitem_and_cross_row_selection() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let p1_text = "alpha beta";
+        let p2_text = "gamma delta";
+        let final_text = "omega tail";
+        model.threads.push(make_thread(
+            "t-tp-sel",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![
+                TranscriptItem::user("u-1", "请排查并说明", "10:00"),
+                make_tool_call(
+                    "tool-1",
+                    "read_file",
+                    ToolCategory::Read,
+                    ToolStatus::Succeeded,
+                ),
+                TranscriptItem::assistant("proc-note-1", p1_text, "10:01", false),
+                TranscriptItem::assistant("proc-note-2", p2_text, "10:02", false),
+                TranscriptItem::assistant("final-answer", final_text, "10:03", false),
+            ],
+        ));
+        model.threads[0].earliest_loaded_seq = Some(1);
+        model.active_thread_id = Some("t-tp-sel".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        crate::features::message_extras::install(&cx);
+        let ctrl = ensure_controller(&cx);
+        let extras_ctrl = crate::features::message_extras::ensure_controller(&ui);
+
+        let proj = build_transcript_display_projection(&ui.model.borrow().threads[0].transcript);
+        assert_eq!(proj.rows.len(), 3);
+        assert!(matches!(
+            proj.rows[1],
+            TranscriptDisplayRow::TurnProcess { .. }
+        ));
+
+        let rk_p1 = make_row_key(&Origin::Local, "t-tp-sel", "proc-note-1");
+        let rk_p2 = make_row_key(&Origin::Local, "t-tp-sel", "proc-note-2");
+        let rk_final = make_row_key(&Origin::Local, "t-tp-sel", "final-answer");
+        ctrl.register_test_source_map(rk_p1.clone(), make_literal_test_sourcemap(p1_text));
+        ctrl.register_test_source_map(rk_p2.clone(), make_literal_test_sourcemap(p2_text));
+        ctrl.register_test_source_map(rk_final.clone(), make_literal_test_sourcemap(final_text));
+
+        // Expand `TurnProcess` (`turn:u-1`).
+        ctrl.expanded_turn_processes
+            .borrow_mut()
+            .insert(turn_process_state_key("t-tp-sel", "turn:u-1"));
+
+        // 1. Select `"beta"` inside `proc-note-1` (cell row `"1"`, offsets `6..10` because
+        //    preceding `tool-1` inherits `.select_none()`). Must bind `proc-note-1`, NEVER `tool-1`!
+        let mut ev1 = TextSelectionEvent::default();
+        ev1.text = "beta".to_owned();
+        let mut a1 = TextSelectionEndpoint::default();
+        a1.key = "1".to_owned();
+        a1.offset = 6;
+        let mut f1 = TextSelectionEndpoint::default();
+        f1.key = "1".to_owned();
+        f1.offset = 10;
+        ev1.anchor = Some(a1);
+        ev1.focus = Some(f1);
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-tp-sel", &ev1);
+        assert_eq!(ctrl.outer_selection.borrow().row_key.as_ref(), Some(&rk_p1));
+
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        let q1 = dispatched
+            .borrow()
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::MutateDraft {
+                    mutation: DraftMutation::UpsertAnnotation(ann),
+                    ..
+                } => Some(ann.clone()),
+                _ => None,
+            })
+            .expect("Quote on proc-note-1 must emit UpsertAnnotation");
+        assert_eq!(q1.target_item_id, "proc-note-1");
+        assert_eq!(q1.source_start, 6);
+        assert_eq!(q1.source_end, 10);
+
+        // 2. Select `"delta"` inside `proc-note-2`: cell offset = `p1_len (10) + sep (2) + 6 = 18..23`.
+        let p2_base = (p1_text.len() as u32) + super::stream::TURN_PROCESS_BLOCK_SEPARATOR_UTF16;
+        let mut ev2 = TextSelectionEvent::default();
+        ev2.text = "delta".to_owned();
+        let mut a2 = TextSelectionEndpoint::default();
+        a2.key = "1".to_owned();
+        a2.offset = p2_base + 6;
+        let mut f2 = TextSelectionEndpoint::default();
+        f2.key = "1".to_owned();
+        f2.offset = p2_base + 11;
+        ev2.anchor = Some(a2);
+        ev2.focus = Some(f2);
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-tp-sel", &ev2);
+        assert_eq!(ctrl.outer_selection.borrow().row_key.as_ref(), Some(&rk_p2));
+
+        // Quote -> `proc-note-2`, `6..11`.
+        dispatched.borrow_mut().clear();
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        let q2 = dispatched
+            .borrow()
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::MutateDraft {
+                    mutation: DraftMutation::UpsertAnnotation(ann),
+                    ..
+                } => Some(ann.clone()),
+                _ => None,
+            })
+            .expect("Quote on proc-note-2 must emit UpsertAnnotation");
+        assert_eq!(q2.target_item_id, "proc-note-2");
+        assert_eq!(q2.source_start, 6);
+        assert_eq!(q2.source_end, 11);
+
+        // Annotate -> popover opens strictly on `proc-note-2` at `6..11`.
+        dispatched.borrow_mut().clear();
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
+        let pop_intent = dispatched
+            .borrow()
+            .first()
+            .cloned()
+            .expect("Annotate on proc-note-2 must emit open_annotation_popover");
+        assert!(ui.intent_handlers.dispatch(&ui, &pop_intent));
+        let pop = extras_ctrl
+            .annotation_popover
+            .borrow()
+            .clone()
+            .expect("popover opened");
+        assert_eq!(pop.row_key, rk_p2);
+        assert_eq!(pop.source_range, 6..11);
+
+        // SendToBtw -> exact `item_id = "proc-note-2"`, `start_utf16 = 6`, `end_utf16 = 11` (NEVER `tool-1`!).
+        dispatched.borrow_mut().clear();
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
+        let btw = match &dispatched.borrow()[0] {
+            UiIntent::Custom {
+                domain,
+                action,
+                payload: Some(raw),
+            } if *domain == ACTION_DOMAIN_AUXILIARY && action == ACTION_ENQUEUE_BTW_SELECTION => {
+                BtwSelectionPayload::decode(raw).expect("valid BtwSelectionPayload")
+            }
+            other => panic!("unexpected SendToBtw intent: {other:?}"),
+        };
+        assert_eq!(btw.item_id, "proc-note-2");
+        assert_eq!(btw.start_utf16, 6);
+        assert_eq!(btw.end_utf16, 11);
+
+        // 3. Same-TurnProcess cross-subitem selection (`proc-note-1` `"beta"` -> `proc-note-2` `"gamma"`).
+        dispatched.borrow_mut().clear();
+        let mut ev_sub_cross = TextSelectionEvent::default();
+        ev_sub_cross.text = "beta\n\ngamma".to_owned();
+        let mut ac = TextSelectionEndpoint::default();
+        ac.key = "1".to_owned();
+        ac.offset = 6;
+        let mut fc = TextSelectionEndpoint::default();
+        fc.key = "1".to_owned();
+        fc.offset = p2_base + 5;
+        ev_sub_cross.anchor = Some(ac);
+        ev_sub_cross.focus = Some(fc);
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-tp-sel", &ev_sub_cross);
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        let q_sub = dispatched
+            .borrow()
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::MutateDraft {
+                    mutation: DraftMutation::UpsertAnnotation(ann),
+                    ..
+                } => Some(ann.clone()),
+                _ => None,
+            })
+            .expect("cross-subitem Quote must emit UpsertAnnotation");
+        assert_eq!(q_sub.target_item_id, "proc-note-1");
+        assert_eq!(q_sub.source_start, 6);
+        assert_eq!(q_sub.source_end, 10);
+        assert_eq!(q_sub.extra_ranges.len(), 1);
+        assert_eq!(q_sub.extra_ranges[0].target_item_id, "proc-note-2");
+        assert_eq!(q_sub.extra_ranges[0].source_start, 0);
+        assert_eq!(q_sub.extra_ranges[0].source_end, 5);
+
+        // 4. Cross-row selection (`TurnProcess` `proc-note-2` `"delta"` -> `final-answer` `"omega"`).
+        dispatched.borrow_mut().clear();
+        let mut ev_cross = TextSelectionEvent::default();
+        ev_cross.text = "delta\n\nomega".to_owned();
+        let mut ax = TextSelectionEndpoint::default();
+        ax.key = "1".to_owned();
+        ax.offset = p2_base + 6;
+        let mut fx = TextSelectionEndpoint::default();
+        fx.key = "2".to_owned();
+        fx.offset = 5;
+        ev_cross.anchor = Some(ax);
+        ev_cross.focus = Some(fx);
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-tp-sel", &ev_cross);
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        let q_cross = dispatched
+            .borrow()
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::MutateDraft {
+                    mutation: DraftMutation::UpsertAnnotation(ann),
+                    ..
+                } => Some(ann.clone()),
+                _ => None,
+            })
+            .expect("cross-row Quote from TurnProcess must emit UpsertAnnotation");
+        assert_eq!(q_cross.target_item_id, "proc-note-2");
+        assert_eq!(q_cross.source_start, 6);
+        assert_eq!(q_cross.source_end, 11);
+        assert_eq!(q_cross.extra_ranges.len(), 1);
+        assert_eq!(q_cross.extra_ranges[0].target_item_id, "final-answer");
+        assert_eq!(q_cross.extra_ranges[0].source_start, 0);
+        assert_eq!(q_cross.extra_ranges[0].source_end, 5);
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213d_r3_p2_1_p2_2_p2_3_error_isolation_inspector_zero_and_focus_inline_highlight() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let mut local_thr = make_thread(
+            "t-loc-r3",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![TranscriptItem::assistant(
+                "a-hl",
+                "prefix TARGET suffix",
+                "10:00",
+                false,
+            )],
+        );
+        local_thr.earliest_loaded_seq = Some(20);
+        local_thr.has_older_history = true;
+        model.threads.push(local_thr);
+        model.active_thread_id = Some("t-loc-r3".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        crate::features::message_extras::install(&cx);
+        let ctrl = ensure_controller(&cx);
+
+        // 1. P2-2 (`inspector_gen == 0`): stale/dropped Transcript page NOT applied to `ui.model`
+        //    must be rejected even when LibraryInspector has NEVER been used!
+        {
+            let mut pag = ctrl.pagination.borrow_mut();
+            pag.pending_older = Some(super::pagination::PendingHistoryAnchor {
+                thread_key: "t-loc-r3".to_owned(),
+                top_anchor: None,
+            });
+            pag.pending_until_seq = Some(("t-loc-r3".to_owned(), 5));
+        }
+        ui.page_coordinator.borrow_mut().transcript_older_generation = 1;
+        assert_eq!(ui.page_coordinator.borrow().inspector_older_generation, 0);
+        let rev0 = ctrl.projection_rev.get_untracked();
+        let stale_unapplied = TranscriptPage {
+            thread_id: "t-loc-r3".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 10,
+                item: TranscriptItem::assistant("a-dropped", "未落地陈旧页", "09:50", false),
+            }],
+            earliest_seq: Some(10),
+            latest_seq: Some(10),
+            total_items: 2,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(stale_unapplied));
+        assert!(ctrl.pagination.borrow().pending_older.is_some());
+        assert!(ctrl.pagination.borrow().pending_until_seq.is_some());
+        assert_eq!(ctrl.projection_rev.get_untracked(), rev0);
+
+        // 2. P2-3: `focus_locate` encodes exact UTF-8 byte range and resolves inline UTF-16 range!
+        let rk_hl = make_row_key(&Origin::Local, "t-loc-r3", "a-hl");
+        let sm_hl = make_literal_test_sourcemap("prefix TARGET suffix");
+        ctrl.register_test_source_map(rk_hl.clone(), Rc::clone(&sm_hl));
+        assert!(ui.intent_handlers.dispatch(
+            &ui,
+            &UiIntent::Custom {
+                domain: "composer",
+                action: "focus_locate".to_owned(),
+                payload: Some("target".to_owned()),
+            }
+        ));
+        let pending_req = ui
+            .signals
+            .pending_reveal_annotation
+            .get_untracked()
+            .expect("focus_locate must set pending_reveal_annotation");
+        assert_eq!(pending_req.annotation_id, "focus-locate:a-hl:7:13");
+        let resolved_range =
+            crate::features::message_extras::annotations::resolve_precise_reveal_range_for_row(
+                &ui,
+                &rk_hl,
+                Some(sm_hl.as_ref()),
+                &pending_req.annotation_id,
+            );
+        assert_eq!(resolved_range, Some(nsh_base::TextViewRange::new(7, 13)));
+
+        // 3. P2-1 + P2-3: Remote error isolation & `jump_tool_item` error terminal cleanup!
+        let remote_snap = TranscriptPage {
+            thread_id: "thr-active-r".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 50,
+                item: TranscriptItem::assistant("ra-50", "远端尾页", "10:00", false),
+            }],
+            earliest_seq: Some(50),
+            latest_seq: Some(50),
+            total_items: 2,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        let remote_summary = RemoteThreadSummary {
+            host_id: "peer-a".to_owned(),
+            shared_workspace_id: "sws-a".to_owned(),
+            thread_id: "thr-active-r".to_owned(),
+            title: "Active Remote".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".to_owned(),
+            updated_at_ms: 1_700_000_000_000,
+            total_transcript_items: 2,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        ui.model.borrow_mut().active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+            "peer-a".to_owned(),
+            "Peer A".to_owned(),
+            remote_summary,
+            remote_snap,
+            1,
+        ));
+        let remote_draft_key = WorkbenchStore::remote_draft_key("peer-a", "thr-active-r");
+        ctrl.pagination.borrow_mut().pending_older =
+            Some(super::pagination::PendingHistoryAnchor {
+                thread_key: remote_draft_key,
+                top_anchor: None,
+            });
+        assert!(ui.intent_handlers.dispatch(
+            &ui,
+            &UiIntent::Custom {
+                domain: "transcript",
+                action: "jump_tool_item".to_owned(),
+                payload: Some("thr-active-r|tool-missing-r".to_owned()),
+            }
+        ));
+        assert!(ctrl.active_reveal.borrow().is_some());
+
+        // Background error for DIFFERENT remote `(peer-b, thr-bg)` MUST NOT disturb `(peer-a, thr-active-r)`!
+        ui.event_observers.notify(
+            &ui,
+            &CoreEvent::Error {
+                operation: "LoadRemoteTranscriptPage(peer-b/thr-bg)".to_owned(),
+                message: "peer offline".to_owned(),
+            },
+        );
+        assert!(ctrl.pagination.borrow().pending_older.is_some());
+        assert!(ctrl.active_reveal.borrow().is_some());
+
+        // Matching error for `(peer-a, thr-active-r)` clears BOTH `active_reveal` &
+        // `pending_reveal_annotation` and shows explicit warning toast!
+        ui.event_observers.notify(
+            &ui,
+            &CoreEvent::Error {
+                operation: "LoadRemoteTranscriptPage(peer-a/thr-active-r)".to_owned(),
+                message: "rpc timeout".to_owned(),
+            },
+        );
+        assert!(ctrl.pagination.borrow().pending_older.is_none());
+        assert!(ctrl.active_reveal.borrow().is_none());
+        assert!(
+            ui.signals
+                .pending_reveal_annotation
+                .get_untracked()
+                .is_none()
+        );
+        let toast = ui
+            .toast
+            .borrow()
+            .current()
+            .cloned()
+            .expect("tool-jump failure toast expected");
+        assert_eq!(toast.tone, ToastTone::Warning);
+        assert!(toast.message.contains("无法定位工具调用"));
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213d_r3_p2_4_system_notice_and_watch_cards_remain_copyable_but_refuse_qab() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "t-sys-copy",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![
+                TranscriptItem::SystemNotice {
+                    id: "sys-1".to_owned(),
+                    content: "系统告警：端口 8788 被占用".to_owned(),
+                    timestamp: "10:00".to_owned(),
+                },
+                TranscriptItem::user(
+                    "stall-1",
+                    &format!("{WORKBENCH_CHILD_STALL_CHECK_PREFIX}子会话巡检正文"),
+                    "10:01",
+                ),
+            ],
+        ));
+        model.active_thread_id = Some("t-sys-copy".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        let ctrl = ensure_controller(&cx);
+
+        // Selecting text inside `SystemNotice` row `"0"`: Copy succeeds, Q/A/B refuse cleanly.
+        let mut ev = TextSelectionEvent::default();
+        ev.text = "端口 8788 被占用".to_owned();
+        let mut ep_a = TextSelectionEndpoint::default();
+        ep_a.key = "0".to_owned();
+        ep_a.offset = 5;
+        let mut ep_f = TextSelectionEndpoint::default();
+        ep_f.key = "0".to_owned();
+        ep_f.offset = 15;
+        ev.anchor = Some(ep_a);
+        ev.focus = Some(ep_f);
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-sys-copy", &ev);
+
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Copy));
+        ui.overlays.borrow_mut().annotation_popover_open = true;
+        assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
+        assert!(!ui.overlays.borrow().annotation_popover_open);
+        assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
+        assert!(dispatched.borrow().is_empty());
+
+        // Same check for `child_stall_check` row `"1"`: Copy succeeds, Q/A/B refuse cleanly.
+        let mut ev2 = TextSelectionEvent::default();
+        ev2.text = "子会话巡检正文".to_owned();
+        let mut ep2_a = TextSelectionEndpoint::default();
+        ep2_a.key = "1".to_owned();
+        ep2_a.offset = 0;
+        let mut ep2_f = TextSelectionEndpoint::default();
+        ep2_f.key = "1".to_owned();
+        ep2_f.offset = 7;
+        ev2.anchor = Some(ep2_a);
+        ev2.focus = Some(ep2_f);
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-sys-copy", &ev2);
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Copy));
+        assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
+        assert!(dispatched.borrow().is_empty());
     });
     owner.dispose();
 }

@@ -1228,6 +1228,33 @@ pub struct RowHostMeta {
     pub callbacks: RowCallbacks,
 }
 
+fn resolve_live_reveal_request_id(
+    cx: &FeatureCtx,
+    meta: &RowHostMeta,
+    row_key: &RowKey,
+) -> Option<u64> {
+    let cancelled = untracked(|| meta.reveal_cancelled.try_get()).unwrap_or(true);
+    if cancelled {
+        return None;
+    }
+    if let Some(req) = cx.store.signals.pending_reveal_annotation.get_untracked() {
+        let origin_matches = match (&req.host_id, &row_key.origin) {
+            (None, Origin::Local) => true,
+            (Some(h), Origin::Remote { host }) => h == host,
+            _ => false,
+        };
+        if origin_matches && req.thread_id == row_key.thread && req.item_id == row_key.item {
+            return Some(req.request_id);
+        }
+        return None;
+    }
+    meta.active_reveal
+        .borrow()
+        .as_ref()
+        .filter(|r| r.row_key == *row_key && !r.is_cancelled())
+        .map(|r| r.request_id)
+}
+
 fn harness_accent_color(theme: &NshTheme, harness: HarnessKind) -> Hsla {
     match (theme.mode, harness) {
         (ThemeMode::Dark, HarnessKind::Codex) => Hsla::from(rgb(0x90b5ff)),
@@ -1526,6 +1553,7 @@ fn render_tool_group_row(
 
         let mut container = view()
             .test_id(&format!("tool-group-{group_key}"))
+            .select_none()
             .w_full()
             .border_l(px(2.))
             .border_color(theme.line_strong)
@@ -1559,6 +1587,7 @@ fn render_tool_group_row(
                             .child(view().size(px(7.)).rounded_full().bg(status_dot))
                             .child(
                                 text(SharedString::from(label))
+                                    .select_none()
                                     .text_size(ui_font)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text),
@@ -1566,6 +1595,7 @@ fn render_tool_group_row(
                             .when_some(summary.total_duration_label.clone(), |r, dur| {
                                 r.child(
                                     text(SharedString::from(dur))
+                                        .select_none()
                                         .text_size(ui_font)
                                         .text_color(theme.text_faint),
                                 )
@@ -1573,6 +1603,7 @@ fn render_tool_group_row(
                     )
                     .child(
                         text(if expanded { "收起" } else { "展开" })
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.text_muted),
                     ),
@@ -1652,6 +1683,7 @@ fn render_turn_process_row(
 
         let mut container = view()
             .test_id(&format!("turn-process-{turn_key}"))
+            .select_none()
             .w_full()
             .border_l(px(2.))
             .border_color(if summary.failed_count > 0 {
@@ -1689,12 +1721,14 @@ fn render_turn_process_row(
                             .child(view().size(px(7.)).rounded_full().bg(dot_color))
                             .child(
                                 text(SharedString::from(sentence))
+                                    .select_none()
                                     .text_size(ui_font)
                                     .text_color(theme.text_muted),
                             )
                             .when_some(summary.diff_stats, |r, (add, del)| {
                                 r.child(
                                     text(SharedString::from(format!("+{add} -{del}")))
+                                        .select_none()
                                         .text_size(ui_font)
                                         .text_color(theme.good_ink),
                                 )
@@ -1702,6 +1736,7 @@ fn render_turn_process_row(
                             .when_some(summary.total_duration_label.clone(), |r, dur| {
                                 r.child(
                                     text(SharedString::from(dur))
+                                        .select_none()
                                         .text_size(ui_font)
                                         .text_color(theme.text_faint),
                                 )
@@ -1713,6 +1748,7 @@ fn render_turn_process_row(
                         } else {
                             "展开过程"
                         })
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(theme.text_faint),
                     ),
@@ -1994,12 +2030,14 @@ fn render_user_message_card(
                                     .when(has_attachments, |r| {
                                         r.child(
                                             text("只改文字 · 引用与附件不在此处修改")
+                                                .select_none()
                                                 .text_size(ui_font)
                                                 .text_color(theme.text_faint),
                                         )
                                     })
                                     .child(
                                         text("Esc 取消 · Ctrl+Enter 回退并重跑")
+                                            .select_none()
                                             .text_size(ui_font)
                                             .text_color(theme.text_faint),
                                     ),
@@ -2023,6 +2061,7 @@ fn render_user_message_card(
                                             .on_press(move || cancel_cb())
                                             .child(
                                                 text("取消")
+                                                    .select_none()
                                                     .text_size(ui_font)
                                                     .text_color(theme.text_muted),
                                             ),
@@ -2049,6 +2088,7 @@ fn render_user_message_card(
                                                 } else {
                                                     "回退并重跑"
                                                 })
+                                                .select_none()
                                                 .text_size(ui_font)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if can_submit {
@@ -2065,12 +2105,7 @@ fn render_user_message_card(
     }
 
     let formatted = format_user_message_markdown(body);
-    let reveal_request_id = meta
-        .active_reveal
-        .borrow()
-        .as_ref()
-        .filter(|r| r.row_key == *row_key && !r.is_cancelled())
-        .map(|r| r.request_id);
+    let reveal_request_id = resolve_live_reveal_request_id(cx, meta, row_key);
     let (tv_el, extras_el) = build_annotated_message_view(
         cx,
         row_key.clone(),
@@ -2158,6 +2193,7 @@ fn render_user_message_card(
                 .on_press(move || fold_cb(fold_mid.clone()))
                 .child(
                     text(SharedString::from(fold_label))
+                        .select_none()
                         .text_size(ui_font)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.accent_ink),
@@ -2190,6 +2226,7 @@ fn render_user_message_card(
                     .border_color(slip.chip_border)
                     .child(
                         text(SharedString::from(format!("引用 · {}", reference.title)))
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.text_muted),
                     ),
@@ -2211,6 +2248,7 @@ fn render_user_message_card(
                     .border_color(slip.chip_border)
                     .child(
                         text(SharedString::from(label))
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.accent_ink),
                     ),
@@ -2227,6 +2265,7 @@ fn render_user_message_card(
                     .border_color(slip.chip_border)
                     .child(
                         text(SharedString::from(file.display_name()))
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.text_muted),
                     ),
@@ -2261,6 +2300,7 @@ fn render_user_message_card(
                     })
                     .child(
                         text(SharedString::from(format!("图片 · {img_label}")))
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.accent_ink),
                     ),
@@ -2289,6 +2329,7 @@ fn render_user_message_card(
                 .on_press(move || copy_cb(copy_key.clone(), copy_payload.clone()))
                 .child(
                     text(if copied { "已复制" } else { "复制" })
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(if copied {
                             theme.good_ink
@@ -2310,6 +2351,7 @@ fn render_user_message_card(
                 .on_press(move || edit_cb(edit_tid.clone(), edit_mid.clone(), edit_orig.clone()))
                 .child(
                     text("编辑重跑")
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(theme.text_faint),
                 ),
@@ -2319,6 +2361,7 @@ fn render_user_message_card(
     if !timestamp.trim().is_empty() {
         footer = footer.child(
             text(SharedString::from(timestamp.to_owned()))
+                .select_none()
                 .text_size(ui_font)
                 .text_color(theme.text_faint),
         );
@@ -2359,12 +2402,7 @@ fn render_assistant_message_card(
     let copied = copied_key == Some(feedback_key.as_str());
     let accent = harness_accent_color(theme, live_meta.harness);
 
-    let reveal_request_id = meta
-        .active_reveal
-        .borrow()
-        .as_ref()
-        .filter(|r| r.row_key == *row_key && !r.is_cancelled())
-        .map(|r| r.request_id);
+    let reveal_request_id = resolve_live_reveal_request_id(cx, meta, row_key);
 
     let (tv_el, extras_el) = build_annotated_message_view(
         cx,
@@ -2415,6 +2453,7 @@ fn render_assistant_message_card(
                     } else {
                         live_meta.harness.label().to_string()
                     }))
+                    .select_none()
                     .text_size(ui_font)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(accent),
@@ -2423,6 +2462,7 @@ fn render_assistant_message_card(
         .when(!inside_turn_process, |row| {
             row.child(
                 text(SharedString::from(live_meta.model_label.clone()))
+                    .select_none()
                     .text_size(ui_font)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text),
@@ -2432,6 +2472,7 @@ fn render_assistant_message_card(
     if !timestamp.trim().is_empty() {
         header = header.child(
             text(SharedString::from(timestamp.to_owned()))
+                .select_none()
                 .text_size(ui_font)
                 .text_color(theme.text_faint),
         );
@@ -2446,6 +2487,7 @@ fn render_assistant_message_card(
                 .bg(theme.accent_soft)
                 .child(
                     text(SharedString::from(host_label.to_owned()))
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(theme.accent_ink),
                 ),
@@ -2462,6 +2504,7 @@ fn render_assistant_message_card(
                 .child(view().size(px(7.)).rounded_full().bg(theme.signal_running))
                 .child(
                     text("流式输出中")
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(theme.signal_running_ink),
                 ),
@@ -2487,6 +2530,7 @@ fn render_assistant_message_card(
                 .on_press(move || copy_cb(copy_key.clone(), copy_payload.clone()))
                 .child(
                     text(if copied { "已复制" } else { "复制" })
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(if copied {
                             theme.good_ink
@@ -2516,6 +2560,7 @@ fn render_assistant_message_card(
                 })
                 .child(
                     text("从此分叉")
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(theme.text_faint),
                 ),
@@ -2657,6 +2702,7 @@ fn render_system_notice_card(
                             })
                             .child(
                                 text("打开终端登录 Pi")
+                                    .select_none()
                                     .text_size(ui_font)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text),
@@ -2666,6 +2712,7 @@ fn render_system_notice_card(
                 .when(!timestamp.trim().is_empty(), |right| {
                     right.child(
                         text(SharedString::from(timestamp.to_owned()))
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.text_faint),
                     )
@@ -2707,18 +2754,21 @@ fn render_fallback_transcript_card(theme: &NshTheme, item: &TranscriptItem) -> A
                         .child(view().size(px(7.)).rounded_full().bg(dot))
                         .child(
                             text(SharedString::from(rec.tool_name.clone()))
+                                .select_none()
                                 .text_size(ui_font)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text),
                         )
                         .child(
                             text(SharedString::from(rec.summary.clone()))
+                                .select_none()
                                 .text_size(ui_font)
                                 .text_color(theme.text_muted),
                         ),
                 )
                 .child(
                     text(rec.status.label())
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(theme.text_faint),
                 )

@@ -6,13 +6,15 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use workbench_core::command::UiCommand;
-use workbench_core::model::{DEFAULT_TRANSCRIPT_PAGE_SIZE, ScrollAnchorState, WorkbenchStore};
+use workbench_core::model::{
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, ScrollAnchorState, TranscriptPage, WorkbenchStore,
+};
 
 use crate::contracts::{
     FeatureCtx, PageConsumer, RevealAnnotationRequest, UiIntent, VisibleContentScope,
     mark_render_latency_presented_for_scope,
 };
-use crate::store::{Origin, RowKey, UiStore};
+use crate::store::{Origin, PageDirection, RowKey, UiStore};
 
 use super::coords::{RevealHandle, TranscriptViewportSnapshot};
 
@@ -474,6 +476,137 @@ pub fn cancel_and_release_reveal(ui: &UiStore, handle: &mut Option<RevealHandle>
         active.cancel();
         ui.rows.borrow_mut().unprotect_row(&active.row_key);
     }
+}
+
+/// Precise ownership guard determining whether an incoming local `OlderTranscriptPageLoaded`
+/// or `NewerTranscriptPageLoaded` event actually belongs to the main `PageConsumer::Transcript`
+/// pipeline (`P2-2`).
+///
+/// - Rejects pages arriving during `PageCoordinatorState::is_read_isolated()`.
+/// - Rejects pages written to `ui.transient.library_inspector_page`.
+/// - Rejects pages when `older_in_flight` / `newer_in_flight` is still occupied (meaning reducer
+///   did NOT consume the in-flight slot for this event), WITHOUT rejecting when a queued next
+///   Transcript request was just promoted into `older_pending_dispatch` / `queued_older_transcript`.
+/// - When `LibraryInspector` has been active in this direction (`inspector_*_generation > 0`),
+///   rejects inspector-only directions (`transcript_*_generation == 0`) and verifies that `page`
+///   was actually applied to the local thread in `ui.model` so stale `LibraryInspector` pages
+///   dropped by the reducer never clear main transcript state or falsely trigger `CursorStalled`.
+pub fn is_accepted_local_transcript_page(
+    ui: &UiStore,
+    page: &TranscriptPage,
+    direction: PageDirection,
+) -> bool {
+    let (
+        is_isolated,
+        has_in_flight,
+        inspector_gen,
+        transcript_gen,
+        pending_dispatch_transcript_cursor,
+    ) = {
+        let coord = ui.page_coordinator.borrow();
+        match direction {
+            PageDirection::Older => (
+                coord.is_read_isolated(),
+                coord.older_in_flight.is_some(),
+                coord.inspector_older_generation,
+                coord.transcript_older_generation,
+                coord
+                    .older_pending_dispatch
+                    .as_ref()
+                    .filter(|r| {
+                        r.consumer == PageConsumer::Transcript && r.thread_id == page.thread_id
+                    })
+                    .map(|r| r.cursor_seq),
+            ),
+            PageDirection::Newer => (
+                coord.is_read_isolated(),
+                coord.newer_in_flight.is_some(),
+                coord.inspector_newer_generation,
+                coord.transcript_newer_generation,
+                coord
+                    .newer_pending_dispatch
+                    .as_ref()
+                    .filter(|r| {
+                        r.consumer == PageConsumer::Transcript && r.thread_id == page.thread_id
+                    })
+                    .map(|r| r.cursor_seq),
+            ),
+        }
+    };
+
+    if is_isolated || has_in_flight {
+        return false;
+    }
+    if ui.transient.borrow().library_inspector_page.as_ref() == Some(page) {
+        return false;
+    }
+
+    if inspector_gen > 0 && transcript_gen == 0 {
+        return false;
+    }
+
+    // P2-2: ALWAYS verify that `page` was actually applied to the local thread in `ui.model`
+    // (regardless of whether `LibraryInspector` has ever been used), so stale/invalid-generation
+    // Transcript pages dropped by the reducer NEVER clear main pagination or latch `CursorStalled`.
+    let model = ui.model.borrow();
+    let Some(thread) = model
+        .threads
+        .iter()
+        .find(|t| t.id == page.thread_id)
+        .or_else(|| {
+            model
+                .viewing_archived_thread
+                .as_ref()
+                .filter(|t| t.id == page.thread_id)
+        })
+    else {
+        return false;
+    };
+    if !page
+        .items
+        .iter()
+        .all(|s| thread.find_transcript_item_index(s.item.id()).is_some())
+    {
+        return false;
+    }
+    match direction {
+        PageDirection::Older => {
+            if let Some(pe) = page.earliest_seq
+                && !thread.earliest_loaded_seq.is_some_and(|te| te <= pe)
+            {
+                return false;
+            }
+            if thread.has_older_history != page.has_more {
+                return false;
+            }
+            if page.items.is_empty()
+                && page.has_more
+                && let Some(next_cursor) = pending_dispatch_transcript_cursor
+                && page.earliest_seq.is_none_or(|pe| pe >= next_cursor)
+            {
+                return false;
+            }
+        }
+        PageDirection::Newer => {
+            if let Some(pl) = page.latest_seq
+                && !thread.latest_loaded_seq.is_some_and(|tl| tl >= pl)
+            {
+                return false;
+            }
+            if thread.has_newer_history != page.has_newer {
+                return false;
+            }
+            if page.items.is_empty()
+                && page.has_newer
+                && let Some(next_cursor) = pending_dispatch_transcript_cursor
+                && page.latest_seq.is_none_or(|pl| pl <= next_cursor)
+            {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 /// Signs render-latency visibility STRICTLY for the non-empty `visible_item_ids` currently

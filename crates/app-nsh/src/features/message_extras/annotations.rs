@@ -13,19 +13,23 @@ use nsh_base::{HighlightHit, RangeHighlight, SourceMap, TextViewRange};
 use nsh_core::element::{input, try_os};
 use nsh_core::prelude::*;
 use workbench_core::model::{
-    AnchorLinkifiedMarkdown, DraftAnnotation, TranscriptItem, WorkbenchStore,
+    AnchorLinkifiedMarkdown, AnnotationSourceSpan, DraftAnnotation, TranscriptItem, WorkbenchStore,
     split_trailing_file_paths,
 };
 
+use crate::contracts::ports::{
+    ACTION_DOMAIN_AUXILIARY, ACTION_ENQUEUE_BTW_SELECTION, BtwSelectionPayload,
+};
 use crate::contracts::{
-    DraftMutation, FeatureCtx, MessageHostContext, RightPanelRoute, SessionSubTab, UiIntent,
+    DraftMutation, FeatureCtx, MessageHostContext, RevealAnnotationRequest, UiIntent,
     is_diff_annotation,
 };
 use crate::features::transcript::coords::{
-    UserMessageMarkdown, format_user_message_markdown, resolve_display_user_message_annotations,
+    SelectionPlainSpan, StructuredAnnotationSelectionPayload, UserMessageMarkdown,
+    format_user_message_markdown, resolve_display_user_message_annotations,
 };
 use crate::store::{DirtyFlags, Origin, RowKey, UiStore};
-use crate::theme::{NshTheme, current_theme};
+use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
 
 use super::{MessageExtrasController, extras_prose_font_px, extras_ui_font_px};
 
@@ -79,9 +83,239 @@ pub struct AnnotationPopoverState {
     pub row_key: RowKey,
     pub annotation_id: Option<String>,
     pub source_range: Range<usize>,
+    pub extra_ranges: Vec<AnnotationSourceSpan>,
+    pub plain_range: Option<(usize, usize)>,
     pub quote: String,
     pub draft_note: String,
     pub is_submitted_readonly: bool,
+}
+
+/// Authoritative raw Markdown spans resolved from a [`StructuredAnnotationSelectionPayload`]
+/// through `SourceMap` (`plain_range_to_raw_ranges`, `P1-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAnnotationSpans {
+    pub primary_row_key: RowKey,
+    pub primary_range: Range<usize>,
+    pub extra_ranges: Vec<AnnotationSourceSpan>,
+}
+
+/// Builds the exact [`DisplayProjection`] and raw Markdown source slice for a finalized message
+/// row, returning `None` for streaming messages or non-message items (`P1-03`).
+pub fn build_display_projection_for_item<'a>(
+    item: &'a TranscriptItem,
+) -> Option<(DisplayProjection, &'a str)> {
+    match item {
+        TranscriptItem::AssistantMessage {
+            is_streaming: true, ..
+        } => None,
+        TranscriptItem::AssistantMessage { content, .. } => {
+            Some((DisplayProjection::Raw, content.as_str()))
+        }
+        TranscriptItem::UserMessage {
+            content,
+            annotations,
+            ..
+        } => {
+            let (display_content, _) =
+                resolve_display_user_message_annotations(content, annotations);
+            let (body, _) = split_trailing_file_paths(&display_content);
+            let umd = format_user_message_markdown(body);
+            Some((DisplayProjection::UserMessage(umd), content.as_str()))
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` strictly when `req` targets the exact `(origin, thread, item)` of `row_key`
+/// (`P2-02`: never collapses local and remote sessions with identical `thread_id`/`item_id`).
+pub fn matches_reveal_request(req: &RevealAnnotationRequest, row_key: &RowKey) -> bool {
+    let origin_matches = match (&req.host_id, &row_key.origin) {
+        (None, Origin::Local) => true,
+        (Some(h), Origin::Remote { host }) => h == host,
+        _ => false,
+    };
+    origin_matches && req.thread_id == row_key.thread && req.item_id == row_key.item
+}
+
+/// Resolves a [`StructuredAnnotationSelectionPayload`] to exact raw Markdown UTF-8 byte spans
+/// strictly via [`plain_range_to_raw_ranges`] + authoritative [`SourceMap`] (`P1-03`).
+///
+/// Fails closed (`None`) whenever the active session no longer matches `row_key`, `content_version`
+/// drifted, the item is still streaming, or any span's `SourceMap` is unavailable or unmappable.
+pub fn resolve_selection_payload_to_raw_spans(
+    ui: &UiStore,
+    payload: &StructuredAnnotationSelectionPayload,
+    lookup_source_map: impl Fn(&RowKey) -> Option<Rc<SourceMap>>,
+) -> Option<ResolvedAnnotationSpans> {
+    if payload.selected_text.trim().is_empty() {
+        return None;
+    }
+
+    let fallback_span = [SelectionPlainSpan {
+        row_key: payload.row_key.clone(),
+        content_version: payload.content_version,
+        start_utf16: payload.start_utf16,
+        end_utf16: payload.end_utf16,
+    }];
+    let spans: &[SelectionPlainSpan] = if payload.spans.is_empty() {
+        &fallback_span
+    } else {
+        &payload.spans
+    };
+
+    let model = ui.model.borrow();
+    let active_matches = match &payload.row_key.origin {
+        Origin::Remote { host } => model
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|r| r.host_id == *host && r.summary.thread_id == payload.row_key.thread),
+        Origin::Local => {
+            model.active_remote_thread.is_none()
+                && (model.active_thread_id.as_deref() == Some(payload.row_key.thread.as_str())
+                    || model
+                        .viewing_archived_thread
+                        .as_ref()
+                        .is_some_and(|t| t.id == payload.row_key.thread))
+        }
+    };
+    if !active_matches {
+        return None;
+    }
+
+    let transcript =
+        lookup_thread_transcript(&model, &payload.row_key.origin, &payload.row_key.thread)?;
+    let mut resolved: Vec<(RowKey, Range<usize>)> = Vec::new();
+
+    for span in spans {
+        if span.start_utf16 >= span.end_utf16
+            || span.row_key.origin != payload.row_key.origin
+            || span.row_key.thread != payload.row_key.thread
+        {
+            return None;
+        }
+        if let Some(slot) = ui.rows.borrow().get_slot(&span.row_key)
+            && slot.content_rev.get_untracked() != span.content_version
+        {
+            return None;
+        }
+        let item = transcript.iter().find(|it| it.id() == span.row_key.item)?;
+        let (projection, raw_content) = build_display_projection_for_item(item)?;
+        let sm = lookup_source_map(&span.row_key)?;
+        let raw_ranges = plain_range_to_raw_ranges(
+            TextViewRange::new(span.start_utf16, span.end_utf16),
+            &projection,
+            Some(sm.as_ref()),
+            "",
+            raw_content.len(),
+        );
+        if raw_ranges.is_empty() {
+            return None;
+        }
+        for raw_range in raw_ranges {
+            if raw_range.start >= raw_range.end
+                || raw_range.end > raw_content.len()
+                || !raw_content.is_char_boundary(raw_range.start)
+                || !raw_content.is_char_boundary(raw_range.end)
+                || raw_content[raw_range.clone()].trim().is_empty()
+            {
+                return None;
+            }
+            resolved.push((span.row_key.clone(), raw_range));
+        }
+    }
+
+    let mut iter = resolved.into_iter();
+    let (primary_row_key, primary_range) = iter.next()?;
+    let extra_ranges: Vec<AnnotationSourceSpan> = iter
+        .map(|(rk, range)| AnnotationSourceSpan {
+            target_item_id: rk.item,
+            source_start: range.start,
+            source_end: range.end,
+        })
+        .collect();
+
+    Some(ResolvedAnnotationSpans {
+        primary_row_key,
+        primary_range,
+        extra_ranges,
+    })
+}
+
+/// Constructs a complete, target-preserving [`BtwSelectionPayload`] for a real non-empty
+/// transcript selection (`207` B key & `210` popover `/btw` button, `P1-04`).
+pub fn build_btw_selection_payload_for_row(
+    ui: &UiStore,
+    row_key: &RowKey,
+    start_utf16: usize,
+    end_utf16: usize,
+    selected_text: String,
+) -> Option<BtwSelectionPayload> {
+    let trimmed = selected_text.trim().to_owned();
+    if trimmed.is_empty() || row_key.item.trim().is_empty() {
+        return None;
+    }
+    let model = ui.model.borrow();
+    let (host_id, shared_workspace_id, item_seq) = match &row_key.origin {
+        Origin::Local => {
+            let seq = model
+                .threads
+                .iter()
+                .find(|t| t.id == row_key.thread)
+                .or_else(|| {
+                    model
+                        .viewing_archived_thread
+                        .as_ref()
+                        .filter(|t| t.id == row_key.thread)
+                })
+                .and_then(|t| {
+                    let from_anchor = model
+                        .prompt_anchors_for_thread(t)
+                        .into_iter()
+                        .find(|a| a.item_id == row_key.item)
+                        .map(|a| a.item_seq);
+                    from_anchor.or_else(|| {
+                        let base = t.earliest_loaded_seq?;
+                        let ix = t.find_transcript_item_index(&row_key.item)?;
+                        Some(base.saturating_add(ix as i64))
+                    })
+                });
+            (None, None, seq)
+        }
+        Origin::Remote { host } => {
+            let remote = model
+                .active_remote_thread
+                .as_ref()
+                .filter(|r| r.host_id == *host && r.summary.thread_id == row_key.thread);
+            let sws = remote.map(|r| r.shared_workspace_id.clone());
+            let seq = remote.and_then(|r| {
+                r.items_by_seq
+                    .iter()
+                    .find_map(|(&s, entry)| (entry.item.id() == row_key.item).then_some(s))
+                    .or_else(|| {
+                        let base = r.thread.earliest_loaded_seq?;
+                        let ix = r.thread.find_transcript_item_index(&row_key.item)?;
+                        Some(base.saturating_add(ix as i64))
+                    })
+            });
+            (Some(host.clone()), sws, seq)
+        }
+    };
+
+    let thread_id = (!row_key.thread.trim().is_empty()).then(|| row_key.thread.clone());
+    if end_utf16 <= start_utf16 {
+        return None;
+    }
+
+    Some(BtwSelectionPayload {
+        host_id,
+        shared_workspace_id,
+        thread_id,
+        item_id: row_key.item.clone(),
+        item_seq,
+        start_utf16,
+        end_utf16,
+        selected_text: trimmed,
+    })
 }
 
 /// Projects a raw Markdown UTF-8 byte range (`R`) into `TextView` plain-text UTF-16 ranges (`P`)
@@ -326,10 +560,14 @@ pub fn sync_message_annotations_host(
     composer_rev: u64,
 ) -> bool {
     let theme = current_theme();
+    ctrl.register_row_annotations(host.row_key.clone(), host.annotations.clone());
     let focused_id = ctrl.focused_annotation_id.borrow().clone();
-    let source_map = host.annotations.source_map();
+    let source_map = host
+        .annotations
+        .source_map()
+        .or_else(|| ctrl.lookup_row_source_map(&host.row_key));
 
-    let built = {
+    let mut built = {
         let model = cx.store.model.borrow();
         build_item_range_highlights_detailed(
             &model,
@@ -354,15 +592,53 @@ pub fn sync_message_annotations_host(
         .wrapping_mul(17)
         .wrapping_add(composer_rev);
 
-    let has_pending_reveal = host.reveal_request_id.is_some()
-        || cx
-            .store
-            .signals
-            .pending_reveal_annotation
-            .get_untracked()
-            .as_ref()
-            .is_some_and(|r| r.item_id == host.row_key.item);
-    let deferred = built.deferred_for_sourcemap || (source_map.is_none() && has_pending_reveal);
+    // P2-02: read live `pending_reveal_annotation` matching FULL `RowKey` (`origin`, `thread`,
+    // `item`) so already-mounted long rows jump accurately between multiple annotations without
+    // relying on stale mount-time `host.reveal_request_id` snapshots or colliding across
+    // same-named local/remote threads.
+    let pending_reveal = cx.store.signals.pending_reveal_annotation.get_untracked();
+    let live_reveal_for_row = pending_reveal
+        .as_ref()
+        .filter(|r| matches_reveal_request(r, &host.row_key));
+    let other_row_is_reveal_target = pending_reveal
+        .as_ref()
+        .is_some_and(|r| !matches_reveal_request(r, &host.row_key));
+    let effective_reveal_request_id = live_reveal_for_row.map(|r| r.request_id).or_else(|| {
+        (!other_row_is_reveal_target)
+            .then_some(host.reveal_request_id)
+            .flatten()
+    });
+    // P2-3: when `focus_locate` matched an inline raw byte range on this row, project it through
+    // `DisplayProjection` + authoritative `SourceMap` into an inline `PRIORITY_SEARCH` highlight
+    // so the matched text highlights and reveals precisely (instead of falling back to `0..0`).
+    let mut focus_locate_deferred = false;
+    if let Some(req) = live_reveal_for_row
+        && let Some(raw_range) =
+            parse_focus_locate_raw_range(&req.annotation_id, &host.row_key.item)
+        && let Some((projection, _)) = build_display_projection_for_item(item)
+    {
+        if source_map.is_none() {
+            focus_locate_deferred = true;
+        } else {
+            let search_color = theme.signal_pending.opacity(0.32);
+            for plain_range in
+                raw_range_to_plain_ranges(raw_range, &projection, source_map.as_deref(), "")
+            {
+                built.highlights.push(RangeHighlight {
+                    id: SharedString::from(req.annotation_id.clone()),
+                    range: plain_range,
+                    priority: PRIORITY_SEARCH,
+                    color: search_color,
+                    hover: None,
+                    active: None,
+                });
+            }
+        }
+    }
+    let has_pending_reveal = effective_reveal_request_id.is_some();
+    let deferred = built.deferred_for_sourcemap
+        || focus_locate_deferred
+        || (source_map.is_none() && has_pending_reveal);
 
     // P1-A: whenever `SourceMap` is still `None` and this row has any highlight or pending reveal,
     // NEVER fabricate raw-byte offsets; unconditionally schedule a bounded one-shot RAF resync
@@ -409,7 +685,7 @@ pub fn sync_message_annotations_host(
     let restore_press = Rc::clone(&host.restore_focus);
     host.annotations.on_press(move |hit: HighlightHit| {
         let ann_id = hit.id.to_string();
-        if ann_id.starts_with("search:") {
+        if ann_id.starts_with("search:") || ann_id.starts_with("focus-locate:") {
             return;
         }
         *ctrl_press.focused_annotation_id.borrow_mut() = Some(ann_id.clone());
@@ -421,6 +697,8 @@ pub fn sync_message_annotations_host(
                     row_key: rk_press.clone(),
                     annotation_id: Some(ann.id.clone()),
                     source_range: ann.primary_range(),
+                    extra_ranges: ann.extra_ranges,
+                    plain_range: None,
                     quote: ann.quote,
                     draft_note: ann.note,
                     is_submitted_readonly: is_submitted,
@@ -431,19 +709,31 @@ pub fn sync_message_annotations_host(
         ctrl_press.bump_annotations();
     });
 
-    // Respect `host.reveal_request_id`, `host.reveal_cancelled`, and exact target match (`P2-7`).
-    if let Some(req_id) = host.reveal_request_id {
-        let cancelled = untracked(|| host.reveal_cancelled.try_get()).unwrap_or(true);
-        if cancelled {
-            host.annotations.cancel_reveal();
-        } else if !deferred
-            && let Some(target_range) = resolve_reveal_plain_range(
-                &cx.store,
-                &host.row_key,
-                &built.highlights,
-                focused_id.as_deref(),
-            )
-        {
+    // Respect live `effective_reveal_request_id`, `host.reveal_cancelled`, and full `RowKey`
+    // match (`P2-7`, `P2-02`).
+    let cancelled = untracked(|| host.reveal_cancelled.try_get()).unwrap_or(true);
+    if cancelled {
+        host.annotations.cancel_reveal();
+        ctrl.last_precise_reveal.borrow_mut().remove(&host.row_key);
+    } else if let Some(req_id) = effective_reveal_request_id
+        && !deferred
+        && let Some(target_range) = resolve_reveal_plain_range(
+            &cx.store,
+            &host.row_key,
+            &built.highlights,
+            focused_id.as_deref(),
+        )
+    {
+        let already_dispatched = ctrl
+            .last_precise_reveal
+            .borrow()
+            .get(&host.row_key)
+            .copied()
+            == Some((req_id, target_range));
+        if !already_dispatched {
+            ctrl.last_precise_reveal
+                .borrow_mut()
+                .insert(host.row_key.clone(), (req_id, target_range));
             if try_os().is_some() {
                 host.annotations.reveal_precise(target_range, req_id);
             }
@@ -453,11 +743,11 @@ pub fn sync_message_annotations_host(
     deferred
 }
 
-/// Resolves the exact plain-text UTF-16 [`TextViewRange`] for an active reveal target (`P2-7`).
+/// Resolves the exact plain-text UTF-16 [`TextViewRange`] for an active reveal target (`P2-7`, `P2-02`).
 ///
-/// Strictly requires an exact highlight ID match; returns `None` for unmatched IDs (such as
-/// `prompt-anchor:<item>`) so `207` falls back cleanly to row/block-level positioning instead
-/// of mis-jumping to an unrelated highlight.
+/// Strictly requires BOTH a full `RowKey` match (`origin` + `thread` + `item`) AND an exact
+/// highlight ID match; returns `None` for unmatched IDs (such as `prompt-anchor:<item>`) so
+/// `207` falls back cleanly to row/block-level positioning instead of mis-jumping.
 pub fn resolve_reveal_plain_range(
     ui: &UiStore,
     row_key: &RowKey,
@@ -468,12 +758,62 @@ pub fn resolve_reveal_plain_range(
         .signals
         .pending_reveal_annotation
         .get_untracked()
-        .filter(|r| r.item_id == row_key.item)
+        .filter(|r| matches_reveal_request(r, row_key))
         .map(|r| r.annotation_id);
     let target_id = pending_ann_id.as_deref().or(focused_id)?;
     highlights
         .iter()
         .find(|h| h.id.as_ref() == target_id)
+        .map(|h| h.range)
+}
+
+/// Parses an inline raw UTF-8 byte range encoded in a `focus_locate` reveal ID
+/// (`"focus-locate:<item_id>:<start>:<end>"`, `P2-3`).
+pub fn parse_focus_locate_raw_range(annotation_id: &str, item_id: &str) -> Option<Range<usize>> {
+    let rest = annotation_id.strip_prefix("focus-locate:")?;
+    let rest = rest.strip_prefix(item_id)?.strip_prefix(':')?;
+    let (start_str, end_str) = rest.split_once(':')?;
+    let start = start_str.parse::<usize>().ok()?;
+    let end = end_str.parse::<usize>().ok()?;
+    (start < end).then_some(start..end)
+}
+
+/// Resolves the exact plain-text UTF-16 [`TextViewRange`] for `target_annotation_id` on `row_key`
+/// using the live `SourceMap`, allowing `207` to trigger precise reveal directly on already-mounted
+/// rows without ever overwriting with `0..0` (`P2-02`, `P2-3`).
+pub fn resolve_precise_reveal_range_for_row(
+    ui: &UiStore,
+    row_key: &RowKey,
+    source_map: Option<&SourceMap>,
+    target_annotation_id: &str,
+) -> Option<TextViewRange> {
+    let sm = source_map?;
+    let theme = current_theme();
+    let model = ui.model.borrow();
+    let transcript = lookup_thread_transcript(&model, &row_key.origin, &row_key.thread)?;
+    let item = transcript.iter().find(|it| it.id() == row_key.item)?;
+    if let Some(raw_range) = parse_focus_locate_raw_range(target_annotation_id, &row_key.item)
+        && let Some((projection, _)) = build_display_projection_for_item(item)
+    {
+        let mapped = raw_range_to_plain_ranges(raw_range, &projection, Some(sm), "");
+        if let Some(first) = mapped.first() {
+            let end = mapped.last().map_or(first.end, |r| r.end);
+            if end > first.start {
+                return Some(TextViewRange::new(first.start, end));
+            }
+        }
+    }
+    let highlights = build_item_range_highlights(
+        &model,
+        row_key,
+        item,
+        Some(sm),
+        Some(target_annotation_id),
+        &theme,
+    );
+    highlights
+        .iter()
+        .find(|h| h.id.as_ref() == target_annotation_id)
         .map(|h| h.range)
 }
 
@@ -629,6 +969,8 @@ pub fn render_message_annotation_extras(
                                 row_key: rk_click.clone(),
                                 annotation_id: Some(ann_click.id.clone()),
                                 source_range: ann_click.primary_range(),
+                                extra_ranges: ann_click.extra_ranges.clone(),
+                                plain_range: None,
                                 quote: ann_click.quote.clone(),
                                 draft_note: ann_click.note.clone(),
                                 is_submitted_readonly: is_submitted,
@@ -638,6 +980,7 @@ pub fn render_message_annotation_extras(
                     })
                     .child(
                         text(SharedString::from(label))
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(if is_submitted {
                                 theme.accent_ink
@@ -662,7 +1005,9 @@ pub fn render_message_annotation_extras(
 
         let cx_btw = cx.clone();
         let ctrl_btw = Rc::clone(ctrl);
-        let btw_quote = pop.quote.clone();
+        let pop_btw = pop.clone();
+        let host_btw = host.clone();
+        let item_btw = item.clone();
 
         let cx_del = cx.clone();
         let ctrl_del = Rc::clone(ctrl);
@@ -704,12 +1049,14 @@ pub fn render_message_annotation_extras(
                         } else {
                             "行内批注"
                         })
+                        .select_none()
                         .text_size(ui_font)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(amber_ink),
                     )
                     .child(
                         text("Esc 关闭")
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.text_faint),
                     ),
@@ -725,6 +1072,7 @@ pub fn render_message_annotation_extras(
                     .border_color(amber_line)
                     .child(
                         text(SharedString::from(quote_preview))
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.text_muted),
                     ),
@@ -737,6 +1085,7 @@ pub fn render_message_annotation_extras(
                 } else {
                     pop.draft_note.clone()
                 }))
+                .select_none()
                 .text_size(prose_font)
                 .text_color(theme.text),
             );
@@ -801,7 +1150,8 @@ pub fn render_message_annotation_extras(
                                         pop_quote.source_range.clone(),
                                         pop_quote.quote.clone(),
                                         String::new(),
-                                    );
+                                    )
+                                    .with_extra_ranges(pop_quote.extra_ranges.clone());
                                     cx_quote.dispatch(UiIntent::MutateDraft {
                                         target_owner: None,
                                         expected_version: None,
@@ -811,6 +1161,7 @@ pub fn render_message_annotation_extras(
                                 })
                                 .child(
                                     text("仅加摘录 (Q)")
+                                        .select_none()
                                         .text_size(ui_font)
                                         .text_color(theme.text_muted),
                                 ),
@@ -827,18 +1178,13 @@ pub fn render_message_annotation_extras(
                             .border_color(theme.aside_border())
                             .cursor_pointer()
                             .on_press(move || {
-                                cx_btw.dispatch(UiIntent::OpenRightRoute(
-                                    RightPanelRoute::Session(SessionSubTab::Btw),
-                                ));
-                                cx_btw.dispatch(UiIntent::Custom {
-                                    domain: "auxiliary",
-                                    action: "send_selection_to_btw".to_owned(),
-                                    payload: Some(btw_quote.clone()),
-                                });
-                                let _ = close_annotation_popover(&cx_btw.store, &ctrl_btw);
+                                let _ = dispatch_popover_send_to_btw(
+                                    &cx_btw, &ctrl_btw, &host_btw, &item_btw, &pop_btw,
+                                );
                             })
                             .child(
                                 text("侧栏 /btw 解释")
+                                    .select_none()
                                     .text_size(ui_font)
                                     .text_color(theme.aside_accent()),
                             ),
@@ -867,6 +1213,7 @@ pub fn render_message_annotation_extras(
                     })
                     .child(
                         text("删除")
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.signal_error_ink),
                     ),
@@ -886,7 +1233,12 @@ pub fn render_message_annotation_extras(
                 .on_press(move || {
                     let _ = close_annotation_popover(&ui_cancel, &ctrl_cancel);
                 })
-                .child(text("关闭").text_size(ui_font).text_color(theme.text_muted)),
+                .child(
+                    text("关闭")
+                        .select_none()
+                        .text_size(ui_font)
+                        .text_color(theme.text_muted),
+                ),
         );
 
         if !is_readonly {
@@ -909,7 +1261,8 @@ pub fn render_message_annotation_extras(
                             pop_save.source_range.clone(),
                             pop_save.quote.clone(),
                             note,
-                        );
+                        )
+                        .with_extra_ranges(pop_save.extra_ranges.clone());
                         cx_save.dispatch(UiIntent::MutateDraft {
                             target_owner: None,
                             expected_version: None,
@@ -919,6 +1272,7 @@ pub fn render_message_annotation_extras(
                     })
                     .child(
                         text("保存批注")
+                            .select_none()
                             .text_size(ui_font)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.brand_fg),
@@ -1027,83 +1381,157 @@ fn collect_annotations_for_item(ui: &UiStore, row_key: &RowKey) -> Vec<(DraftAnn
     result
 }
 
-/// Parses the payload emitted by `207`'s `UnfocusedSelectionAction::Annotate` (`"<item_id>|<quote>"`)
-/// and opens the in-place annotation popover on the active thread's matching row.
+/// Dispatches a structured `ACTION_DOMAIN_AUXILIARY / ACTION_ENQUEUE_BTW_SELECTION` intent from
+/// the in-place annotation popover without emitting a redundant `OpenRightRoute` (`P1-04`, `P2-4`).
+///
+/// Strictly refuses when neither a real UTF-16 `plain_range` nor an authoritative `SourceMap`
+/// projection exists (NEVER guesses `(0, len)` or raw-byte UTF-16 offsets).
+pub fn dispatch_popover_send_to_btw(
+    cx: &FeatureCtx,
+    ctrl: &MessageExtrasController,
+    host: &MessageHostContext,
+    item: &TranscriptItem,
+    pop: &AnnotationPopoverState,
+) -> bool {
+    let trimmed = pop.quote.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let resolved_plain_range = if let Some((s, e)) = pop.plain_range
+        && e > s
+    {
+        Some((s, e))
+    } else if let Some((projection, _)) = build_display_projection_for_item(item) {
+        let sm = host
+            .annotations
+            .source_map()
+            .or_else(|| ctrl.lookup_row_source_map(&pop.row_key))
+            .or_else(|| {
+                crate::features::transcript::stream::lookup_mounted_source_map(
+                    &cx.store,
+                    &pop.row_key,
+                )
+            });
+        let mapped =
+            raw_range_to_plain_ranges(pop.source_range.clone(), &projection, sm.as_deref(), "");
+        mapped.first().and_then(|first| {
+            let end = mapped.last().map_or(first.end, |r| r.end);
+            (end > first.start).then_some((first.start as usize, end as usize))
+        })
+    } else {
+        None
+    };
+
+    let Some((start_utf16, end_utf16)) = resolved_plain_range else {
+        let id = cx.store.toast.borrow_mut().show(
+            ToastTone::Warning,
+            "选区映射尚未就绪，暂无法送入 /btw 解释".to_owned(),
+        );
+        cx.store.signals.toast_action.set(None);
+        cx.store.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+        let mut dirty = DirtyFlags::default();
+        dirty.toast = true;
+        cx.store.commit_dirty(&dirty);
+        return false;
+    };
+
+    let Some(payload) = build_btw_selection_payload_for_row(
+        &cx.store,
+        &pop.row_key,
+        start_utf16,
+        end_utf16,
+        pop.quote.clone(),
+    ) else {
+        return false;
+    };
+    let Some(encoded) = payload.encode() else {
+        return false;
+    };
+
+    cx.dispatch(UiIntent::Custom {
+        domain: ACTION_DOMAIN_AUXILIARY,
+        action: ACTION_ENQUEUE_BTW_SELECTION.to_owned(),
+        payload: Some(encoded),
+    });
+    let _ = close_annotation_popover(&cx.store, ctrl);
+    true
+}
+
+fn reject_popover_selection_and_cleanup(
+    ui: &UiStore,
+    ctrl: &MessageExtrasController,
+    reason: &str,
+) -> bool {
+    let _ = ctrl.annotation_popover.borrow_mut().take();
+    let _ = ctrl.popover_restore_focus.borrow_mut().take();
+    let mut dirty = DirtyFlags::default();
+    {
+        let mut overlays = ui.overlays.borrow_mut();
+        if overlays.annotation_popover_open {
+            overlays.annotation_popover_open = false;
+            dirty.overlay = true;
+        }
+    }
+    let id = ui
+        .toast
+        .borrow_mut()
+        .show(ToastTone::Warning, reason.to_owned());
+    ui.signals.toast_action.set(None);
+    ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+    dirty.toast = true;
+    ui.commit_dirty(&dirty);
+    ctrl.bump_annotations();
+    false
+}
+
+/// Decodes the structured JSON [`StructuredAnnotationSelectionPayload`] emitted by `207`'s
+/// `UnfocusedSelectionAction::Annotate`, reverse-maps exact raw Markdown ranges via
+/// [`plain_range_to_raw_ranges`], and opens the in-place annotation popover (`P1-03`).
+///
+/// Strictly refuses unready `SourceMap`, mismatched `content_version`, or unparseable payloads
+/// while recycling `overlays.annotation_popover_open` cleanly.
 pub fn open_popover_from_selection_payload(
     ui: &UiStore,
     ctrl: &MessageExtrasController,
     payload: Option<&str>,
 ) -> bool {
     let Some(raw) = payload.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
+        return reject_popover_selection_and_cleanup(
+            ui,
+            ctrl,
+            "批注选区为空，请重新选择文本后重试",
+        );
     };
-    let (item_id, quote) = match raw.split_once('|') {
-        Some((id, q)) if !id.trim().is_empty() => (id.trim().to_owned(), q.trim().to_owned()),
-        _ => return false,
-    };
-    if quote.is_empty() {
-        return false;
-    }
-
-    let (row_key, source_range) = {
-        let model = ui.model.borrow();
-        let (origin, thread_id, transcript) = if let Some(r) = model.active_remote_thread.as_ref() {
-            (
-                Origin::Remote {
-                    host: r.host_id.clone(),
-                },
-                r.summary.thread_id.clone(),
-                r.thread.transcript.as_slice(),
-            )
-        } else if let Some(t) = model.active_thread() {
-            (Origin::Local, t.id.clone(), t.transcript.as_slice())
-        } else {
-            return false;
-        };
-
-        let Some(item) = transcript.iter().find(|it| it.id() == item_id) else {
-            return false;
-        };
-        let Some(range) = (match item {
-            TranscriptItem::UserMessage { content, .. }
-            | TranscriptItem::AssistantMessage {
-                content,
-                is_streaming: false,
-                ..
-            } => content
-                .find(&quote)
-                .map(|s| s..(s + quote.len()))
-                .or_else(|| {
-                    if content.is_empty() {
-                        return None;
-                    }
-                    let mut end = content.len().min(quote.len());
-                    while end > 0 && !content.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    (end > 0).then_some(0..end)
-                }),
-            _ => None,
-        }) else {
-            return false;
-        };
-
-        let rk = match origin {
-            Origin::Local => RowKey::local(thread_id, item_id),
-            Origin::Remote { host } => RowKey::remote(host, thread_id, item_id),
-        };
-        (rk, range)
+    let Some(parsed) = StructuredAnnotationSelectionPayload::decode(raw) else {
+        return reject_popover_selection_and_cleanup(
+            ui,
+            ctrl,
+            "批注选区载荷无效，请重新选择文本后重试",
+        );
     };
 
-    let restore_focus = ctrl.lookup_row_restore_focus(&row_key);
+    let Some(resolved) = resolve_selection_payload_to_raw_spans(ui, &parsed, |rk| {
+        ctrl.lookup_row_source_map(rk)
+            .or_else(|| crate::features::transcript::stream::lookup_mounted_source_map(ui, rk))
+    }) else {
+        return reject_popover_selection_and_cleanup(
+            ui,
+            ctrl,
+            "批注选区映射尚未就绪或原文已更新，请稍候或重新选择文本",
+        );
+    };
+
+    let restore_focus = ctrl.lookup_row_restore_focus(&resolved.primary_row_key);
     open_annotation_popover(
         ui,
         ctrl,
         AnnotationPopoverState {
-            row_key,
+            row_key: resolved.primary_row_key,
             annotation_id: None,
-            source_range,
-            quote,
+            source_range: resolved.primary_range,
+            extra_ranges: resolved.extra_ranges,
+            plain_range: Some((parsed.start_utf16 as usize, parsed.end_utf16 as usize)),
+            quote: parsed.selected_text,
             draft_note: String::new(),
             is_submitted_readonly: false,
         },

@@ -540,12 +540,14 @@ pub fn install_table_viewport_hook(
                             .gap(px(8.))
                             .child(
                                 text(SharedString::from(dims_label.clone()))
+                                    .select_none()
                                     .text_size(ui_font)
                                     .text_color(theme.text_muted),
                             )
                             .when(overflowing, |row| {
                                 row.child(
                                     text("· Shift+滚轮或拖动滚动条横向查看")
+                                        .select_none()
                                         .text_size(ui_font)
                                         .text_color(theme.text_faint),
                                 )
@@ -573,6 +575,7 @@ pub fn install_table_viewport_hook(
                             })
                             .child(
                                 text("全屏查看")
+                                    .select_none()
                                     .text_size(ui_font)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_muted),

@@ -21,16 +21,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
+use nsh_base::{SourceMap, TextViewAnnotations, TextViewRange};
 use nsh_core::prelude::*;
 use workbench_core::command::CoreEvent;
 use workbench_core::model::TranscriptItem;
+use workbench_core::peer::remote_view::RemoteResyncReason;
 
 use crate::contracts::{
     FeatureCtx, LightboxOpenRequest, LightboxTargetKind, MessageExtrasPort, MessageHostContext,
     OverlayDismissTarget, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, PromptRailHostContext, RailSlotPort,
     UiIntent,
 };
-use crate::store::{Origin, RowKey, UiStore};
+use crate::features::transcript::pagination::is_accepted_local_transcript_page;
+use crate::store::{Origin, PageDirection, RowKey, UiStore};
 use crate::theme::NshTheme;
 
 use self::annotations::{
@@ -40,7 +43,9 @@ use self::annotations::{
 };
 use self::lightbox::{LightboxContent, close_lightbox, open_lightbox, render_lightbox_overlay};
 use self::preflight::{
-    MessageAnnotationPreflightReviewer, PendingMessagePreflight, notify_preflight_page_loaded,
+    MessageAnnotationPreflightReviewer, PendingMessagePreflight, PreflightBudgetKey,
+    PreflightPageEventKind, PreflightPaginationBudget, notify_preflight_page_error,
+    notify_preflight_page_loaded, upsert_bounded_preflight_budget,
 };
 use self::prompt_rail::{PromptRailState, reconcile_pending_rail_jump, render_prompt_rail};
 use self::table_scroll::{
@@ -105,6 +110,9 @@ pub struct MessageExtrasController {
     pub lightbox: RefCell<Option<LightboxContent>>,
     pub lightbox_restore_focus: RefCell<Option<Rc<dyn Fn()>>>,
     pub row_restore_focus: RefCell<HashMap<RowKey, Rc<dyn Fn()>>>,
+    pub row_annotations: RefCell<HashMap<RowKey, TextViewAnnotations>>,
+    #[cfg(test)]
+    pub test_source_maps: RefCell<HashMap<RowKey, Rc<SourceMap>>>,
     pub last_restore_focus: RefCell<Option<Rc<dyn Fn()>>>,
     pub pending_table_lightbox: RefCell<Option<ParsedTableBlock>>,
     pub annotation_popover: RefCell<Option<AnnotationPopoverState>>,
@@ -112,8 +120,12 @@ pub struct MessageExtrasController {
     pub focused_annotation_id: RefCell<Option<String>>,
     pub hovered_annotation_id: RefCell<Option<String>>,
     pub sourcemap_resync_attempts: RefCell<HashMap<RowKey, u8>>,
+    pub last_precise_reveal: RefCell<HashMap<RowKey, (u64, TextViewRange)>>,
     pub table_key_caches: RefCell<HashMap<RowKey, Rc<RefCell<TableBlockKeyCache>>>>,
     pub pending_preflights: RefCell<Vec<PendingMessagePreflight>>,
+    pub preflight_budgets: RefCell<HashMap<PreflightBudgetKey, PreflightPaginationBudget>>,
+    pub last_dispatched_local_older_thread: RefCell<Option<String>>,
+    pub last_dispatched_remote_older_target: RefCell<Option<(String, String)>>,
     pub prompt_rail: RefCell<PromptRailState>,
     pub lightbox_rev: Signal<u64>,
     pub annotations_rev: Signal<u64>,
@@ -127,6 +139,9 @@ impl MessageExtrasController {
             lightbox: RefCell::new(None),
             lightbox_restore_focus: RefCell::new(None),
             row_restore_focus: RefCell::new(HashMap::new()),
+            row_annotations: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            test_source_maps: RefCell::new(HashMap::new()),
             last_restore_focus: RefCell::new(None),
             pending_table_lightbox: RefCell::new(None),
             annotation_popover: RefCell::new(None),
@@ -134,8 +149,12 @@ impl MessageExtrasController {
             focused_annotation_id: RefCell::new(None),
             hovered_annotation_id: RefCell::new(None),
             sourcemap_resync_attempts: RefCell::new(HashMap::new()),
+            last_precise_reveal: RefCell::new(HashMap::new()),
             table_key_caches: RefCell::new(HashMap::new()),
             pending_preflights: RefCell::new(Vec::new()),
+            preflight_budgets: RefCell::new(HashMap::new()),
+            last_dispatched_local_older_thread: RefCell::new(None),
+            last_dispatched_remote_older_target: RefCell::new(None),
             prompt_rail: RefCell::new(PromptRailState::default()),
             lightbox_rev: signal(0),
             annotations_rev: signal(0),
@@ -185,6 +204,64 @@ impl MessageExtrasController {
             .or_else(|| self.last_restore_focus.borrow().clone())
     }
 
+    pub fn register_row_annotations(&self, row_key: RowKey, annotations: TextViewAnnotations) {
+        self.row_annotations
+            .borrow_mut()
+            .insert(row_key, annotations);
+    }
+
+    pub fn lookup_row_source_map(&self, row_key: &RowKey) -> Option<Rc<SourceMap>> {
+        if let Some(sm) = self
+            .row_annotations
+            .borrow()
+            .get(row_key)
+            .and_then(TextViewAnnotations::source_map)
+        {
+            return Some(sm);
+        }
+        #[cfg(test)]
+        if let Some(sm) = self.test_source_maps.borrow().get(row_key).cloned() {
+            return Some(sm);
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn register_test_source_map(&self, row_key: RowKey, source_map: Rc<SourceMap>) {
+        self.test_source_maps
+            .borrow_mut()
+            .insert(row_key, source_map);
+    }
+
+    pub fn record_preflight_budget(
+        &self,
+        key: PreflightBudgetKey,
+        budget: PreflightPaginationBudget,
+    ) {
+        let mut map = self.preflight_budgets.borrow_mut();
+        upsert_bounded_preflight_budget(&mut map, key, budget);
+    }
+
+    pub fn clear_preflight_tracking(&self, key: &PreflightBudgetKey) {
+        self.pending_preflights.borrow_mut().retain(|p| {
+            !(p.request_id == key.request_id
+                && p.draft_key == key.draft_key
+                && p.draft_version == key.draft_version)
+        });
+        self.preflight_budgets.borrow_mut().remove(key);
+    }
+
+    /// Explicit cancellation hook for `208` when a queued/in-flight submission is aborted or
+    /// removed while waiting on `NeedPage` (`P1-2`).
+    pub fn cancel_preflight_request(&self, request_id: u64, draft_key: &str, draft_version: u64) {
+        let key = PreflightBudgetKey {
+            request_id,
+            draft_key: draft_key.to_owned(),
+            draft_version,
+        };
+        self.clear_preflight_tracking(&key);
+    }
+
     pub fn table_key_cache_for(
         &self,
         row_key: &RowKey,
@@ -218,7 +295,13 @@ impl MessageExtrasController {
         self.row_restore_focus
             .borrow_mut()
             .retain(|k, _| &k.origin == next_origin && k.thread == next_thread_id);
+        self.row_annotations
+            .borrow_mut()
+            .retain(|k, _| &k.origin == next_origin && k.thread == next_thread_id);
         self.sourcemap_resync_attempts
+            .borrow_mut()
+            .retain(|k, _| &k.origin == next_origin && k.thread == next_thread_id);
+        self.last_precise_reveal
             .borrow_mut()
             .retain(|k, _| &k.origin == next_origin && k.thread == next_thread_id);
         self.table_key_caches
@@ -240,6 +323,11 @@ impl MessageExtrasController {
             list.push(entry);
         }
     }
+}
+
+/// Looks up a row's authoritative [`SourceMap`] registered on `210` (`MessageExtrasController`).
+pub fn lookup_row_source_map(ui: &UiStore, row_key: &RowKey) -> Option<Rc<SourceMap>> {
+    lookup_controller(ui).and_then(|ctrl| ctrl.lookup_row_source_map(row_key))
 }
 
 /// Ensures one [`MessageExtrasController`] exists for `ui`, bound to `ui.app_owner` cleanup.
@@ -284,9 +372,36 @@ pub fn install(cx: &FeatureCtx) {
     cx.register_event_observer(
         "message_extras",
         move |ui: &UiStore, event: &CoreEvent| match event {
-            CoreEvent::OlderTranscriptPageLoaded(page)
-            | CoreEvent::NewerTranscriptPageLoaded(page) => {
-                let _ = notify_preflight_page_loaded(ui, &ctrl_ev, None, &page.thread_id);
+            CoreEvent::OlderTranscriptPageLoaded(page) => {
+                // P2-01 / P2-2: strictly verify that this page actually belonged to the main
+                // Transcript pipeline (never LibraryInspector, read-isolated, or unconsumed
+                // in-flight slot), while allowing completed pages when a queued next Transcript
+                // request was promoted into `older_pending_dispatch`.
+                if !is_accepted_local_transcript_page(ui, page, PageDirection::Older) {
+                    return;
+                }
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    None,
+                    &page.thread_id,
+                    PreflightPageEventKind::OlderPageReply,
+                );
+                let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
+            }
+            CoreEvent::NewerTranscriptPageLoaded(page) => {
+                // P2-1 / P2-2: newer pages are strictly read-only residency checks and NEVER
+                // advance older-page budgets or latch `CursorStalled`.
+                if !is_accepted_local_transcript_page(ui, page, PageDirection::Newer) {
+                    return;
+                }
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    None,
+                    &page.thread_id,
+                    PreflightPageEventKind::PassiveRefresh,
+                );
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
             }
             CoreEvent::ThreadSelected { thread, .. } => {
@@ -295,12 +410,26 @@ pub fn install(cx: &FeatureCtx) {
                     &Origin::Local,
                     &thread.id,
                 );
-                let _ = notify_preflight_page_loaded(ui, &ctrl_ev, None, &thread.id);
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    None,
+                    &thread.id,
+                    PreflightPageEventKind::PassiveRefresh,
+                );
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
+                ctrl_ev.bump_rail();
             }
             CoreEvent::ThreadTailPageLoaded { thread, .. } => {
-                let _ = notify_preflight_page_loaded(ui, &ctrl_ev, None, &thread.id);
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    None,
+                    &thread.id,
+                    PreflightPageEventKind::PassiveRefresh,
+                );
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
+                ctrl_ev.bump_rail();
             }
             CoreEvent::RemoteThreadOpened {
                 host_id, thread, ..
@@ -317,15 +446,72 @@ pub fn install(cx: &FeatureCtx) {
                     &ctrl_ev,
                     Some(host_id.as_str()),
                     &thread.thread_id,
+                    PreflightPageEventKind::PassiveRefresh,
                 );
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
+                ctrl_ev.bump_rail();
             }
             CoreEvent::RemoteThreadResynced {
-                host_id, thread_id, ..
+                host_id,
+                thread_id,
+                reason,
+                ..
             } => {
-                let _ =
-                    notify_preflight_page_loaded(ui, &ctrl_ev, Some(host_id.as_str()), thread_id);
+                // P2-1: ONLY an explicit `OlderHistoryPage` resync counts as an older-page reply;
+                // `NewerHistoryPage` / `Lagged` / `Reconnected` perform read-only residency checks
+                // so unrelated resyncs never falsely lock a draft into `CursorStalled -> Blocked`.
+                let event_kind = if matches!(reason, RemoteResyncReason::OlderHistoryPage { .. }) {
+                    PreflightPageEventKind::OlderPageReply
+                } else {
+                    PreflightPageEventKind::PassiveRefresh
+                };
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    Some(host_id.as_str()),
+                    thread_id,
+                    event_kind,
+                );
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
+                ctrl_ev.bump_rail();
+            }
+            CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+                let closing_origin = Origin::Remote {
+                    host: host_id.clone(),
+                };
+                let popover_on_closed =
+                    ctrl_ev
+                        .annotation_popover
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|p| {
+                            p.row_key.origin == closing_origin && p.row_key.thread == *thread_id
+                        });
+                if popover_on_closed {
+                    let _ = close_annotation_popover_without_focus_restore(ui, &ctrl_ev);
+                }
+                ctrl_ev
+                    .row_annotations
+                    .borrow_mut()
+                    .retain(|k, _| !(k.origin == closing_origin && k.thread == *thread_id));
+                ctrl_ev
+                    .last_precise_reveal
+                    .borrow_mut()
+                    .retain(|k, _| !(k.origin == closing_origin && k.thread == *thread_id));
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    Some(host_id.as_str()),
+                    thread_id,
+                    PreflightPageEventKind::ThreadClosed,
+                );
+                let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
+                ctrl_ev.bump_rail();
+            }
+            CoreEvent::Error { operation, message } => {
+                // P1-2: clear failed pagination `pending_preflights` and emit revalidation notice
+                // so failed submissions transition cleanly to `Blocked` while new retries unblock.
+                let _ = notify_preflight_page_error(ui, &ctrl_ev, operation, message);
             }
             CoreEvent::ThreadPromptAnchorsLoaded { .. } => {
                 ctrl_ev.bump_rail();
@@ -345,7 +531,10 @@ pub fn install(cx: &FeatureCtx) {
                 close_annotation_popover(ui, &ctrl_intent)
             }
             UiIntent::RevealAnnotation { annotation_id, .. } => {
-                if !annotation_id.starts_with("prompt-anchor:") {
+                if !annotation_id.starts_with("prompt-anchor:")
+                    && !annotation_id.starts_with("tool-jump:")
+                    && !annotation_id.starts_with("focus-locate:")
+                {
                     *ctrl_intent.focused_annotation_id.borrow_mut() = Some(annotation_id.clone());
                     ctrl_intent.bump_annotations();
                 }
@@ -435,9 +624,11 @@ impl MessageExtrasPort for NshMessageExtrasPort {
     ) -> Option<AnyElement> {
         let ctrl = ensure_controller(&cx.store);
 
-        // P1-5: always register this row's `restore_focus` handle so image & table lightboxes
-        // and annotation popovers restore focus cleanly on close.
+        // P1-5: always register this row's `restore_focus` handle and live `TextViewAnnotations`
+        // so image & table lightboxes, annotation popovers, and Q/A SourceMap reverse mapping
+        // share the exact mounted row handles.
         ctrl.register_row_restore_focus(host.row_key.clone(), Rc::clone(&host.restore_focus));
+        ctrl.register_row_annotations(host.row_key.clone(), host.annotations.clone());
 
         // P2-8: streaming messages skip full table scanning and highlight overlays to keep
         // 60 tok/s streaming hot paths O(1).
@@ -491,6 +682,7 @@ impl MessageExtrasPort for NshMessageExtrasPort {
                 let comp_rev = cx_dyn.store.signals.composer_rev.get();
                 let _theme = cx_dyn.store.signals.theme_mode.get();
                 let _reveal = cx_dyn.store.signals.pending_reveal_annotation.get();
+                let _cancelled = host_dyn.reveal_cancelled.get();
 
                 sync_message_annotations_host(
                     &cx_dyn, &ctrl_dyn, &host_dyn, &item_dyn, ann_rev, comp_rev,
