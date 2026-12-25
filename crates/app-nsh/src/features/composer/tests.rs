@@ -1929,7 +1929,12 @@ fn model_thinking_and_template_overrides_isolated_across_threads_and_dispatch_re
 fn queued_item_deleted_or_edited_during_async_preflight_never_sends_on_ready() {
     TestHarness::run(
         store_with_threads(
-            vec![make_thread("thr-q", ThreadRunState::Running)],
+            vec![make_thread(
+                "thr-q",
+                ThreadRunState::Running {
+                    action_summary: "运行中".to_owned(),
+                },
+            )],
             Some("thr-q"),
         ),
         |h| {
@@ -1957,12 +1962,7 @@ fn queued_item_deleted_or_edited_during_async_preflight_never_sends_on_ready() {
             assert!(h.take_commands().is_empty());
 
             // Delete queued item A while preflight is in-flight.
-            assert!(remove_queued_item_for_composer(
-                &h.cx.store,
-                &rt,
-                "thr-q",
-                qid_a
-            ));
+            assert!(remove_queued_item_for_composer(&h.cx.store, &rt, "thr-q", qid_a).is_some());
             assert!(rt.state.borrow().pending_preflight_submit.is_none());
 
             // Now reviewer resolves Ready and fires notice -> MUST NOT send!
@@ -2192,7 +2192,9 @@ fn secondary_enter_direct_sends_idle_steers_running_sends_queue_when_empty_and_b
         assert_eq!(rt.state.borrow().queue.len_for("thr-se"), 0);
 
         // 2. Running thread + non-empty draft -> Ctrl/Cmd+Enter steers directly (bypasses queue).
-        h.cx.store.model.borrow_mut().threads[0].state = ThreadRunState::Running;
+        h.cx.store.model.borrow_mut().threads[0].state = ThreadRunState::Running {
+            action_summary: "运行中".to_owned(),
+        };
         h.cx.store
             .model
             .borrow_mut()
