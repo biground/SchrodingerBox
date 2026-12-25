@@ -13,6 +13,9 @@ use workbench_core::model::{
 use workbench_core::theme::SignalPriority;
 
 use crate::contracts::{CardTargetContext, FeatureCtx, QuestionSubmission, UiIntent};
+use crate::store::{
+    ApprovalDispatchOutcome, SharedInteractionKey, SharedInteractionKind, SharedSubmissionState,
+};
 use crate::theme::{NshTheme, ToastTone, with_neutral_focus};
 
 use super::{
@@ -239,8 +242,17 @@ pub fn build_question_submission(
     })
 }
 
+fn shared_key_for(target: &CardTargetContext, interaction_id: &str) -> SharedInteractionKey {
+    SharedInteractionKey {
+        host_id: target.host_id.clone(),
+        shared_workspace_id: target.shared_workspace_id.clone(),
+        thread_id: target.thread_id.clone(),
+        interaction_id: interaction_id.to_owned(),
+    }
+}
+
 /// Attempts to dispatch a structured question submission or cancellation for `(target, card)`
-/// with strict anti-double-submit protection and error recovery.
+/// with strict anti-double-submit protection unified under `UiStore` shared locks (`C05`).
 pub fn try_submit_question(
     cx: &FeatureCtx,
     target: &CardTargetContext,
@@ -256,6 +268,26 @@ pub fn try_submit_question(
 
     let domain = card_domain_store(&cx.store);
     let key = InteractionSubmissionKey::from_target(target, &card.id);
+    let shared_key = shared_key_for(target, &card.id);
+    match cx.store.interaction_submission_state(&shared_key) {
+        Some(SharedSubmissionState::InFlight) => {
+            return SubmitAttempt::AlreadyInFlight;
+        }
+        Some(SharedSubmissionState::Failed(msg)) => {
+            if matches!(domain.submission_status(&key), SubmissionStatus::Submitting) {
+                domain.reconcile_failed_from_shared(&key, msg);
+            }
+        }
+        None => {
+            if matches!(domain.submission_status(&key), SubmissionStatus::Submitting) {
+                domain.reconcile_failed_from_shared(
+                    &key,
+                    "原问答提交状态已重置，请重新提交".to_owned(),
+                );
+            }
+        }
+    }
+
     let draft = domain.question_draft(&key, detail);
 
     let Some(submission) = build_question_submission(target, &card.id, detail, &draft, cancelled)
@@ -273,11 +305,55 @@ pub fn try_submit_question(
         return SubmitAttempt::AlreadyInFlight;
     }
 
+    let prev_receipt_seq = cx.store.transient.borrow().approval_dispatch_seq;
     let prev_disconnected = *cx.store.transport_disconnected.borrow();
     let prev_exhausted_len = cx.store.exhausted_backpressure.borrow().len();
 
     cx.dispatch(UiIntent::SubmitQuestion(submission));
 
+    let latest_receipt = {
+        let tr = cx.store.transient.borrow();
+        if tr.approval_dispatch_seq > prev_receipt_seq {
+            tr.last_approval_dispatch_receipt.clone()
+        } else {
+            None
+        }
+    };
+
+    if let Some(receipt) = latest_receipt {
+        match receipt.outcome {
+            ApprovalDispatchOutcome::Accepted | ApprovalDispatchOutcome::QueuedBackpressure => {
+                return SubmitAttempt::Dispatched;
+            }
+            ApprovalDispatchOutcome::Rejected(reason) => {
+                if cx.store.is_interaction_submitting(&shared_key) {
+                    return SubmitAttempt::AlreadyInFlight;
+                }
+                domain.fail_submission(&key, reason.clone());
+                push_card_toast(
+                    &cx.store,
+                    &format!("card-question-fail:{}", card.id),
+                    ToastTone::Error,
+                    reason,
+                );
+                return SubmitAttempt::FailedImmediate;
+            }
+            ApprovalDispatchOutcome::Disconnected => {
+                let reason = "后台核心通道已断开，问答未送达，请重连后重试".to_owned();
+                domain.fail_submission(&key, reason.clone());
+                push_card_toast(
+                    &cx.store,
+                    &format!("card-question-fail:{}", card.id),
+                    ToastTone::Error,
+                    reason,
+                );
+                return SubmitAttempt::FailedImmediate;
+            }
+        }
+    }
+
+    // Fallback path for isolated unit tests whose mock `cx.emit` does not route through
+    // `bridge::dispatch::handle_intent`: keep `UiStore` shared lock and `domain` aligned.
     let now_disconnected = *cx.store.transport_disconnected.borrow();
     let now_exhausted_len = cx.store.exhausted_backpressure.borrow().len();
     let immediate_failure = if now_exhausted_len > prev_exhausted_len {
@@ -289,6 +365,9 @@ pub fn try_submit_question(
     };
 
     if let Some(reason) = immediate_failure {
+        let _ = cx
+            .store
+            .fail_interaction_submission(&shared_key, reason.clone());
         domain.fail_submission(&key, reason.clone());
         push_card_toast(
             &cx.store,
@@ -299,6 +378,13 @@ pub fn try_submit_question(
         return SubmitAttempt::FailedImmediate;
     }
 
+    if let Some(token) = cx
+        .store
+        .begin_interaction_submission_typed(shared_key.clone(), SharedInteractionKind::Question)
+    {
+        cx.store
+            .mark_interaction_attempt_accepted(shared_key, token);
+    }
     SubmitAttempt::Dispatched
 }
 
@@ -313,13 +399,26 @@ pub fn render_question_body(
 ) -> AnyElement {
     let domain = card_domain_store(&cx.store);
     let key = InteractionSubmissionKey::from_target(target, &card.id);
+    let shared_key = shared_key_for(target, &card.id);
     let pending = card.is_pending();
     let sub_status = if card.is_resolved() {
         SubmissionStatus::Settled
     } else {
-        domain.submission_status(&key)
+        match cx.store.interaction_submission_state(&shared_key) {
+            Some(SharedSubmissionState::InFlight) => SubmissionStatus::Submitting,
+            Some(SharedSubmissionState::Failed(msg)) => match domain.submission_status(&key) {
+                SubmissionStatus::Settled => SubmissionStatus::Settled,
+                SubmissionStatus::Failed(local_msg) => SubmissionStatus::Failed(local_msg),
+                SubmissionStatus::Idle | SubmissionStatus::Submitting => {
+                    SubmissionStatus::Failed(msg)
+                }
+            },
+            None => domain.submission_status(&key),
+        }
     };
     let is_submitting = matches!(sub_status, SubmissionStatus::Submitting);
+    let is_queued_unaccepted = is_submitting && cx.store.is_approval_queued_unaccepted(&shared_key);
+    let is_uncertain = is_submitting && cx.store.is_interaction_uncertain(&shared_key);
     let error_msg = match &sub_status {
         SubmissionStatus::Failed(msg) => Some(msg.clone()),
         _ => None,
@@ -538,6 +637,83 @@ pub fn render_question_body(
                 .child(submit_btn)
                 .child(cancel_btn)
                 .when(is_submitting, |row| {
+                    let store_withdraw = Rc::clone(&cx.store);
+                    let dom_withdraw = Rc::clone(&domain);
+                    let key_withdraw = key.clone();
+                    let shared_withdraw = shared_key.clone();
+                    let withdraw_btn = if is_queued_unaccepted {
+                        Some(
+                            with_neutral_focus(
+                                view()
+                                    .test_id("btn-card-withdraw-queued-question")
+                                    .min_h(px(32.))
+                                    .px(px(12.))
+                                    .py(px(4.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.panel)
+                                    .border_1()
+                                    .border_color(err_sig.border)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(err_sig.bg))
+                                    .on_press(move || {
+                                        if crate::bridge::dispatch::withdraw_queued_approval(
+                                            &store_withdraw,
+                                            &shared_withdraw,
+                                        ) {
+                                            dom_withdraw.reconcile_failed_from_shared(
+                                                &key_withdraw,
+                                                "已撤回排队等待中的问答提交，可重新选择".to_owned(),
+                                            );
+                                        }
+                                    })
+                                    .child(
+                                        text("撤回排队")
+                                            .text_size(px(ui_px))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(err_sig.ink),
+                                    ),
+                                theme,
+                            )
+                            .into_element(),
+                        )
+                    } else {
+                        None
+                    };
+                    let store_refresh = Rc::clone(&cx.store);
+                    let shared_refresh = shared_key.clone();
+                    let refresh_btn = if is_uncertain {
+                        Some(
+                            with_neutral_focus(
+                                view()
+                                    .test_id(&format!("btn-card-reconcile-question-{}", card.id))
+                                    .min_h(px(32.))
+                                    .px(px(12.))
+                                    .py(px(4.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.panel)
+                                    .border_1()
+                                    .border_color(run_sig.border)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(run_sig.bg))
+                                    .on_press(move || {
+                                        let _ = crate::bridge::dispatch::request_manual_interaction_reconcile(
+                                            &store_refresh,
+                                            &shared_refresh,
+                                        );
+                                    })
+                                    .child(
+                                        text("刷新核对状态")
+                                            .text_size(px(ui_px))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(run_sig.ink),
+                                    ),
+                                theme,
+                            )
+                            .into_element(),
+                        )
+                    } else {
+                        None
+                    };
                     row.child(
                         view()
                             .test_id(&format!("question-submitting-badge-{}", card.id))
@@ -548,11 +724,19 @@ pub fn render_question_body(
                             .border_1()
                             .border_color(run_sig.border)
                             .child(
-                                text("已提交，等待回执…")
-                                    .text_size(px(ui_px))
-                                    .text_color(run_sig.ink),
+                                text(if is_queued_unaccepted {
+                                    "排队等待发送中…"
+                                } else if is_uncertain {
+                                    "结果待核对，请刷新状态…"
+                                } else {
+                                    "已提交，等待回执…"
+                                })
+                                .text_size(px(ui_px))
+                                .text_color(run_sig.ink),
                             ),
                     )
+                    .when_some(withdraw_btn, |r, btn| r.child(btn))
+                    .when_some(refresh_btn, |r, btn| r.child(btn))
                 })
                 .into_element(),
         )

@@ -274,6 +274,7 @@ pub fn render_approval_body(
     };
     let is_submitting = matches!(sub_status, SubmissionStatus::Submitting);
     let is_queued_unaccepted = is_submitting && cx.store.is_approval_queued_unaccepted(&shared_key);
+    let is_uncertain = is_submitting && cx.store.is_interaction_uncertain(&shared_key);
     let error_msg = match &sub_status {
         SubmissionStatus::Failed(msg) => Some(msg.clone()),
         _ => None,
@@ -613,6 +614,41 @@ pub fn render_approval_body(
                     } else {
                         None
                     };
+                    let store_refresh = Rc::clone(&cx.store);
+                    let shared_refresh = shared_key.clone();
+                    let refresh_btn = if is_uncertain {
+                        Some(
+                            with_neutral_focus(
+                                view()
+                                    .test_id(&format!("btn-card-reconcile-approval-{}", card.id))
+                                    .min_h(px(32.))
+                                    .px(px(12.))
+                                    .py(px(4.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.panel)
+                                    .border_1()
+                                    .border_color(run_sig.border)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(run_sig.bg))
+                                    .on_press(move || {
+                                        let _ = crate::bridge::dispatch::request_manual_interaction_reconcile(
+                                            &store_refresh,
+                                            &shared_refresh,
+                                        );
+                                    })
+                                    .child(
+                                        text("刷新核对状态")
+                                            .text_size(px(ui_px))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(run_sig.ink),
+                                    ),
+                                theme,
+                            )
+                            .into_element(),
+                        )
+                    } else {
+                        None
+                    };
                     row.child(
                         view()
                             .test_id(&format!("approval-submitting-badge-{}", card.id))
@@ -625,6 +661,8 @@ pub fn render_approval_body(
                             .child(
                                 text(if is_queued_unaccepted {
                                     "排队等待发送中…"
+                                } else if is_uncertain {
+                                    "结果待核对，请刷新状态…"
                                 } else {
                                     "已提交，等待回执…"
                                 })
@@ -633,6 +671,7 @@ pub fn render_approval_body(
                             ),
                     )
                     .when_some(withdraw_btn, |r, btn| r.child(btn))
+                    .when_some(refresh_btn, |r, btn| r.child(btn))
                 })
                 .into_element(),
         )

@@ -2964,3 +2964,258 @@ fn n09_import_origin_strictly_distinguishes_local_blank_from_remote_new_draft() 
         assert!(!remote_draft_origin.matches_current(&h.ui.model.borrow()));
     });
 }
+
+#[test]
+fn c07_accepted_import_unlocks_on_recovery_abort_error_timeout_and_exhaustion_with_late_idempotency()
+ {
+    use std::time::{Duration, Instant};
+    use workbench_core::command::{CommandSendError, SequencedEvent};
+    use workbench_core::control::SubscriberFrame;
+
+    use crate::bridge::dispatch::{
+        MAX_IDEMPOTENT_BACKPRESSURE_RETRIES, dispatch_recovery_command,
+        retry_backpressured_commands,
+    };
+    use crate::bridge::pump::{PumpDriver, install_driver_recovery_hooks};
+
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/c07"));
+    store.active_workspace_id = "ws-1".to_owned();
+    store.active_thread_id = None;
+    store.active_remote_thread = None;
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        let bp_mode = Rc::new(Cell::new(false));
+        let import_sends = Rc::new(Cell::new(0usize));
+        {
+            let bp_c = Rc::clone(&bp_mode);
+            let imp_c = Rc::clone(&import_sends);
+            *h.ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                if bp_c.get() && matches!(cmd, UiCommand::LoadInitialState { .. }) {
+                    return Err(CommandSendError::Backpressure {
+                        command: Box::new(cmd),
+                        capacity: 1,
+                    });
+                }
+                if matches!(cmd, UiCommand::ImportLocalSessions { .. }) {
+                    imp_c.set(imp_c.get() + 1);
+                }
+                Ok(SendDisposition::Queued)
+            }));
+        }
+
+        let drv = Rc::new(RefCell::new(PumpDriver::new()));
+        install_driver_recovery_hooks(&drv, &h.ui, None);
+
+        let start_accepted_import = |ext_id: &str| {
+            h.cx.dispatch(UiIntent::OpenImportModal);
+            sync_overlay_transitions(&h.cx, &state);
+            deliver_core_event(
+                &h.ui,
+                CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                    sessions: vec![sample_discovered(
+                        HarnessKind::Codex,
+                        ext_id,
+                        "恢复中止测试会话",
+                        "/repo/c07",
+                        false,
+                        None,
+                    )],
+                    skipped_count: 0,
+                    skipped_samples: Vec::new(),
+                }),
+            );
+            state
+                .import_sessions
+                .borrow_mut()
+                .toggle_selection(HarnessKind::Codex, ext_id);
+            submit_import_selected_sessions(&h.cx, &state);
+            assert!(state.import_sessions.borrow().importing);
+        };
+
+        // (a) Accepted import -> Lagged -> recovery LoadInitialState Error (channel stays open).
+        start_accepted_import("ext-c07-err");
+        assert_eq!(import_sends.get(), 1);
+        let _ = drv.borrow_mut().process_frames(
+            &h.ui,
+            vec![
+                SubscriberFrame::Lagged { missed_from_seq: 1 },
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::Error {
+                        operation: "LoadInitialState".to_owned(),
+                        message: "db busy".to_owned(),
+                    },
+                }),
+            ],
+            1,
+        );
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(
+            !state.import_sessions.borrow().importing,
+            "recovery Error(LoadInitialState) MUST unlock accepted import modal"
+        );
+        assert!(state.import_sessions.borrow().error_message.is_some());
+        assert_eq!(import_sends.get(), 1, "zero ImportLocalSessions replay");
+        assert!(handle_import_modal_escape(&h.cx, &state));
+
+        // (b) Accepted import -> Lagged -> recovery stage timeout (channel stays open).
+        start_accepted_import("ext-c07-timeout");
+        assert_eq!(import_sends.get(), 2);
+        drv.borrow_mut()
+            .recovery
+            .set_stage_timeout(Duration::from_millis(10));
+        let _ = drv.borrow_mut().process_frames(
+            &h.ui,
+            vec![SubscriberFrame::Lagged { missed_from_seq: 3 }],
+            2,
+        );
+        let timeout_err = drv
+            .borrow_mut()
+            .check_recovery_timeout(&h.ui, Instant::now() + Duration::from_secs(1));
+        assert!(timeout_err.is_some());
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(
+            !state.import_sessions.borrow().importing,
+            "recovery stage timeout MUST unlock accepted import modal"
+        );
+        assert!(state.import_sessions.borrow().error_message.is_some());
+        assert_eq!(import_sends.get(), 2, "zero ImportLocalSessions replay");
+        assert!(handle_import_modal_escape(&h.cx, &state));
+
+        // (c) Accepted import -> Lagged -> recovery LoadInitialState backpressure exhaustion.
+        drv.borrow_mut()
+            .recovery
+            .set_stage_timeout(Duration::from_secs(60));
+        start_accepted_import("ext-c07-exhaust");
+        assert_eq!(import_sends.get(), 3);
+        bp_mode.set(true);
+        let lag_out = drv.borrow_mut().process_frames(
+            &h.ui,
+            vec![SubscriberFrame::Lagged { missed_from_seq: 4 }],
+            3,
+        );
+        for rcmd in lag_out.post_ack_commands {
+            let _ = dispatch_recovery_command(&h.ui, rcmd);
+        }
+        for _ in 0..=MAX_IDEMPOTENT_BACKPRESSURE_RETRIES {
+            let _ = retry_backpressured_commands(&h.ui);
+        }
+        bp_mode.set(false);
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(
+            !state.import_sessions.borrow().importing,
+            "recovery command backpressure exhaustion MUST unlock accepted import modal"
+        );
+        assert!(state.import_sessions.borrow().error_message.is_some());
+        assert_eq!(import_sends.get(), 3, "zero ImportLocalSessions replay");
+
+        // Late LocalSessionsImported & Error arriving on the still-live channel after unlock:
+        // MUST update idempotently without auto-jumping (even when on local blank target!),
+        // without panicking, and without re-locking the modal!
+        let intents_before_late = h.emitted_intents.borrow().len();
+        let mut late_thr = sample_thread("thr-c07-late", "ws-1", "迟到会话", HarnessKind::Codex);
+        late_thr.native_session_id = Some("ext-c07-exhaust".to_owned());
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsImported(LocalSessionImportOutcome {
+                imported_count: 1,
+                skipped_duplicate_count: 0,
+                failed_count: 0,
+                created_workspaces: Vec::new(),
+                workspaces: vec![WorkspaceProject::from_local_path("ws-1", "/repo/c07")],
+                imported_threads: vec![late_thr],
+                errors: Vec::new(),
+            }),
+        );
+        assert!(!state.import_sessions.borrow().importing);
+        assert!(
+            !h.emitted_intents.borrow()[intents_before_late..]
+                .iter()
+                .any(|i| matches!(
+                    i,
+                    UiIntent::SelectThread { .. } | UiIntent::CloseImportModal
+                )),
+            "late LocalSessionsImported after uncertain unlock must NOT auto-jump or auto-close"
+        );
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::Error {
+                operation: "ImportLocalSessions".to_owned(),
+                message: "late err".to_owned(),
+            },
+        );
+        assert!(!state.import_sessions.borrow().importing);
+        assert!(handle_import_modal_escape(&h.cx, &state));
+    });
+}
+
+#[test]
+fn d12_event_channel_closed_blocks_dead_rescan_on_import_uncertain_unlock() {
+    use crate::bridge::pump::PumpDriver;
+
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/d12"));
+    store.active_workspace_id = "ws-1".to_owned();
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        let scan_sends = Rc::new(Cell::new(0usize));
+        {
+            let scn_c = Rc::clone(&scan_sends);
+            *h.ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                if matches!(cmd, UiCommand::ScanLocalSessions { .. }) {
+                    scn_c.set(scn_c.get() + 1);
+                }
+                Ok(SendDisposition::Queued)
+            }));
+        }
+
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![sample_discovered(
+                    HarnessKind::Codex,
+                    "ext-d12-1",
+                    "D12 通道关闭会话",
+                    "/repo/d12",
+                    false,
+                    None,
+                )],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-d12-1");
+        submit_import_selected_sessions(&h.cx, &state);
+        assert!(state.import_sessions.borrow().importing);
+        let scans_before_close = scan_sends.get();
+
+        let mut drv = PumpDriver::new();
+        drv.handle_event_channel_closed(&h.ui);
+        assert!(*h.ui.event_channel_closed.borrow());
+
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(!state.import_sessions.borrow().importing);
+        assert!(
+            !state.import_sessions.borrow().scanning,
+            "D12: must NOT leave scanning == true after event channel closed"
+        );
+        assert_eq!(
+            scan_sends.get(),
+            scans_before_close,
+            "D12: must NOT dispatch ScanLocalSessions after event channel closed"
+        );
+        assert!(handle_import_modal_escape(&h.cx, &state));
+    });
+}

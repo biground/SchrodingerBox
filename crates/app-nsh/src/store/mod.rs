@@ -350,6 +350,21 @@ pub struct PageCoordinatorState {
     pub remote_in_flight_pages: VecDeque<(ActivePageRequest, Option<String>)>,
     /// Remote `LoadRemoteTranscriptPage` requests awaiting Core channel capacity (`B01` / `B02`).
     pub remote_pending_dispatch_pages: VecDeque<(ActivePageRequest, Option<String>)>,
+    /// Strictly single-flight per-`(host_id, thread_id)` FIFO queue for additional remote page
+    /// requests waiting behind an active remote slot (`C01`).
+    pub remote_queued_pages: VecDeque<(ActivePageRequest, Option<String>)>,
+    /// Count of Core-accepted remote page tasks abandoned on a still-live channel (e.g. view
+    /// switch/close/reopen or `Lagged`) whose late reply or error may still arrive (`C01`).
+    pub abandoned_remote_in_flight_counts: HashMap<(String, String), usize>,
+    /// Generations of currently in-flight remote page requests that already emitted their single
+    /// bounded idempotent confirmation read after an ambiguous late error (`C01`).
+    pub remote_disambiguation_retried: HashSet<u64>,
+    /// Authoritative local workspace/worktree scope recorded when each local page request was
+    /// allocated, preventing cross-root deduplication after worktree/workspace migration (`C02`).
+    pub request_workspace_scopes: HashMap<(PageConsumer, PageDirection, u64), Option<String>>,
+    /// Individual local page request generations invalidated explicitly (e.g. workspace root
+    /// migration while in-flight) without rewriting queued successors' original generations (`C02`).
+    pub invalidated_generations: HashSet<(PageConsumer, PageDirection, u64)>,
     /// FIFO snapshot fence armed on `SubscriberFrame::Lagged` until the confirmed post-Lagged
     /// `InitialStateLoaded` arrives (drops pre-Lagged overlapping/empty/reverse pages and errors
     /// and holds queued successors, `R2-04`).
@@ -395,6 +410,7 @@ impl PageCoordinatorState {
             || !self.extra_queued_newer_inspector.is_empty()
             || !self.remote_in_flight_pages.is_empty()
             || !self.remote_pending_dispatch_pages.is_empty()
+            || !self.remote_queued_pages.is_empty()
     }
 
     pub fn min_valid_generation(&self, consumer: PageConsumer, direction: PageDirection) -> u64 {
@@ -436,7 +452,7 @@ impl PageCoordinatorState {
     }
 
     /// Returns `true` when `generation` belongs to the still-valid range `[min_valid_gen, current]`
-    /// for `(consumer, direction)` (`B01`).
+    /// for `(consumer, direction)` and has not been explicitly invalidated (`B01`, `C02`).
     pub fn is_generation_valid(
         &self,
         consumer: PageConsumer,
@@ -445,7 +461,400 @@ impl PageCoordinatorState {
     ) -> bool {
         let current = self.current_generation(consumer, direction);
         let min_valid = self.min_valid_generation(consumer, direction);
-        generation > 0 && generation >= min_valid && generation <= current
+        generation > 0
+            && generation >= min_valid
+            && generation <= current
+            && !self
+                .invalidated_generations
+                .contains(&(consumer, direction, generation))
+    }
+
+    pub fn record_request_scope(&mut self, req: &ActivePageRequest, scope: Option<String>) {
+        if req.host_id.is_none() {
+            self.request_workspace_scopes
+                .insert((req.consumer, req.direction, req.generation), scope);
+        }
+    }
+
+    pub fn remove_request_tracking(
+        &mut self,
+        consumer: PageConsumer,
+        direction: PageDirection,
+        generation: u64,
+    ) {
+        let key = (consumer, direction, generation);
+        self.request_workspace_scopes.remove(&key);
+        self.invalidated_generations.remove(&key);
+    }
+
+    fn request_matches_scope(&self, req: &ActivePageRequest, current_scope: Option<&str>) -> bool {
+        if req.host_id.is_some() {
+            return true;
+        }
+        let key = (req.consumer, req.direction, req.generation);
+        if self.invalidated_generations.contains(&key) {
+            return false;
+        }
+        match self.request_workspace_scopes.get(&key) {
+            Some(recorded) => recorded.as_deref() == current_scope,
+            None => true,
+        }
+    }
+
+    /// Invalidates any active local requests for `(consumer, thread_id, direction)` whose recorded
+    /// workspace/worktree scope differs from `current_scope` (`C02`).
+    pub fn invalidate_mismatched_workspace_root_requests(
+        &mut self,
+        consumer: PageConsumer,
+        thread_id: &str,
+        direction: PageDirection,
+        current_scope: Option<&str>,
+    ) -> (Vec<u64>, Vec<ActivePageRequest>) {
+        let mut cancelled_pending_gens = Vec::new();
+        let mut cancelled_reqs = Vec::new();
+        let scope_mismatches =
+            |scopes: &HashMap<(PageConsumer, PageDirection, u64), Option<String>>,
+             req: &ActivePageRequest| {
+                req.consumer == consumer
+                    && req.host_id.is_none()
+                    && req.thread_id == thread_id
+                    && req.direction == direction
+                    && scopes
+                        .get(&(req.consumer, req.direction, req.generation))
+                        .is_some_and(|recorded| recorded.as_deref() != current_scope)
+            };
+
+        let in_flight_slot = match direction {
+            PageDirection::Older => &self.older_in_flight,
+            PageDirection::Newer => &self.newer_in_flight,
+        };
+        if let Some(req) = in_flight_slot.as_ref()
+            && scope_mismatches(&self.request_workspace_scopes, req)
+        {
+            self.invalidated_generations
+                .insert((req.consumer, req.direction, req.generation));
+        }
+
+        let pending_mismatch = match direction {
+            PageDirection::Older => self
+                .older_pending_dispatch
+                .as_ref()
+                .is_some_and(|req| scope_mismatches(&self.request_workspace_scopes, req)),
+            PageDirection::Newer => self
+                .newer_pending_dispatch
+                .as_ref()
+                .is_some_and(|req| scope_mismatches(&self.request_workspace_scopes, req)),
+        };
+        if pending_mismatch {
+            let removed = match direction {
+                PageDirection::Older => self.older_pending_dispatch.take(),
+                PageDirection::Newer => self.newer_pending_dispatch.take(),
+            };
+            if let Some(req) = removed {
+                self.remove_request_tracking(req.consumer, req.direction, req.generation);
+                cancelled_pending_gens.push(req.generation);
+                cancelled_reqs.push(req);
+            }
+        }
+
+        let head_mismatch = match (direction, consumer) {
+            (PageDirection::Older, PageConsumer::Transcript) => self
+                .queued_older_transcript
+                .as_ref()
+                .is_some_and(|req| scope_mismatches(&self.request_workspace_scopes, req)),
+            (PageDirection::Older, PageConsumer::LibraryInspector) => self
+                .queued_older_inspector
+                .as_ref()
+                .is_some_and(|req| scope_mismatches(&self.request_workspace_scopes, req)),
+            (PageDirection::Newer, PageConsumer::Transcript) => self
+                .queued_newer_transcript
+                .as_ref()
+                .is_some_and(|req| scope_mismatches(&self.request_workspace_scopes, req)),
+            (PageDirection::Newer, PageConsumer::LibraryInspector) => self
+                .queued_newer_inspector
+                .as_ref()
+                .is_some_and(|req| scope_mismatches(&self.request_workspace_scopes, req)),
+        };
+        if head_mismatch {
+            let (head, extra) = match (direction, consumer) {
+                (PageDirection::Older, PageConsumer::Transcript) => (
+                    &mut self.queued_older_transcript,
+                    &mut self.extra_queued_older_transcript,
+                ),
+                (PageDirection::Older, PageConsumer::LibraryInspector) => (
+                    &mut self.queued_older_inspector,
+                    &mut self.extra_queued_older_inspector,
+                ),
+                (PageDirection::Newer, PageConsumer::Transcript) => (
+                    &mut self.queued_newer_transcript,
+                    &mut self.extra_queued_newer_transcript,
+                ),
+                (PageDirection::Newer, PageConsumer::LibraryInspector) => (
+                    &mut self.queued_newer_inspector,
+                    &mut self.extra_queued_newer_inspector,
+                ),
+            };
+            if let Some(req) = head.take() {
+                let key = (req.consumer, req.direction, req.generation);
+                cancelled_reqs.push(req);
+                *head = extra.pop_front();
+                self.request_workspace_scopes.remove(&key);
+                self.invalidated_generations.remove(&key);
+            }
+        }
+
+        let extra_mismatched: Vec<ActivePageRequest> = {
+            let scopes = &self.request_workspace_scopes;
+            let extra = match (direction, consumer) {
+                (PageDirection::Older, PageConsumer::Transcript) => {
+                    &mut self.extra_queued_older_transcript
+                }
+                (PageDirection::Older, PageConsumer::LibraryInspector) => {
+                    &mut self.extra_queued_older_inspector
+                }
+                (PageDirection::Newer, PageConsumer::Transcript) => {
+                    &mut self.extra_queued_newer_transcript
+                }
+                (PageDirection::Newer, PageConsumer::LibraryInspector) => {
+                    &mut self.extra_queued_newer_inspector
+                }
+            };
+            let mut kept = VecDeque::with_capacity(extra.len());
+            let mut removed = Vec::new();
+            for req in extra.drain(..) {
+                if scope_mismatches(scopes, &req) {
+                    removed.push(req);
+                } else {
+                    kept.push_back(req);
+                }
+            }
+            *extra = kept;
+            removed
+        };
+        for req in extra_mismatched {
+            self.remove_request_tracking(req.consumer, req.direction, req.generation);
+            cancelled_reqs.push(req);
+        }
+
+        (cancelled_pending_gens, cancelled_reqs)
+    }
+
+    pub fn note_abandoned_remote_in_flight(&mut self, host_id: String, thread_id: String) {
+        const MAX_ABANDONED_REMOTE_IN_FLIGHT: usize = 16;
+        let entry = self
+            .abandoned_remote_in_flight_counts
+            .entry((host_id, thread_id))
+            .or_insert(0);
+        *entry = entry.saturating_add(1).min(MAX_ABANDONED_REMOTE_IN_FLIGHT);
+    }
+
+    pub fn abandoned_remote_count(&self, host_id: &str, thread_id: &str) -> usize {
+        self.abandoned_remote_in_flight_counts
+            .iter()
+            .find(|((h, t), _)| h == host_id && t == thread_id)
+            .map(|(_, c)| *c)
+            .unwrap_or(0)
+    }
+
+    pub fn consume_abandoned_remote_in_flight(&mut self, host_id: &str, thread_id: &str) -> bool {
+        let key = (host_id.to_owned(), thread_id.to_owned());
+        let Some(count) = self.abandoned_remote_in_flight_counts.get_mut(&key) else {
+            return false;
+        };
+        if *count <= 1 {
+            self.abandoned_remote_in_flight_counts.remove(&key);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    pub fn has_active_remote_slot_for(&self, host_id: &str, thread_id: &str) -> bool {
+        self.remote_in_flight_pages
+            .iter()
+            .any(|(r, _)| r.host_id.as_deref() == Some(host_id) && r.thread_id == thread_id)
+            || self
+                .remote_pending_dispatch_pages
+                .iter()
+                .any(|(r, _)| r.host_id.as_deref() == Some(host_id) && r.thread_id == thread_id)
+    }
+
+    pub fn peek_remote_in_flight(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+    ) -> Option<&(ActivePageRequest, Option<String>)> {
+        self.remote_in_flight_pages
+            .iter()
+            .find(|(r, _)| r.host_id.as_deref() == Some(host_id) && r.thread_id == thread_id)
+    }
+
+    pub fn take_next_remote_queued_for(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+    ) -> Option<(ActivePageRequest, Option<String>)> {
+        if self.has_active_remote_slot_for(host_id, thread_id) {
+            return None;
+        }
+        let pos = self
+            .remote_queued_pages
+            .iter()
+            .position(|(r, _)| r.host_id.as_deref() == Some(host_id) && r.thread_id == thread_id)?;
+        self.remote_queued_pages.remove(pos)
+    }
+
+    /// Drains all remote page requests (`in_flight`, `pending_dispatch`, `queued`) except those
+    /// matching `keep` (`C01`). When `record_abandoned` is `true`, every drained item that was
+    /// already confirmed accepted by Core (`remote_in_flight_pages`) increments
+    /// [`Self::abandoned_remote_in_flight_counts`].
+    pub fn drain_remote_pages_except(
+        &mut self,
+        keep: Option<(&str, &str)>,
+        record_abandoned: bool,
+    ) -> Vec<(ActivePageRequest, Option<String>)> {
+        let should_keep = |req: &ActivePageRequest| -> bool {
+            keep.is_some_and(|(kh, kt)| req.host_id.as_deref() == Some(kh) && req.thread_id == kt)
+        };
+        let mut drained = Vec::new();
+
+        let mut kept_in_flight = VecDeque::with_capacity(self.remote_in_flight_pages.len());
+        for (req, sw) in self.remote_in_flight_pages.drain(..) {
+            if should_keep(&req) {
+                kept_in_flight.push_back((req, sw));
+            } else {
+                self.remote_disambiguation_retried.remove(&req.generation);
+                if record_abandoned && let Some(ref h) = req.host_id {
+                    self.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());
+                }
+                drained.push((req, sw));
+            }
+        }
+        self.remote_in_flight_pages = kept_in_flight;
+
+        let mut kept_pending = VecDeque::with_capacity(self.remote_pending_dispatch_pages.len());
+        for (req, sw) in self.remote_pending_dispatch_pages.drain(..) {
+            if should_keep(&req) {
+                kept_pending.push_back((req, sw));
+            } else {
+                drained.push((req, sw));
+            }
+        }
+        self.remote_pending_dispatch_pages = kept_pending;
+
+        let mut kept_queued = VecDeque::with_capacity(self.remote_queued_pages.len());
+        for (req, sw) in self.remote_queued_pages.drain(..) {
+            if should_keep(&req) {
+                kept_queued.push_back((req, sw));
+            } else {
+                drained.push((req, sw));
+            }
+        }
+        self.remote_queued_pages = kept_queued;
+
+        drained
+    }
+
+    /// Drains all remote page requests belonging to any host in `hosts` (`C01`).
+    pub fn drain_remote_pages_for_hosts(
+        &mut self,
+        hosts: &[String],
+        record_abandoned: bool,
+    ) -> Vec<(ActivePageRequest, Option<String>)> {
+        if hosts.is_empty() {
+            return Vec::new();
+        }
+        let matches_host = |req: &ActivePageRequest| -> bool {
+            req.host_id
+                .as_deref()
+                .is_some_and(|h| hosts.iter().any(|target| target == h))
+        };
+        let mut drained = Vec::new();
+
+        let mut kept_in_flight = VecDeque::with_capacity(self.remote_in_flight_pages.len());
+        for (req, sw) in self.remote_in_flight_pages.drain(..) {
+            if matches_host(&req) {
+                self.remote_disambiguation_retried.remove(&req.generation);
+                if record_abandoned && let Some(ref h) = req.host_id {
+                    self.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());
+                }
+                drained.push((req, sw));
+            } else {
+                kept_in_flight.push_back((req, sw));
+            }
+        }
+        self.remote_in_flight_pages = kept_in_flight;
+
+        let mut kept_pending = VecDeque::with_capacity(self.remote_pending_dispatch_pages.len());
+        for (req, sw) in self.remote_pending_dispatch_pages.drain(..) {
+            if matches_host(&req) {
+                drained.push((req, sw));
+            } else {
+                kept_pending.push_back((req, sw));
+            }
+        }
+        self.remote_pending_dispatch_pages = kept_pending;
+
+        let mut kept_queued = VecDeque::with_capacity(self.remote_queued_pages.len());
+        for (req, sw) in self.remote_queued_pages.drain(..) {
+            if matches_host(&req) {
+                drained.push((req, sw));
+            } else {
+                kept_queued.push_back((req, sw));
+            }
+        }
+        self.remote_queued_pages = kept_queued;
+
+        drained
+    }
+
+    /// Drains all remote page requests for a specific `(host_id, thread_id)` (`C01`).
+    pub fn drain_remote_pages_for_target(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        record_abandoned: bool,
+    ) -> Vec<(ActivePageRequest, Option<String>)> {
+        let matches_target = |req: &ActivePageRequest| -> bool {
+            req.host_id.as_deref() == Some(host_id) && req.thread_id == thread_id
+        };
+        let mut drained = Vec::new();
+
+        let mut kept_in_flight = VecDeque::with_capacity(self.remote_in_flight_pages.len());
+        for (req, sw) in self.remote_in_flight_pages.drain(..) {
+            if matches_target(&req) {
+                self.remote_disambiguation_retried.remove(&req.generation);
+                if record_abandoned && let Some(ref h) = req.host_id {
+                    self.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());
+                }
+                drained.push((req, sw));
+            } else {
+                kept_in_flight.push_back((req, sw));
+            }
+        }
+        self.remote_in_flight_pages = kept_in_flight;
+
+        let mut kept_pending = VecDeque::with_capacity(self.remote_pending_dispatch_pages.len());
+        for (req, sw) in self.remote_pending_dispatch_pages.drain(..) {
+            if matches_target(&req) {
+                drained.push((req, sw));
+            } else {
+                kept_pending.push_back((req, sw));
+            }
+        }
+        self.remote_pending_dispatch_pages = kept_pending;
+
+        let mut kept_queued = VecDeque::with_capacity(self.remote_queued_pages.len());
+        for (req, sw) in self.remote_queued_pages.drain(..) {
+            if matches_target(&req) {
+                drained.push((req, sw));
+            } else {
+                kept_queued.push_back((req, sw));
+            }
+        }
+        self.remote_queued_pages = kept_queued;
+
+        drained
     }
 
     fn advance_all_min_valid_generations(&mut self) {
@@ -505,6 +914,10 @@ impl PageCoordinatorState {
         );
         drained.extend(self.remote_in_flight_pages.drain(..));
         drained.extend(self.remote_pending_dispatch_pages.drain(..));
+        drained.extend(self.remote_queued_pages.drain(..));
+        self.remote_disambiguation_retried.clear();
+        self.request_workspace_scopes.clear();
+        self.invalidated_generations.clear();
         drained
     }
 
@@ -518,6 +931,7 @@ impl PageCoordinatorState {
         let was_fenced = self.lagged_fence_until_initial_snapshot;
         let had_fence_notice = self.fence_notice_active;
         let drained = self.drain_all_tracked_requests();
+        self.abandoned_remote_in_flight_counts.clear();
         if had_work {
             self.advance_all_min_valid_generations();
         }
@@ -549,7 +963,15 @@ impl PageCoordinatorState {
         let had_work = self.has_pending_work();
         let was_fenced = self.lagged_fence_until_initial_snapshot;
         let had_fence_notice = self.fence_notice_active;
+        let abandoned_remotes: Vec<(String, String)> = self
+            .remote_in_flight_pages
+            .iter()
+            .filter_map(|(r, _)| r.host_id.clone().map(|h| (h, r.thread_id.clone())))
+            .collect();
         let drained = self.drain_all_tracked_requests();
+        for (h, t) in abandoned_remotes {
+            self.note_abandoned_remote_in_flight(h, t);
+        }
         if had_work {
             self.advance_all_min_valid_generations();
         }
@@ -596,6 +1018,11 @@ impl PageCoordinatorState {
                 && req.thread_id == thread_id
                 && req.direction == direction
                 && req.cursor_seq == cursor_seq
+                && !self.invalidated_generations.contains(&(
+                    req.consumer,
+                    req.direction,
+                    req.generation,
+                ))
         };
         if host_id.is_some() {
             return self
@@ -605,7 +1032,8 @@ impl PageCoordinatorState {
                 || self
                     .remote_pending_dispatch_pages
                     .iter()
-                    .any(|(req, _)| matches(req));
+                    .any(|(req, _)| matches(req))
+                || self.remote_queued_pages.iter().any(|(req, _)| matches(req));
         }
         match direction {
             PageDirection::Older => {
@@ -657,6 +1085,11 @@ impl PageCoordinatorState {
                 && req.direction == direction
                 && req.cursor_seq == cursor_seq
                 && req.until_seq == until_seq
+                && !self.invalidated_generations.contains(&(
+                    req.consumer,
+                    req.direction,
+                    req.generation,
+                ))
         };
         if host_id.is_some() {
             return self
@@ -666,8 +1099,68 @@ impl PageCoordinatorState {
                 || self
                     .remote_pending_dispatch_pages
                     .iter()
-                    .any(|(req, _)| matches(req));
+                    .any(|(req, _)| matches(req))
+                || self.remote_queued_pages.iter().any(|(req, _)| matches(req));
         }
+        match direction {
+            PageDirection::Older => {
+                self.older_in_flight.as_ref().is_some_and(matches)
+                    || self.older_pending_dispatch.as_ref().is_some_and(matches)
+                    || match consumer {
+                        PageConsumer::Transcript => {
+                            self.queued_older_transcript.as_ref().is_some_and(matches)
+                                || self.extra_queued_older_transcript.iter().any(matches)
+                        }
+                        PageConsumer::LibraryInspector => {
+                            self.queued_older_inspector.as_ref().is_some_and(matches)
+                                || self.extra_queued_older_inspector.iter().any(matches)
+                        }
+                    }
+            }
+            PageDirection::Newer => {
+                self.newer_in_flight.as_ref().is_some_and(matches)
+                    || self.newer_pending_dispatch.as_ref().is_some_and(matches)
+                    || match consumer {
+                        PageConsumer::Transcript => {
+                            self.queued_newer_transcript.as_ref().is_some_and(matches)
+                                || self.extra_queued_newer_transcript.iter().any(matches)
+                        }
+                        PageConsumer::LibraryInspector => {
+                            self.queued_newer_inspector.as_ref().is_some_and(matches)
+                                || self.extra_queued_newer_inspector.iter().any(matches)
+                        }
+                    }
+            }
+        }
+    }
+
+    /// Scope-aware variant of [`Self::is_exact_page_active`] ensuring local pagination requests
+    /// never deduplicate across a migrated workspace/worktree root (`C02`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn is_exact_page_active_in_scope(
+        &self,
+        consumer: PageConsumer,
+        host_id: Option<&str>,
+        thread_id: &str,
+        direction: PageDirection,
+        cursor_seq: i64,
+        until_seq: Option<i64>,
+        current_scope: Option<&str>,
+    ) -> bool {
+        if host_id.is_some() {
+            return self.is_exact_page_active(
+                consumer, host_id, thread_id, direction, cursor_seq, until_seq,
+            );
+        }
+        let matches = |req: &ActivePageRequest| {
+            req.consumer == consumer
+                && req.host_id.is_none()
+                && req.thread_id == thread_id
+                && req.direction == direction
+                && req.cursor_seq == cursor_seq
+                && req.until_seq == until_seq
+                && self.request_matches_scope(req, current_scope)
+        };
         match direction {
             PageDirection::Older => {
                 self.older_in_flight.as_ref().is_some_and(matches)
@@ -1548,6 +2041,69 @@ pub fn diff_annotations_fingerprint(annotations: &[DraftAnnotation]) -> String {
     buf
 }
 
+/// Action category tracked in [`UiStore`] shared interaction submission locks (`C05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SharedInteractionKind {
+    Approval,
+    Question,
+}
+
+/// Structured result of attributing an interaction `CoreEvent::Error` (`C04`, `C05`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionErrorAttribution {
+    pub unlocked: usize,
+    pub ambiguous_ticket: Option<u64>,
+    pub local_thread_ids: Vec<String>,
+    pub remote_targets: Vec<(String, Option<String>, String)>,
+}
+
+/// Resolves the normalized authoritative workspace/worktree scope for a local `thread_id`,
+/// matching `features/workspace/files_library.rs` (`C02`).
+pub fn local_thread_workspace_scope(model: &WorkbenchStore, thread_id: &str) -> Option<String> {
+    let raw = model
+        .thread_worktree_for(thread_id)
+        .map(|wt| wt.path.clone())
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| {
+            model
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .or_else(|| {
+                    model
+                        .viewing_archived_thread
+                        .as_ref()
+                        .filter(|t| t.id == thread_id)
+                })
+                .and_then(|t| {
+                    model
+                        .workspaces
+                        .iter()
+                        .find(|w| w.id == t.workspace_id)
+                        .map(|w| w.path.clone())
+                        .filter(|p| !p.trim().is_empty())
+                        .or_else(|| Some(t.workspace_id.clone()))
+                })
+        })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| trimmed.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| trimmed.to_owned());
+    let mut norm = stripped.replace('\\', "/");
+    while norm.len() > 1 && norm.ends_with('/') && !norm.ends_with(":/") {
+        norm.pop();
+    }
+    if cfg!(windows) {
+        norm = norm.to_ascii_lowercase();
+    }
+    (!norm.is_empty()).then_some(norm)
+}
+
 /// Unified interaction submission identity shared across `209` inline cards and `211` Pending (`P1-07`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SharedInteractionKey {
@@ -1636,17 +2192,40 @@ pub struct TransientPayloads {
     pub preflight_request_contexts: HashMap<u64, PreflightRequestContext>,
     /// Shared interaction submission lock table unifying `209` cards and `211` Pending (`P1-07`).
     pub shared_interaction_submissions: HashMap<SharedInteractionKey, SharedSubmissionState>,
-    /// Monotonic attempt counter assigning a unique token to every acquired approval lock (`P1-1`).
+    /// Action kind (`Approval` vs `Question`) for each tracked [`SharedInteractionKey`] (`C05`).
+    pub shared_interaction_kinds: HashMap<SharedInteractionKey, SharedInteractionKind>,
+    /// Monotonic attempt counter assigning a unique token to every acquired interaction lock (`P1-1`).
     pub approval_attempt_seq: u64,
     /// Active attempt token for each `InFlight` [`SharedInteractionKey`] (`P1-1`).
     pub shared_interaction_attempt_tokens: HashMap<SharedInteractionKey, u64>,
-    /// Strictly Core-accepted (`Ok(Queued | Coalesced)`) in-flight approval attempts (`B03`).
+    /// Strictly Core-accepted (`Ok(Queued | Coalesced)`) in-flight interaction attempts (`B03`, `C05`).
     /// Backpressured unaccepted commands remain in `queued_approval_attempts` only.
     pub accepted_interaction_attempts: HashMap<SharedInteractionKey, u64>,
-    /// Accepted approval attempts whose outcome became ambiguous after a multi-candidate Core error
-    /// or `SubscriberFrame::Lagged`, awaiting authoritative snapshot reconciliation (`B03` / `B05`).
-    pub uncertain_accepted_interactions: HashSet<SharedInteractionKey>,
-    /// Parallel FIFO tracking of `(key, attempt_seq)` for backpressured/exhausted approval commands (`P1-1`).
+    /// Monotonic ticket sequence stamping uncertain interactions & solicited reconcile reads (`C04`, `C06`).
+    pub reconcile_ticket_seq: u64,
+    /// Accepted interaction attempts whose outcome became ambiguous after a multi-candidate Core
+    /// error or `SubscriberFrame::Lagged`, mapped to their `marked_ticket` watermark (`C04`, `C06`).
+    pub uncertain_accepted_interactions: HashMap<SharedInteractionKey, u64>,
+    /// Post-`Lagged` ticket waiting for confirmed `InitialStateLoaded` local reconciliation (`C06`).
+    pub pending_lag_reconcile_ticket: Option<u64>,
+    /// Post-`Lagged` ticket waiting for `AwaitingPinnedHydration` local reconciliation (`C06`).
+    pub pending_lag_hydrate_reconcile_ticket: Option<u64>,
+    /// Post-`Lagged` ticket waiting for `AwaitingActiveThreadReload` completion (`C06`).
+    pub pending_lag_active_reload_ticket: Option<u64>,
+    /// FIFO tickets of Core-accepted `HydratePinnedThreads` reconcile reads awaiting replies (`C04`).
+    pub accepted_solicited_hydrate_tickets: VecDeque<u64>,
+    /// FIFO tickets of backpressured (not yet accepted) solicited `HydratePinnedThreads` reads (`C04`).
+    pub queued_solicited_hydrate_tickets: VecDeque<u64>,
+    /// Per-`(host_id, thread_id)` queue of `(skip_prior_opens, ticket)` for Core-accepted remote
+    /// reconcile `OpenRemoteThread` reads, ensuring pre-existing in-flight opens never unlock newer
+    /// uncertain interactions (`C06`).
+    pub accepted_remote_reconcile_opens: HashMap<(String, String), VecDeque<(usize, u64)>>,
+    /// Per-`(host_id, thread_id)` queue of backpressured (unaccepted) remote reconcile open tickets (`C06`).
+    pub queued_remote_reconcile_opens: HashMap<(String, String), VecDeque<u64>>,
+    /// Per-local-thread reconcile ticket armed when a `SelectThread` / `SelectThreadAtSeq` is
+    /// accepted AFTER an interaction became uncertain (`C06`).
+    pub accepted_local_select_reconcile_tickets: HashMap<String, u64>,
+    /// Parallel FIFO tracking of `(key, attempt_seq)` for backpressured/exhausted interaction commands (`P1-1`, `C05`).
     pub queued_approval_attempts: VecDeque<(SharedInteractionKey, u64)>,
     /// Monotonic sequence counter for `UiIntent::ResolveApproval` dispatch receipts (`P1-07`).
     pub approval_dispatch_seq: u64,
@@ -1947,6 +2526,9 @@ pub struct UiStore {
     /// Set when the Core command channel reports `CommandSendError::Disconnected`; halts automatic
     /// backpressure retry timer spinning while preserving pending writes until reconnect (`P2-03`).
     pub transport_disconnected: RefCell<bool>,
+    /// Set when the Core event subscription channel closes (`D12`), preventing futile read-only
+    /// rescans that can never receive a reply.
+    pub event_channel_closed: RefCell<bool>,
     /// Monotonic guard generation incremented every recovery cycle scheduling hydration (`R2-06`).
     pub hydration_guard_gen: RefCell<u64>,
     /// True when launched explicitly in blank new-thread mode (suppresses startup active-tab load,
@@ -1995,6 +2577,9 @@ pub struct UiStore {
     /// Triggers a controlled `LoadInitialState` recovery resync when the user issues a fresh read
     /// while `unconfirmed_live_channel_lag` is armed after an unconfirmed recovery abort (`R2-04`).
     pub read_resync_hook: RefCell<Option<Rc<dyn Fn(&UiStore)>>>,
+    /// Arms a single-use `Idle` `PinnedThreadsHydrated` permit inside `RecoveryCoordinator` strictly
+    /// when a solicited interaction-reconcile `HydratePinnedThreads` is accepted by Core (`C04`).
+    pub solicited_hydrate_accepted_hook: RefCell<Option<Rc<dyn Fn(u64)>>>,
     pub toast_expiry_hook: RefCell<Option<Rc<dyn Fn(u64, Duration)>>>,
     /// Structured observable outcome of the graceful shutdown sequence (`R2-01`).
     pub shutdown_report: RefCell<Option<ShutdownReport>>,
@@ -2178,6 +2763,7 @@ impl UiStore {
             pending_backpressure: RefCell::new(Vec::new()),
             exhausted_backpressure: RefCell::new(Vec::new()),
             transport_disconnected: RefCell::new(false),
+            event_channel_closed: RefCell::new(false),
             codex_rate_limits: RefCell::new(None),
             watchdog_alerts: RefCell::new(Vec::new()),
             btw_streams: RefCell::new(BTreeMap::new()),
@@ -2234,6 +2820,7 @@ impl UiStore {
             recovery_failure_hook: RefCell::new(None),
             recovery_active_reload_meta_hook: RefCell::new(None),
             read_resync_hook: RefCell::new(None),
+            solicited_hydrate_accepted_hook: RefCell::new(None),
             toast_expiry_hook: RefCell::new(None),
             shutdown_report: RefCell::new(None),
             quit_executor: RefCell::new(None),
@@ -2500,11 +3087,13 @@ impl UiStore {
         self.begin_interaction_submission_with_token(key).is_some()
     }
 
-    /// Atomically acquires the shared interaction submission lock for `key` and returns its
-    /// unique monotonic `attempt_seq` token (`P1-1`). Returns `None` if already `InFlight`.
-    pub fn begin_interaction_submission_with_token(
+    /// Atomically acquires the shared interaction submission lock for `key` with explicit `kind`
+    /// (`Approval` vs `Question`) and returns its unique monotonic `attempt_seq` token (`C05`).
+    /// Returns `None` if already `InFlight`.
+    pub fn begin_interaction_submission_typed(
         &self,
         key: SharedInteractionKey,
+        kind: SharedInteractionKind,
     ) -> Option<u64> {
         let mut tr = self.transient.borrow_mut();
         if matches!(
@@ -2519,8 +3108,197 @@ impl UiStore {
         tr.uncertain_accepted_interactions.remove(&key);
         tr.shared_interaction_submissions
             .insert(key.clone(), SharedSubmissionState::InFlight);
+        tr.shared_interaction_kinds.insert(key.clone(), kind);
         tr.shared_interaction_attempt_tokens.insert(key, token);
         Some(token)
+    }
+
+    /// Atomically acquires the shared interaction submission lock for `key` (defaulting to
+    /// [`SharedInteractionKind::Approval`]) and returns its unique monotonic `attempt_seq` token (`P1-1`).
+    /// Returns `None` if already `InFlight`.
+    pub fn begin_interaction_submission_with_token(
+        &self,
+        key: SharedInteractionKey,
+    ) -> Option<u64> {
+        self.begin_interaction_submission_typed(key, SharedInteractionKind::Approval)
+    }
+
+    /// Returns `true` when `key` is an accepted in-flight interaction marked outcome-uncertain
+    /// awaiting authoritative state verification (`C06`, `C07`).
+    pub fn is_interaction_uncertain(&self, key: &SharedInteractionKey) -> bool {
+        let tr = self.transient.borrow();
+        matches!(
+            tr.shared_interaction_submissions.get(key),
+            Some(SharedSubmissionState::InFlight)
+        ) && tr.uncertain_accepted_interactions.contains_key(key)
+    }
+
+    /// Returns the tracked [`SharedInteractionKind`] for `key`, if any (`C05`).
+    pub fn interaction_kind(&self, key: &SharedInteractionKey) -> Option<SharedInteractionKind> {
+        self.transient
+            .borrow()
+            .shared_interaction_kinds
+            .get(key)
+            .copied()
+    }
+
+    /// Allocates a fresh monotonic reconciliation ticket (`C04`, `C06`).
+    pub fn next_reconcile_ticket(&self) -> u64 {
+        let mut tr = self.transient.borrow_mut();
+        tr.reconcile_ticket_seq = tr.reconcile_ticket_seq.saturating_add(1);
+        tr.reconcile_ticket_seq
+    }
+
+    /// Records a Core-accepted solicited `HydratePinnedThreads` ticket and notifies the pump hook
+    /// so `RecoveryCoordinator` grants exactly one protected `Idle` permit (`C04`).
+    pub fn record_accepted_solicited_hydrate_ticket(&self, ticket: u64) {
+        self.transient
+            .borrow_mut()
+            .accepted_solicited_hydrate_tickets
+            .push_back(ticket);
+        if let Some(hook) = self.solicited_hydrate_accepted_hook.borrow().clone() {
+            hook(ticket);
+        }
+    }
+
+    /// Consumes the oldest Core-accepted solicited `HydratePinnedThreads` ticket (`C04`).
+    pub fn take_accepted_solicited_hydrate_ticket(&self) -> Option<u64> {
+        self.transient
+            .borrow_mut()
+            .accepted_solicited_hydrate_tickets
+            .pop_front()
+    }
+
+    /// Clears all pending solicited hydration / remote reconcile open / local select tickets on
+    /// disconnect or `Lagged` supersession (`C04`, `C06`).
+    pub fn clear_pending_solicited_reconcile_tickets(&self) {
+        let mut tr = self.transient.borrow_mut();
+        tr.accepted_solicited_hydrate_tickets.clear();
+        tr.queued_solicited_hydrate_tickets.clear();
+        tr.accepted_remote_reconcile_opens.clear();
+        tr.queued_remote_reconcile_opens.clear();
+        tr.accepted_local_select_reconcile_tickets.clear();
+    }
+
+    /// Returns the number of currently Core-accepted unconsumed `OpenRemoteThread` calls for
+    /// `(host_id, thread_id)` (`C06`).
+    pub fn accepted_remote_opens_count(&self, host_id: &str, thread_id: &str) -> usize {
+        self.accepted_remote_opens
+            .borrow()
+            .iter()
+            .find(|((h, t), _)| h == host_id && t == thread_id)
+            .map(|(_, c)| *c)
+            .unwrap_or(0)
+    }
+
+    /// Records a Core-accepted remote reconcile `OpenRemoteThread` carrying `ticket` and the count
+    /// of pre-existing in-flight opens (`skip_prior_opens`) that must drain before `ticket` activates (`C06`).
+    pub fn record_accepted_remote_reconcile_open(
+        &self,
+        host_id: String,
+        thread_id: String,
+        skip_prior_opens: usize,
+        ticket: u64,
+    ) {
+        self.transient
+            .borrow_mut()
+            .accepted_remote_reconcile_opens
+            .entry((host_id, thread_id))
+            .or_default()
+            .push_back((skip_prior_opens, ticket));
+    }
+
+    /// Consumes one arriving `RemoteThreadOpened(host_id, thread_id)` against pending reconcile
+    /// opens: decrements `skip_prior_opens` for any entry waiting behind earlier opens, and yields
+    /// `Some(ticket)` strictly when the front entry had `skip_prior_opens == 0` (`C06`).
+    pub fn consume_remote_reconcile_open_ticket(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+    ) -> Option<u64> {
+        let key = (host_id.to_owned(), thread_id.to_owned());
+        let mut tr = self.transient.borrow_mut();
+        let queue = tr.accepted_remote_reconcile_opens.get_mut(&key)?;
+        let mut activated = None;
+        if let Some(&(skip, _)) = queue.front()
+            && skip == 0
+            && let Some((_, ticket)) = queue.pop_front()
+        {
+            activated = Some(ticket);
+        }
+        for (skip, _) in queue.iter_mut() {
+            if *skip > 0 {
+                *skip -= 1;
+            }
+        }
+        if queue.is_empty() {
+            tr.accepted_remote_reconcile_opens.remove(&key);
+        }
+        activated
+    }
+
+    /// Decrements `skip_prior_opens` when a pre-existing `OpenRemoteThread` fails before opening (`C06`).
+    pub fn decrement_remote_reconcile_open_skip(&self, host_id: &str, thread_id: &str) {
+        let key = (host_id.to_owned(), thread_id.to_owned());
+        let mut tr = self.transient.borrow_mut();
+        if let Some(queue) = tr.accepted_remote_reconcile_opens.get_mut(&key) {
+            for (skip, _) in queue.iter_mut() {
+                if *skip > 0 {
+                    *skip -= 1;
+                }
+            }
+        }
+    }
+
+    /// Arms a local-select reconcile ticket when `SelectThread` / `SelectThreadAtSeq` is accepted
+    /// by Core while `thread_id` has uncertain local interactions (`C06`).
+    pub fn record_accepted_local_select_reconcile_if_uncertain(&self, thread_id: &str) {
+        let mut tr = self.transient.borrow_mut();
+        let has_uncertain = tr
+            .uncertain_accepted_interactions
+            .keys()
+            .any(|k| k.host_id.is_none() && k.thread_id == thread_id);
+        if has_uncertain {
+            tr.reconcile_ticket_seq = tr.reconcile_ticket_seq.saturating_add(1);
+            let ticket = tr.reconcile_ticket_seq;
+            tr.accepted_local_select_reconcile_tickets
+                .insert(thread_id.to_owned(), ticket);
+        }
+    }
+
+    /// Consumes an armed local-select reconcile ticket for `thread_id` (`C06`).
+    pub fn take_local_select_reconcile_ticket(&self, thread_id: &str) -> Option<u64> {
+        self.transient
+            .borrow_mut()
+            .accepted_local_select_reconcile_tickets
+            .remove(thread_id)
+    }
+
+    /// Returns deduplicated local thread IDs that still have uncertain accepted interactions but
+    /// are NOT currently present in `self.model.threads` or `viewing_archived_thread` (`C06`).
+    pub fn unconfirmed_local_uncertain_thread_ids_missing_from_model(&self) -> Vec<String> {
+        let local_uncertain_tids: BTreeSet<String> = self
+            .transient
+            .borrow()
+            .uncertain_accepted_interactions
+            .keys()
+            .filter(|k| k.host_id.is_none())
+            .map(|k| k.thread_id.clone())
+            .collect();
+        if local_uncertain_tids.is_empty() {
+            return Vec::new();
+        }
+        let model = self.model.borrow();
+        local_uncertain_tids
+            .into_iter()
+            .filter(|tid| {
+                !model.threads.iter().any(|t| t.id == *tid)
+                    && model
+                        .viewing_archived_thread
+                        .as_ref()
+                        .is_none_or(|t| t.id != *tid)
+            })
+            .collect()
     }
 
     /// Marks `(key, attempt_seq)` as confirmed accepted by Core (`Ok(Queued | Coalesced)`) (`B03`).
@@ -2595,6 +3373,7 @@ impl UiStore {
             tr.shared_interaction_attempt_tokens.remove(key);
             tr.accepted_interaction_attempts.remove(key);
             tr.uncertain_accepted_interactions.remove(key);
+            tr.shared_interaction_kinds.remove(key);
             tr.queued_approval_attempts
                 .retain(|(k, tok)| !(k == key && *tok == expected_attempt));
             tr.shared_interaction_submissions
@@ -2605,7 +3384,7 @@ impl UiStore {
         }
     }
 
-    /// Records a backpressured approval command's `(key, attempt_seq)` in FIFO order (`P1-1`).
+    /// Records a backpressured approval/question command's `(key, attempt_seq)` in FIFO order (`P1-1`, `C05`).
     pub fn record_queued_approval_attempt(&self, key: SharedInteractionKey, attempt_seq: u64) {
         self.transient
             .borrow_mut()
@@ -2635,6 +3414,7 @@ impl UiStore {
             tr.shared_interaction_attempt_tokens.remove(key);
             tr.accepted_interaction_attempts.remove(key);
             tr.uncertain_accepted_interactions.remove(key);
+            tr.shared_interaction_kinds.remove(key);
             tr.queued_approval_attempts.retain(|(k, _)| k != key);
             tr.shared_interaction_submissions
                 .insert(key.clone(), SharedSubmissionState::Failed(reason));
@@ -2650,23 +3430,36 @@ impl UiStore {
         tr.shared_interaction_attempt_tokens.remove(key);
         tr.accepted_interaction_attempts.remove(key);
         tr.uncertain_accepted_interactions.remove(key);
+        tr.shared_interaction_kinds.remove(key);
         tr.queued_approval_attempts.retain(|(k, _)| k != key);
         tr.shared_interaction_submissions.remove(key).is_some()
     }
 
-    /// Marks all currently Core-accepted approval attempts as outcome-uncertain (e.g. on `Lagged`)
-    /// so the next authoritative snapshot reconciles whether each interaction is resolved or still
-    /// pending (`B05`).
-    pub fn mark_accepted_interactions_uncertain(&self) {
+    /// Marks all currently Core-accepted interaction attempts as outcome-uncertain with a fresh
+    /// monotonic `lag_ticket` (e.g. on `Lagged`) so ONLY confirmed post-`Lagged` authoritative
+    /// replies covering each specific target can unlock them (`B05`, `C06`).
+    pub fn mark_accepted_interactions_uncertain(&self) -> Option<u64> {
         let mut tr = self.transient.borrow_mut();
         let keys: Vec<SharedInteractionKey> =
             tr.accepted_interaction_attempts.keys().cloned().collect();
-        for key in keys {
-            tr.uncertain_accepted_interactions.insert(key);
+        if keys.is_empty() {
+            tr.pending_lag_reconcile_ticket = None;
+            tr.pending_lag_hydrate_reconcile_ticket = None;
+            tr.pending_lag_active_reload_ticket = None;
+            return None;
         }
+        tr.reconcile_ticket_seq = tr.reconcile_ticket_seq.saturating_add(1);
+        let lag_ticket = tr.reconcile_ticket_seq;
+        for key in keys {
+            tr.uncertain_accepted_interactions.insert(key, lag_ticket);
+        }
+        tr.pending_lag_reconcile_ticket = Some(lag_ticket);
+        tr.pending_lag_hydrate_reconcile_ticket = Some(lag_ticket);
+        tr.pending_lag_active_reload_ticket = Some(lag_ticket);
+        Some(lag_ticket)
     }
 
-    /// Fails all Core-accepted in-flight approvals when the event subscription channel closes (`B05`).
+    /// Fails all Core-accepted in-flight interactions when the event subscription channel closes (`B05`, `C05`).
     pub fn fail_all_accepted_interactions_on_channel_closed(&self, reason: &str) -> usize {
         let mut tr = self.transient.borrow_mut();
         let keys: Vec<SharedInteractionKey> =
@@ -2676,6 +3469,7 @@ impl UiStore {
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
             tr.shared_interaction_attempt_tokens.remove(&key);
+            tr.shared_interaction_kinds.remove(&key);
             if matches!(
                 tr.shared_interaction_submissions.get(&key),
                 Some(SharedSubmissionState::InFlight)
@@ -2685,20 +3479,43 @@ impl UiStore {
                 changed += 1;
             }
         }
+        tr.pending_lag_reconcile_ticket = None;
+        tr.pending_lag_hydrate_reconcile_ticket = None;
+        tr.pending_lag_active_reload_ticket = None;
+        tr.accepted_solicited_hydrate_tickets.clear();
+        tr.queued_solicited_hydrate_tickets.clear();
+        tr.accepted_remote_reconcile_opens.clear();
+        tr.queued_remote_reconcile_opens.clear();
+        tr.accepted_local_select_reconcile_tickets.clear();
         changed
     }
 
-    /// Reconciles Core-accepted / uncertain approval submissions against the latest authoritative
-    /// `pending_interactions` in `self.model` (`B03` / `B05`):
-    /// - If the target thread is loaded and `interaction_id` is no longer pending -> clears lock.
-    /// - If the key is marked uncertain and `interaction_id` is STILL pending -> transitions to
-    ///   `Failed("状态重同步后确认该审批仍待处理，请手动重新提交")` without replaying writes.
-    pub fn reconcile_accepted_interactions_from_model(&self) -> usize {
-        let tracked: Vec<(SharedInteractionKey, bool)> = {
+    /// Target-scoped, ticket-freshness-checked reconciliation for LOCAL threads ONLY (`C06`).
+    ///
+    /// - Only inspects Core-accepted local keys (`host_id == None`) whose `thread_id` is in `thread_ids`.
+    /// - Never touches remote (`host_id.is_some()`) or uncovered local keys.
+    /// - If `interaction_id` is absent from the thread's `pending_interactions` -> clears lock.
+    /// - If `interaction_id` is STILL pending -> transitions to `Failed` STRICTLY when the key is
+    ///   marked uncertain with `marked_ticket` AND `confirmed_ticket >= Some(marked_ticket)`.
+    pub fn reconcile_local_threads_interactions(
+        &self,
+        thread_ids: &[String],
+        confirmed_ticket: Option<u64>,
+    ) -> usize {
+        if thread_ids.is_empty() {
+            return 0;
+        }
+        let tracked: Vec<(SharedInteractionKey, Option<u64>)> = {
             let tr = self.transient.borrow();
             tr.accepted_interaction_attempts
                 .keys()
-                .map(|k| (k.clone(), tr.uncertain_accepted_interactions.contains(k)))
+                .filter(|k| k.host_id.is_none() && thread_ids.iter().any(|tid| tid == &k.thread_id))
+                .map(|k| {
+                    (
+                        k.clone(),
+                        tr.uncertain_accepted_interactions.get(k).copied(),
+                    )
+                })
                 .collect()
         };
         if tracked.is_empty() {
@@ -2708,108 +3525,156 @@ impl UiStore {
         let mut to_fail = Vec::new();
         {
             let model = self.model.borrow();
-            for (key, is_uncertain) in tracked {
-                if let Some(ref host_id) = key.host_id {
-                    // Remote authoritative visibility check.
-                    let active_matches = model.active_remote_thread.as_ref().filter(|v| {
-                        v.host_id == *host_id
-                            && v.summary.thread_id == key.thread_id
-                            && key
-                                .shared_workspace_id
-                                .as_deref()
-                                .is_none_or(|sw| v.shared_workspace_id == sw)
+            for (key, marked_ticket) in tracked {
+                let local_thread = model
+                    .threads
+                    .iter()
+                    .find(|t| t.id == key.thread_id)
+                    .or_else(|| {
+                        model
+                            .viewing_archived_thread
+                            .as_ref()
+                            .filter(|t| t.id == key.thread_id)
                     });
-                    if let Some(view) = active_matches {
-                        let still_pending = view
-                            .thread
-                            .pending_interactions
-                            .iter()
-                            .any(|p| p.id == key.interaction_id);
-                        if !still_pending {
-                            to_clear.push(key);
-                        } else if is_uncertain {
-                            to_fail.push(key);
-                        }
-                    } else if let Some(host_state) = model.remote_host_states.get(host_id) {
-                        let thread_known = host_state.threads.iter().any(|t| {
-                            t.thread_id == key.thread_id
-                                && key
-                                    .shared_workspace_id
-                                    .as_deref()
-                                    .is_none_or(|sw| t.shared_workspace_id == sw)
-                        });
-                        if thread_known {
-                            let still_pending = host_state.pending_interactions.iter().any(|p| {
-                                p.thread_id == key.thread_id
-                                    && p.interaction_id == key.interaction_id
-                                    && key
-                                        .shared_workspace_id
-                                        .as_deref()
-                                        .is_none_or(|sw| p.shared_workspace_id == sw)
-                            });
-                            if !still_pending {
-                                to_clear.push(key);
-                            } else if is_uncertain {
-                                to_fail.push(key);
-                            }
-                        }
-                    }
-                } else {
-                    // Local authoritative visibility check.
-                    let local_thread = model
-                        .threads
+                if let Some(thread) = local_thread {
+                    let still_pending = thread
+                        .pending_interactions
                         .iter()
-                        .find(|t| t.id == key.thread_id)
-                        .or_else(|| {
-                            model
-                                .viewing_archived_thread
-                                .as_ref()
-                                .filter(|t| t.id == key.thread_id)
-                        });
-                    if let Some(thread) = local_thread {
-                        let still_pending = thread
-                            .pending_interactions
-                            .iter()
-                            .any(|p| p.id == key.interaction_id);
-                        if !still_pending {
-                            to_clear.push(key);
-                        } else if is_uncertain {
-                            to_fail.push(key);
-                        }
+                        .any(|p| p.id == key.interaction_id);
+                    if !still_pending {
+                        to_clear.push(key);
+                    } else if let (Some(marked), Some(confirmed)) =
+                        (marked_ticket, confirmed_ticket)
+                        && confirmed >= marked
+                    {
+                        to_fail.push(key);
                     }
                 }
             }
         }
-        let mut changed = 0usize;
-        if !to_clear.is_empty() || !to_fail.is_empty() {
-            let mut tr = self.transient.borrow_mut();
-            for key in to_clear {
-                tr.accepted_interaction_attempts.remove(&key);
-                tr.uncertain_accepted_interactions.remove(&key);
-                tr.shared_interaction_attempt_tokens.remove(&key);
-                if tr.shared_interaction_submissions.remove(&key).is_some() {
-                    changed += 1;
+        self.apply_interaction_reconcile_decisions(to_clear, to_fail)
+    }
+
+    /// Target-scoped, ticket-freshness-checked reconciliation for ONE active REMOTE thread ONLY (`C06`).
+    ///
+    /// - Strictly inspects `self.model.active_remote_thread` matching `(host_id, thread_id)`.
+    /// - Never relies on cached history pagination snapshots or `remote_host_states` summaries.
+    /// - If `interaction_id` is absent from `view.thread.pending_interactions` -> clears lock.
+    /// - If `interaction_id` is STILL pending -> transitions to `Failed` STRICTLY when
+    ///   `confirmed_ticket >= Some(marked_ticket)`.
+    pub fn reconcile_remote_thread_interactions(
+        &self,
+        host_id: &str,
+        shared_workspace_id: Option<&str>,
+        thread_id: &str,
+        confirmed_ticket: Option<u64>,
+    ) -> usize {
+        let tracked: Vec<(SharedInteractionKey, Option<u64>)> = {
+            let tr = self.transient.borrow();
+            tr.accepted_interaction_attempts
+                .keys()
+                .filter(|k| {
+                    k.host_id.as_deref() == Some(host_id)
+                        && k.thread_id == thread_id
+                        && match (shared_workspace_id, k.shared_workspace_id.as_deref()) {
+                            (Some(sw), Some(ksw)) => sw == ksw,
+                            _ => true,
+                        }
+                })
+                .map(|k| {
+                    (
+                        k.clone(),
+                        tr.uncertain_accepted_interactions.get(k).copied(),
+                    )
+                })
+                .collect()
+        };
+        if tracked.is_empty() {
+            return 0;
+        }
+        let mut to_clear = Vec::new();
+        let mut to_fail = Vec::new();
+        {
+            let model = self.model.borrow();
+            let active_view = model.active_remote_thread.as_ref().filter(|v| {
+                v.host_id == host_id
+                    && v.summary.thread_id == thread_id
+                    && shared_workspace_id.is_none_or(|sw| {
+                        v.shared_workspace_id.is_empty() || v.shared_workspace_id == sw
+                    })
+            });
+            if let Some(view) = active_view {
+                for (key, marked_ticket) in tracked {
+                    let still_pending = view
+                        .thread
+                        .pending_interactions
+                        .iter()
+                        .any(|p| p.id == key.interaction_id);
+                    if !still_pending {
+                        to_clear.push(key);
+                    } else if let (Some(marked), Some(confirmed)) =
+                        (marked_ticket, confirmed_ticket)
+                        && confirmed >= marked
+                    {
+                        to_fail.push(key);
+                    }
                 }
             }
-            for key in to_fail {
-                tr.accepted_interaction_attempts.remove(&key);
-                tr.uncertain_accepted_interactions.remove(&key);
-                tr.shared_interaction_attempt_tokens.remove(&key);
-                if matches!(
-                    tr.shared_interaction_submissions.get(&key),
-                    Some(SharedSubmissionState::InFlight)
-                ) {
-                    tr.shared_interaction_submissions.insert(
-                        key,
-                        SharedSubmissionState::Failed(
-                            "状态重同步后确认该审批仍待处理，请手动重新提交".to_owned(),
-                        ),
-                    );
-                    changed += 1;
-                }
+        }
+        self.apply_interaction_reconcile_decisions(to_clear, to_fail)
+    }
+
+    fn apply_interaction_reconcile_decisions(
+        &self,
+        to_clear: Vec<SharedInteractionKey>,
+        to_fail: Vec<SharedInteractionKey>,
+    ) -> usize {
+        if to_clear.is_empty() && to_fail.is_empty() {
+            return 0;
+        }
+        let mut changed = 0usize;
+        let mut tr = self.transient.borrow_mut();
+        for key in to_clear {
+            tr.accepted_interaction_attempts.remove(&key);
+            tr.uncertain_accepted_interactions.remove(&key);
+            tr.shared_interaction_attempt_tokens.remove(&key);
+            tr.shared_interaction_kinds.remove(&key);
+            if tr.shared_interaction_submissions.remove(&key).is_some() {
+                changed += 1;
+            }
+        }
+        for key in to_fail {
+            tr.accepted_interaction_attempts.remove(&key);
+            tr.uncertain_accepted_interactions.remove(&key);
+            tr.shared_interaction_attempt_tokens.remove(&key);
+            tr.shared_interaction_kinds.remove(&key);
+            if matches!(
+                tr.shared_interaction_submissions.get(&key),
+                Some(SharedSubmissionState::InFlight)
+            ) {
+                tr.shared_interaction_submissions.insert(
+                    key,
+                    SharedSubmissionState::Failed(
+                        "状态核对后确认该交互仍待处理，请手动重新提交".to_owned(),
+                    ),
+                );
+                changed += 1;
             }
         }
         changed
+    }
+
+    /// Legacy compatibility helper: reconciles only already-disappeared local interactions without
+    /// ever unlocking uncertain entries without an explicit freshness ticket (`C06`).
+    pub fn reconcile_accepted_interactions_from_model(&self) -> usize {
+        let local_ids: Vec<String> = self
+            .model
+            .borrow()
+            .threads
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        self.reconcile_local_threads_interactions(&local_ids, None)
     }
 
     /// Returns `true` when `key` currently has an in-flight submission (`P1-07`).
@@ -2900,6 +3765,7 @@ impl UiStore {
             tr.shared_interaction_attempt_tokens.remove(&key);
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
+            tr.shared_interaction_kinds.remove(&key);
             tr.queued_approval_attempts.retain(|(k, _)| k != &key);
             if tr.shared_interaction_submissions.remove(&key).is_some() {
                 removed += 1;
@@ -2908,18 +3774,20 @@ impl UiStore {
         removed
     }
 
-    /// Unlocks a uniquely-identifiable Core-accepted in-flight shared submission upon
-    /// `CoreEvent::Error`, or marks ambiguous multi-candidate accepted submissions uncertain for
-    /// authoritative snapshot reconciliation (`B03`).
-    ///
-    /// Returns `(unlocked_count, ambiguous_needs_reconcile)`. Backpressured unaccepted submissions
-    /// are NEVER included as candidates!
-    pub fn fail_or_mark_ambiguous_interaction_submissions_on_core_error(
+    /// Detailed attribution for Core interaction errors (`C04`, `C05`, `C06`):
+    /// - Local approvals (`ResolveApproval*`) filter `host_id == None && kind == Approval`.
+    /// - Local questions (`ResolveQuestion*` / `CancelQuestion`) filter `host_id == None && kind == Question`.
+    /// - Remote interactions (`ResolveRemoteInteraction(host/tid)`) filter ALL accepted in-flight
+    ///   submissions (BOTH `Approval` AND `Question`!) for `(host, tid)`.
+    /// - Uniquely-identifiable single accepted candidate -> `Failed(message)`.
+    /// - Multiple accepted candidates -> stamps every candidate in `uncertain_accepted_interactions`
+    ///   with a fresh monotonic `ticket` and returns exact local/remote targets to reconcile.
+    pub fn fail_or_mark_ambiguous_interaction_submissions_on_core_error_detailed(
         &self,
         base_op: &str,
         target_arg: Option<&str>,
         message: &str,
-    ) -> (usize, bool) {
+    ) -> InteractionErrorAttribution {
         let mut tr = self.transient.borrow_mut();
         let candidates: Vec<SharedInteractionKey> = match base_op {
             "ResolveApproval" | "ResolveApprovalForSession" => tr
@@ -2927,6 +3795,26 @@ impl UiStore {
                 .keys()
                 .filter(|k| {
                     k.host_id.is_none()
+                        && tr
+                            .shared_interaction_kinds
+                            .get(*k)
+                            .copied()
+                            .unwrap_or(SharedInteractionKind::Approval)
+                            == SharedInteractionKind::Approval
+                        && matches!(
+                            tr.shared_interaction_submissions.get(*k),
+                            Some(SharedSubmissionState::InFlight)
+                        )
+                })
+                .cloned()
+                .collect(),
+            "ResolveQuestion" | "ResolveMultiQuestion" | "CancelQuestion" => tr
+                .accepted_interaction_attempts
+                .keys()
+                .filter(|k| {
+                    k.host_id.is_none()
+                        && tr.shared_interaction_kinds.get(*k).copied()
+                            == Some(SharedInteractionKind::Question)
                         && matches!(
                             tr.shared_interaction_submissions.get(*k),
                             Some(SharedSubmissionState::InFlight)
@@ -2939,7 +3827,7 @@ impl UiStore {
                     .and_then(|arg| arg.split_once('/'))
                     .filter(|(h, t)| !h.trim().is_empty() && !t.trim().is_empty())
                 else {
-                    return (0, false);
+                    return InteractionErrorAttribution::default();
                 };
                 tr.accepted_interaction_attempts
                     .keys()
@@ -2961,19 +3849,62 @@ impl UiStore {
             tr.shared_interaction_attempt_tokens.remove(key);
             tr.accepted_interaction_attempts.remove(key);
             tr.uncertain_accepted_interactions.remove(key);
+            tr.shared_interaction_kinds.remove(key);
             tr.shared_interaction_submissions.insert(
                 key.clone(),
                 SharedSubmissionState::Failed(message.to_owned()),
             );
-            (1, false)
-        } else if candidates.len() > 1 {
-            for key in candidates {
-                tr.uncertain_accepted_interactions.insert(key);
+            InteractionErrorAttribution {
+                unlocked: 1,
+                ..Default::default()
             }
-            (0, true)
+        } else if candidates.len() > 1 {
+            tr.reconcile_ticket_seq = tr.reconcile_ticket_seq.saturating_add(1);
+            let ticket = tr.reconcile_ticket_seq;
+            let mut local_set = BTreeSet::new();
+            let mut remote_targets: Vec<(String, Option<String>, String)> = Vec::new();
+            for key in candidates {
+                if let Some(ref host_id) = key.host_id {
+                    let target = (
+                        host_id.clone(),
+                        key.shared_workspace_id.clone(),
+                        key.thread_id.clone(),
+                    );
+                    if !remote_targets
+                        .iter()
+                        .any(|(h, _, t)| h == &target.0 && t == &target.2)
+                    {
+                        remote_targets.push(target);
+                    }
+                } else {
+                    local_set.insert(key.thread_id.clone());
+                }
+                tr.uncertain_accepted_interactions.insert(key, ticket);
+            }
+            InteractionErrorAttribution {
+                unlocked: 0,
+                ambiguous_ticket: Some(ticket),
+                local_thread_ids: local_set.into_iter().collect(),
+                remote_targets,
+            }
         } else {
-            (0, false)
+            InteractionErrorAttribution::default()
         }
+    }
+
+    /// Unlocks a uniquely-identifiable Core-accepted in-flight shared submission upon
+    /// `CoreEvent::Error`, or marks ambiguous multi-candidate accepted submissions uncertain for
+    /// authoritative snapshot reconciliation (`B03`, `C05`).
+    pub fn fail_or_mark_ambiguous_interaction_submissions_on_core_error(
+        &self,
+        base_op: &str,
+        target_arg: Option<&str>,
+        message: &str,
+    ) -> (usize, bool) {
+        let attr = self.fail_or_mark_ambiguous_interaction_submissions_on_core_error_detailed(
+            base_op, target_arg, message,
+        );
+        (attr.unlocked, attr.ambiguous_ticket.is_some())
     }
 
     /// Unlocks a uniquely-identifiable Core-accepted in-flight shared submission upon
