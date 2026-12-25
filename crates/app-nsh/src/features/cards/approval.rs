@@ -232,7 +232,13 @@ pub fn try_submit_approval(
         return SubmitAttempt::FailedImmediate;
     }
 
-    let _ = cx.store.begin_interaction_submission(shared_key);
+    if let Some(token) = cx
+        .store
+        .begin_interaction_submission_with_token(shared_key.clone())
+    {
+        cx.store
+            .mark_interaction_attempt_accepted(shared_key, token);
+    }
     SubmitAttempt::Dispatched
 }
 
@@ -267,6 +273,7 @@ pub fn render_approval_body(
         }
     };
     let is_submitting = matches!(sub_status, SubmissionStatus::Submitting);
+    let is_queued_unaccepted = is_submitting && cx.store.is_approval_queued_unaccepted(&shared_key);
     let error_msg = match &sub_status {
         SubmissionStatus::Failed(msg) => Some(msg.clone()),
         _ => None,
@@ -564,6 +571,48 @@ pub fn render_approval_body(
                 .when_some(session_btn, |row, btn| row.child(btn))
                 .child(reject_btn)
                 .when(is_submitting, |row| {
+                    let store_withdraw = Rc::clone(&cx.store);
+                    let dom_withdraw = Rc::clone(&domain);
+                    let key_withdraw = key.clone();
+                    let shared_withdraw = shared_key.clone();
+                    let withdraw_btn = if is_queued_unaccepted {
+                        Some(
+                            with_neutral_focus(
+                                view()
+                                    .test_id("btn-card-withdraw-queued-approval")
+                                    .min_h(px(32.))
+                                    .px(px(12.))
+                                    .py(px(4.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.panel)
+                                    .border_1()
+                                    .border_color(err_sig.border)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(err_sig.bg))
+                                    .on_press(move || {
+                                        if crate::bridge::dispatch::withdraw_queued_approval(
+                                            &store_withdraw,
+                                            &shared_withdraw,
+                                        ) {
+                                            dom_withdraw.reconcile_failed_from_shared(
+                                                &key_withdraw,
+                                                "已撤回排队等待中的审批决定，可重新选择".to_owned(),
+                                            );
+                                        }
+                                    })
+                                    .child(
+                                        text("撤回排队")
+                                            .text_size(px(ui_px))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(err_sig.ink),
+                                    ),
+                                theme,
+                            )
+                            .into_element(),
+                        )
+                    } else {
+                        None
+                    };
                     row.child(
                         view()
                             .test_id(&format!("approval-submitting-badge-{}", card.id))
@@ -574,11 +623,16 @@ pub fn render_approval_body(
                             .border_1()
                             .border_color(run_sig.border)
                             .child(
-                                text("已提交，等待回执…")
-                                    .text_size(px(ui_px))
-                                    .text_color(run_sig.ink),
+                                text(if is_queued_unaccepted {
+                                    "排队等待发送中…"
+                                } else {
+                                    "已提交，等待回执…"
+                                })
+                                .text_size(px(ui_px))
+                                .text_color(run_sig.ink),
                             ),
                     )
+                    .when_some(withdraw_btn, |r, btn| r.child(btn))
                 })
                 .into_element(),
         )
