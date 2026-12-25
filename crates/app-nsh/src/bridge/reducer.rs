@@ -1627,7 +1627,14 @@ pub fn reduce(
             }
             if affected_active {
                 effects.push(EffectRequest::ClearRemoteStreamScope);
-                converge_active_target_after_removal(ui, &prev_workspace, dirty, effects);
+                converge_active_target_after_removal(
+                    ui,
+                    &prev_workspace,
+                    &BTreeSet::new(),
+                    &revoked_hosts,
+                    dirty,
+                    effects,
+                );
             }
             dirty.peers = true;
             dirty.sidebar = true;
@@ -1704,7 +1711,15 @@ pub fn reduce(
             let _ = ui.sync_preferences_from_authoritative();
             effects.push(EffectRequest::ClearRemoteStreamScope);
             if affected_active {
-                converge_active_target_after_removal(ui, &prev_workspace, dirty, effects);
+                let removed_hosts = [host_id];
+                converge_active_target_after_removal(
+                    ui,
+                    &prev_workspace,
+                    &BTreeSet::new(),
+                    &removed_hosts,
+                    dirty,
+                    effects,
+                );
             }
             dirty.evict_non_resident_rows = true;
             dirty.peers = true;
@@ -2316,7 +2331,14 @@ pub fn reduce(
             // `latest_selection`, recovery target, and preferences onto ONE single successor!
             let _ = ui.remove_session_tabs_authoritative(&tab_keys);
             if affected_active {
-                converge_active_target_after_removal(ui, &prev_workspace, dirty, effects);
+                converge_active_target_after_removal(
+                    ui,
+                    &prev_workspace,
+                    &archived_set,
+                    &[],
+                    dirty,
+                    effects,
+                );
             }
             dirty.sidebar = true;
             dirty.session_tabs = true;
@@ -2682,6 +2704,8 @@ enum ConvergedTarget {
 fn converge_active_target_after_removal(
     ui: &UiStore,
     prev_workspace: &str,
+    archived_local_ids: &BTreeSet<&str>,
+    removed_remote_hosts: &[String],
     dirty: &mut DirtyFlags,
     effects: &mut Vec<EffectRequest>,
 ) {
@@ -2705,11 +2729,13 @@ fn converge_active_target_after_removal(
             .into_iter()
             .find_map(|key| {
                 if let Some(local_id) = key.strip_prefix("local:") {
-                    let exists = model
-                        .threads
-                        .iter()
-                        .any(|t| t.id == local_id && !model.is_thread_archived(&t.id));
-                    if exists {
+                    // P2-05: any persisted local tab not in `archived_local_ids` or
+                    // `model.archived_threads` is eligible (even if not yet hydrated/resident;
+                    // the branch below dispatches 1 `SelectThread` when unloaded).
+                    let not_archived = !local_id.is_empty()
+                        && !archived_local_ids.contains(local_id)
+                        && !model.is_thread_archived(local_id);
+                    if not_archived {
                         let thread_id = local_id.to_owned();
                         Some(ConvergedTarget::Local {
                             tab_key: key,
@@ -2721,10 +2747,17 @@ fn converge_active_target_after_removal(
                 } else if let Some(rest) = key.strip_prefix("remote:")
                     && let Some((host_id, thread_id)) = rest.split_once(':')
                 {
-                    let peer_valid = model
-                        .paired_peers
-                        .iter()
-                        .any(|p| p.host_id == host_id && !p.revoked);
+                    let not_removed_host = !host_id.is_empty()
+                        && !thread_id.is_empty()
+                        && !removed_remote_hosts.iter().any(|h| h == host_id);
+                    // P2-05: when `paired_peers` has not finished loading yet (empty), allow
+                    // remote tabs whose host is not in `removed_remote_hosts`.
+                    let peer_valid = not_removed_host
+                        && (model.paired_peers.is_empty()
+                            || model
+                                .paired_peers
+                                .iter()
+                                .any(|p| p.host_id == host_id && !p.revoked));
                     if peer_valid {
                         let host_id = host_id.to_owned();
                         let thread_id = thread_id.to_owned();
@@ -2754,13 +2787,18 @@ fn converge_active_target_after_removal(
             let needs_load = {
                 let mut model = ui.model.borrow_mut();
                 // Inspect resident status BEFORE `select_thread`, because in non-persistence mode
-                // `select_thread` flips `transcript_loaded = true` even for an empty transcript!
+                // `select_thread` flips `transcript_loaded = true` even for an empty transcript;
+                // also treat unhydrated off-page threads (not yet in `model.threads`) as unloaded!
                 let unloaded = model
                     .threads
                     .iter()
                     .find(|t| t.id == thread_id)
-                    .is_some_and(|t| !t.transcript_loaded);
-                let _ = model.select_thread(&thread_id, None);
+                    .is_none_or(|t| !t.transcript_loaded);
+                if !model.select_thread(&thread_id, None) {
+                    model.active_thread_id = Some(thread_id.clone());
+                    model.active_remote_thread = None;
+                    model.remote_new_thread_draft = None;
+                }
                 unloaded
             };
             let next_gen = ui.next_request_generation();

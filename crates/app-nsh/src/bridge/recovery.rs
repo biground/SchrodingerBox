@@ -24,10 +24,14 @@ use super::ingress::collect_local_hydration_ids;
 
 /// Bounded per-stage timeout for runtime recovery phases before emitting `RecoveryTimeout` (`R2-05`).
 pub const RECOVERY_STAGE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Bounded cap on per-stage superseded-reply ambiguity counter and matching confirmation re-fetch
+/// budget (`R2-05`, `P2-03`): aligning both bounds guarantees any burst of `>= 4` consecutive
+/// `Lagged` overflows (whether prior snapshots are all lost or all delayed) deterministically
+/// proves freshness and succeeds within bounded steps without a false 6 s timeout.
+pub const MAX_STALE_DRAIN_PER_STAGE: usize = 16;
 /// Maximum bounded confirmation re-fetches allowed per recovery stage after dropping an ambiguous
-/// post-`Lagged` reply (`R2-05`: prevents infinite retry loops while guaranteeing recovery when a
-/// prior-generation snapshot was genuinely dropped by a second `Lagged` overflow).
-pub const MAX_CONFIRM_REFETCHES_PER_STAGE: usize = 2;
+/// post-`Lagged` reply (`R2-05`, `P2-03`).
+pub const MAX_CONFIRM_REFETCHES_PER_STAGE: usize = MAX_STALE_DRAIN_PER_STAGE;
 
 /// Per-subscription bridge metrics required by `WO-200 §6.3`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -434,12 +438,16 @@ impl RecoveryCoordinator {
         match &self.stage {
             RecoveryStage::Idle => {}
             RecoveryStage::AwaitingInitialState { .. } => {
-                self.stale_initial_to_drain =
-                    self.stale_initial_to_drain.saturating_add(accepted_count);
+                self.stale_initial_to_drain = self
+                    .stale_initial_to_drain
+                    .saturating_add(accepted_count)
+                    .min(MAX_STALE_DRAIN_PER_STAGE);
             }
             RecoveryStage::AwaitingPinnedHydration { .. } => {
-                self.stale_hydrate_to_drain =
-                    self.stale_hydrate_to_drain.saturating_add(accepted_count);
+                self.stale_hydrate_to_drain = self
+                    .stale_hydrate_to_drain
+                    .saturating_add(accepted_count)
+                    .min(MAX_STALE_DRAIN_PER_STAGE);
             }
             RecoveryStage::AwaitingActiveThreadReload {
                 target_local_thread,

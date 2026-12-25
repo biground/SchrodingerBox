@@ -1036,7 +1036,19 @@ fn reset_in_flight_reads_on_lagged(ui: &UiStore, outcome: &mut PumpStepOutcome) 
     let next_search = {
         let mut coord = ui.search_coordinator.borrow_mut();
         if let Some(lost) = coord.in_flight.take() {
-            let _ = coord.bump_generation(lost.consumer);
+            let prev_gen = coord.current_generation(lost.consumer);
+            let next_gen = coord.bump_generation(lost.consumer);
+            // P1-01: keep a valid queued successor for the SAME consumer alive across the
+            // Lagged generation bump while still rejecting late replies from `lost`.
+            let same_consumer_queued = match lost.consumer {
+                crate::contracts::SearchConsumer::Sidebar => &mut coord.queued_sidebar,
+                crate::contracts::SearchConsumer::Palette => &mut coord.queued_palette,
+            };
+            if let Some(ref mut queued) = *same_consumer_queued
+                && queued.generation == prev_gen
+            {
+                queued.generation = next_gen;
+            }
             coord.last_error = Some("事件通道 Lagged 溢出，已释放不明搜索槽".to_owned());
         }
         if !coord.is_busy() {
@@ -1071,11 +1083,35 @@ fn reset_in_flight_reads_on_lagged(ui: &UiStore, outcome: &mut PumpStepOutcome) 
     let next_pages = {
         let mut coord = ui.page_coordinator.borrow_mut();
         if let Some(lost) = coord.older_in_flight.take() {
-            let _ = coord.bump_generation(lost.consumer, PageDirection::Older);
+            let prev_gen = coord.current_generation(lost.consumer, PageDirection::Older);
+            let next_gen = coord.bump_generation(lost.consumer, PageDirection::Older);
+            let same_queued = match lost.consumer {
+                crate::contracts::PageConsumer::Transcript => &mut coord.queued_older_transcript,
+                crate::contracts::PageConsumer::LibraryInspector => {
+                    &mut coord.queued_older_inspector
+                }
+            };
+            if let Some(ref mut queued) = *same_queued
+                && queued.generation == prev_gen
+            {
+                queued.generation = next_gen;
+            }
             coord.last_error = Some("事件通道 Lagged 溢出，已释放不明历史页槽".to_owned());
         }
         if let Some(lost) = coord.newer_in_flight.take() {
-            let _ = coord.bump_generation(lost.consumer, PageDirection::Newer);
+            let prev_gen = coord.current_generation(lost.consumer, PageDirection::Newer);
+            let next_gen = coord.bump_generation(lost.consumer, PageDirection::Newer);
+            let same_queued = match lost.consumer {
+                crate::contracts::PageConsumer::Transcript => &mut coord.queued_newer_transcript,
+                crate::contracts::PageConsumer::LibraryInspector => {
+                    &mut coord.queued_newer_inspector
+                }
+            };
+            if let Some(ref mut queued) = *same_queued
+                && queued.generation == prev_gen
+            {
+                queued.generation = next_gen;
+            }
             coord.last_error = Some("事件通道 Lagged 溢出，已释放不明历史页槽".to_owned());
         }
         let mut promoted = Vec::new();

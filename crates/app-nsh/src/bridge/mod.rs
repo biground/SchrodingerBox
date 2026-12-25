@@ -1774,6 +1774,7 @@ mod tests {
             .push(make_active_thread_store("thr-b").threads.remove(0));
         model.active_thread_id = Some("thr-b".to_owned());
         let ui = make_test_ui_store(model);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
 
         // Open palette and trigger Palette search B -> must NOT pollute WorkbenchStore sidebar search!
         handle_intent(
@@ -8028,6 +8029,710 @@ mod tests {
             let samples = take_render_latency_samples();
             assert_eq!(samples.len(), 1);
             assert_eq!(samples[0].present_state, LatencyPresentState::Unshown);
+        }
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn r3_r1_review_p1_01_and_p2_01_through_p2_06_closure() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+
+        // 1. P1-01: Same-consumer queued successor survives Lagged generation bump for Search,
+        //    Page(Older), AND Page(Newer), while late stale replies from lost requests are dropped!
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-p101"));
+            let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let s_c = Rc::clone(&sent);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                s_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }));
+
+            // Same-consumer Sidebar: "A" in_flight + "AB" queued
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Sidebar,
+                    query: "A".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 50,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Sidebar,
+                    query: "AB".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 50,
+                },
+            );
+            // Same-consumer Transcript(Older): before 50 in_flight + before 20 queued
+            handle_intent(
+                &ui,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-p101".to_owned(),
+                    before_seq: 50,
+                    limit: 20,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-p101".to_owned(),
+                    before_seq: 20,
+                    limit: 20,
+                },
+            );
+            // Same-consumer Transcript(Newer): after 10 in_flight + after 25 queued
+            handle_intent(
+                &ui,
+                UiIntent::LoadNewerTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-p101".to_owned(),
+                    after_seq: 10,
+                    limit: 20,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::LoadNewerTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-p101".to_owned(),
+                    after_seq: 25,
+                    limit: 20,
+                },
+            );
+
+            let mut driver = PumpDriver::new();
+            let lag_out =
+                driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 0);
+            assert_eq!(
+                lag_out
+                    .commands
+                    .iter()
+                    .filter(
+                        |c| matches!(c, UiCommand::SearchThreads { query, .. } if query == "AB")
+                    )
+                    .count(),
+                1,
+                "P1-01: same-consumer queued SearchThreads(\"AB\") must survive Lagged"
+            );
+            assert_eq!(
+                lag_out
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(
+                        c,
+                        UiCommand::LoadOlderTranscriptPage { before_seq: 20, .. }
+                    ))
+                    .count(),
+                1,
+                "P1-01: same-consumer queued Older page must survive Lagged"
+            );
+            assert_eq!(
+                lag_out
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(
+                        c,
+                        UiCommand::LoadNewerTranscriptPage { after_seq: 25, .. }
+                    ))
+                    .count(),
+                1,
+                "P1-01: same-consumer queued Newer page must survive Lagged"
+            );
+            for (idx, cmd) in lag_out.commands.into_iter().enumerate() {
+                let meta = lag_out.command_read_metas[idx]
+                    .clone()
+                    .expect("tracked read meta");
+                assert!(super::dispatch::dispatch_tracked_read_command(&ui, cmd, meta).is_ok());
+            }
+
+            // Late stale replies from pre-Lagged requests must be dropped; fresh successors apply!
+            let _ = driver.process_frames(
+                &ui,
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 10,
+                        event: CoreEvent::SearchResults(ThreadSearchPage {
+                            query: "A".to_owned(),
+                            inbox_only: false,
+                            threads: Vec::new(),
+                            results: Vec::new(),
+                            total_matches: 99,
+                            page: 0,
+                            page_size: 50,
+                            has_more: false,
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 11,
+                        event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-p101".to_owned(),
+                            items: vec![SequencedTranscriptItem {
+                                item_seq: 45,
+                                item: TranscriptItem::assistant(
+                                    "stale-old-45",
+                                    "旧",
+                                    "刚刚",
+                                    false,
+                                ),
+                            }],
+                            total_items: 50,
+                            earliest_seq: Some(45),
+                            latest_seq: Some(45),
+                            has_more: false,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 12,
+                        event: CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-p101".to_owned(),
+                            items: vec![SequencedTranscriptItem {
+                                item_seq: 12,
+                                item: TranscriptItem::assistant(
+                                    "stale-new-12",
+                                    "旧",
+                                    "刚刚",
+                                    false,
+                                ),
+                            }],
+                            total_items: 50,
+                            earliest_seq: Some(12),
+                            latest_seq: Some(12),
+                            has_more: false,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                ],
+                5,
+            );
+            assert_eq!(ui.model.borrow().search_total_matches, 0);
+
+            let _ = driver.process_frames(
+                &ui,
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 13,
+                        event: CoreEvent::SearchResults(ThreadSearchPage {
+                            query: "AB".to_owned(),
+                            inbox_only: false,
+                            threads: Vec::new(),
+                            results: Vec::new(),
+                            total_matches: 42,
+                            page: 0,
+                            page_size: 50,
+                            has_more: false,
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 14,
+                        event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-p101".to_owned(),
+                            items: vec![SequencedTranscriptItem {
+                                item_seq: 15,
+                                item: TranscriptItem::assistant(
+                                    "fresh-old-15",
+                                    "新旧",
+                                    "刚刚",
+                                    false,
+                                ),
+                            }],
+                            total_items: 50,
+                            earliest_seq: Some(15),
+                            latest_seq: Some(15),
+                            has_more: false,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 15,
+                        event: CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-p101".to_owned(),
+                            items: vec![SequencedTranscriptItem {
+                                item_seq: 30,
+                                item: TranscriptItem::assistant(
+                                    "fresh-new-30",
+                                    "新页",
+                                    "刚刚",
+                                    false,
+                                ),
+                            }],
+                            total_items: 50,
+                            earliest_seq: Some(30),
+                            latest_seq: Some(30),
+                            has_more: false,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                ],
+                10,
+            );
+            assert_eq!(ui.model.borrow().search_total_matches, 42);
+            let model = ui.model.borrow();
+            let transcript = &model.threads[0].transcript;
+            assert!(transcript.iter().any(|i| i.id() == "fresh-old-15"));
+            assert!(transcript.iter().any(|i| i.id() == "fresh-new-30"));
+            assert!(!transcript.iter().any(|i| i.id() == "stale-old-45"));
+            assert!(!transcript.iter().any(|i| i.id() == "stale-new-12"));
+        }
+
+        // 2. P2-01: Without live transport, SearchThreads releases slot + records last_error, and
+        //    once transport is attached later, a new search dispatches cleanly!
+        {
+            let ui = make_test_ui_store(WorkbenchStore::empty_state());
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Sidebar,
+                    query: "offline-q".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 20,
+                },
+            );
+            assert!(ui.search_coordinator.borrow().in_flight.is_none());
+            assert!(ui.search_coordinator.borrow().pending_dispatch.is_none());
+            assert!(ui.search_coordinator.borrow().last_error.is_some());
+
+            let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let s_c = Rc::clone(&sent);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                s_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }));
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Sidebar,
+                    query: "online-q".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 20,
+                },
+            );
+            assert_eq!(sent.borrow().len(), 1);
+            assert!(ui.search_coordinator.borrow().in_flight.is_some());
+        }
+
+        // 3. P2-02: Rejected/invalid remote create (missing shared_workspace_id) must NEVER
+        //    overwrite `latest_selection = Thread{B}` or store `pending_thread_create`!
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-b"));
+            let original_sel = LatestSelectionTarget::Thread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-b".to_owned(),
+                generation: 7,
+            };
+            *ui.latest_selection.borrow_mut() = Some(original_sel.clone());
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(SendDraftPayload {
+                    workspace_id: String::new(),
+                    thread_id: None,
+                    remote_host_id: Some("peer-x".to_owned()),
+                    remote_shared_workspace_id: None,
+                    content: "缺工作区远端新建".to_owned(),
+                    harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    request_next_prompts: false,
+                    draft_key: String::new(),
+                    draft_version: 1,
+                    submit_source: DraftSubmitSource::Direct,
+                }),
+            );
+            assert_eq!(
+                *ui.latest_selection.borrow(),
+                Some(original_sel),
+                "invalid remote create must NOT overwrite latest_selection"
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+        }
+
+        // 4. P2-03: 4 consecutive Lagged overflows (all 3 prior snapshots dropped on capacity-1
+        //    channel; only gen-4 + bounded confirmation snapshots arrive) -> gen-4 succeeds!
+        {
+            let bus: EventSubscriptionRegistry<SequencedEvent> = EventSubscriptionRegistry::new();
+            let sub = bus.subscribe(1);
+            let ui = make_test_ui_store(WorkbenchStore::empty_state());
+            let mut driver = PumpDriver::new();
+
+            let mk_snap = |tid: &str| {
+                let mut snap = empty_initial_snapshot();
+                snap.threads_page
+                    .threads
+                    .push(make_active_thread_store(tid).threads.remove(0));
+                snap
+            };
+
+            let mut seq = 0u64;
+            for gen_idx in 1..=4u64 {
+                if gen_idx == 1 {
+                    let lag = driver.process_frames(
+                        &ui,
+                        vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+                        0,
+                    );
+                    sub.ack_resync();
+                    driver
+                        .recovery
+                        .record_command_accepted(&lag.post_ack_commands[0].meta());
+                } else {
+                    seq += 1;
+                    let _ = bus.publish(
+                        seq,
+                        &SequencedEvent {
+                            seq,
+                            event: CoreEvent::CodexConfigWarning {
+                                message: format!("fill-{gen_idx}"),
+                            },
+                        },
+                    );
+                    seq += 1;
+                    let st = bus.publish(
+                        seq,
+                        &SequencedEvent {
+                            seq,
+                            event: CoreEvent::InitialStateLoaded(mk_snap(&format!(
+                                "thr-lost-g{}",
+                                gen_idx - 1
+                            ))),
+                        },
+                    );
+                    assert_eq!(st.newly_lagged, 1);
+                    let lag = driver.process_frames(&ui, sub.drain_ready(), gen_idx * 5);
+                    assert!(lag.needs_ack_resync);
+                    sub.ack_resync();
+                    driver
+                        .recovery
+                        .record_command_accepted(&lag.post_ack_commands[0].meta());
+                }
+            }
+
+            // Deliver gen-4's sole snapshot + 3 bounded confirmation snapshots -> succeeds!
+            for step in 0..4usize {
+                seq += 1;
+                let tid = if step == 3 {
+                    "thr-g4-confirmed".to_owned()
+                } else {
+                    format!("thr-g4-step-{step}")
+                };
+                let _ = bus.publish(
+                    seq,
+                    &SequencedEvent {
+                        seq,
+                        event: CoreEvent::InitialStateLoaded(mk_snap(&tid)),
+                    },
+                );
+                let out = driver.process_frames(&ui, sub.drain_ready(), 30 + (step as u64) * 5);
+                if step < 3 {
+                    assert_eq!(
+                        out.recovery_commands.len(),
+                        1,
+                        "step {step} must issue bounded confirmation LoadInitialState"
+                    );
+                    driver
+                        .recovery
+                        .record_command_accepted(&out.recovery_commands[0].meta());
+                }
+            }
+            assert_eq!(
+                driver.recovery.stage,
+                RecoveryStage::Idle,
+                "4 consecutive Lagged overflows with all 3 prior snapshots lost must succeed"
+            );
+            assert!(
+                ui.model
+                    .borrow()
+                    .threads
+                    .iter()
+                    .any(|t| t.id == "thr-g4-confirmed")
+            );
+        }
+
+        // 5. P2-04: Repeated blur is idempotent (does not drift min_valid_frame_id), and after
+        //    refocus + re-registering pending, frame_id == last_confirmed + 1 is accepted!
+        {
+            let mut tracker = GhostPresentTracker::new("workbench");
+            let k1 = GhostPresentKey {
+                owner: "thr-p204".to_owned(),
+                draft_rev: 1,
+                round: 1,
+                candidate_index: 0,
+                selection_utf16: 2,
+                layout_rev: 1,
+            };
+            tracker.mark_candidate_pending(k1.clone());
+            assert!(tracker.confirm_presented(GhostPresentReceipt {
+                key: k1.clone(),
+                window_id: "workbench".to_owned(),
+                frame_id: 10,
+                presented_at: Instant::now(),
+            }));
+            assert_eq!(tracker.min_valid_frame_id(), 11);
+
+            tracker.set_window_active(false);
+            let gen_after_first_blur = tracker.invalidation_generation();
+            let min_after_first_blur = tracker.min_valid_frame_id();
+            assert_eq!(min_after_first_blur, 11);
+
+            // Repeated blur calls must NOT drift min_valid_frame_id or invalidation_generation!
+            tracker.invalidate_on_window_blur();
+            tracker.set_window_active(false);
+            assert_eq!(tracker.min_valid_frame_id(), 11);
+            assert_eq!(tracker.invalidation_generation(), gen_after_first_blur);
+
+            tracker.set_window_active(true);
+            let k2 = GhostPresentKey {
+                layout_rev: 2,
+                ..k1
+            };
+            tracker.mark_candidate_pending(k2.clone());
+            assert!(
+                tracker.confirm_presented(GhostPresentReceipt {
+                    key: k2.clone(),
+                    window_id: "workbench".to_owned(),
+                    frame_id: 11,
+                    presented_at: Instant::now(),
+                }),
+                "frame_id == last_confirmed + 1 must be accepted after refocus + re-register"
+            );
+            assert!(tracker.is_presented(&k2));
+        }
+
+        // 6. P2-05: (a) single-tab [A] archive -> blank new thread across all 6 surfaces;
+        //    (b) PairedPeerRemoved converges cleanly; (c) unhydrated off-page successor tab
+        //    converges and dispatches EXACTLY 1 SelectThread!
+        {
+            // (a) Single-tab [A] archive
+            let mut prefs = UiPreferences::default();
+            prefs.open_session_tab("local:thr-only".to_owned(), None);
+            prefs.set_session_tab_active(Some("local:thr-only".to_owned()));
+            update_ui_preferences(|p| *p = prefs.clone());
+
+            let ui = UiStore::new(
+                make_active_thread_store("thr-only"),
+                None,
+                prefs,
+                ThemeMode::Dark,
+                WindowChromeMode::Native,
+                1440.0,
+                900.0,
+                false,
+                None,
+                false,
+                false,
+            );
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-only".to_owned(),
+                generation: 1,
+            });
+            let mut driver = PumpDriver::new();
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::ThreadArchived {
+                        root_thread_id: "thr-only".to_owned(),
+                        archived_thread_ids: vec!["thr-only".to_owned()],
+                        archived_threads: Vec::new(),
+                        native_archive_synced_count: 1,
+                    },
+                })],
+                0,
+            );
+            assert_eq!(ui.session_tabs.borrow().active_tab, None);
+            assert_eq!(current_ui_preferences().session_tab_active, None);
+            assert_eq!(ui.model.borrow().active_thread_id, None);
+            assert!(matches!(
+                &*ui.latest_selection.borrow(),
+                Some(LatestSelectionTarget::NewThread { host_id: None, .. })
+            ));
+            let _ =
+                driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 2 }], 5);
+            let snap_out = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 10,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                })],
+                10,
+            );
+            assert_eq!(driver.recovery.stage, RecoveryStage::Idle);
+            assert!(snap_out.recovery_commands.is_empty());
+            let restarted = UiStore::new(
+                WorkbenchStore::empty_for_persistence(),
+                None,
+                current_ui_preferences(),
+                ThemeMode::Dark,
+                WindowChromeMode::Native,
+                1440.0,
+                900.0,
+                false,
+                None,
+                false,
+                false,
+            );
+            assert_eq!(restarted.session_tabs.borrow().active_tab, None);
+
+            // (b) PairedPeerRemoved converges cleanly away from removed host
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui_rm = make_test_ui_store(make_active_thread_store("thr-keep"));
+            assert!(ui_rm.open_and_activate_session_tab("local:thr-keep".to_owned()));
+            let mut drv_rm = PumpDriver::new();
+            let _ = drv_rm.process_frames(
+                &ui_rm,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-rm".to_owned(),
+                        thread: make_remote_summary("peer-rm", "sw-rm", "r-1"),
+                        snapshot: make_remote_snapshot("r-1", "m-1"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 55,
+                    },
+                })],
+                0,
+            );
+            *ui_rm.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: Some("peer-rm".to_owned()),
+                shared_workspace_id: Some("sw-rm".to_owned()),
+                thread_id: "r-1".to_owned(),
+                generation: 2,
+            });
+            let _ = drv_rm.process_frames(
+                &ui_rm,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::PairedPeerRemoved {
+                        host_id: "peer-rm".to_owned(),
+                        peers: Vec::new(),
+                    },
+                })],
+                5,
+            );
+            assert!(ui_rm.model.borrow().active_remote_thread.is_none());
+            assert_eq!(
+                ui_rm.model.borrow().active_thread_id.as_deref(),
+                Some("thr-keep")
+            );
+            assert_eq!(
+                ui_rm.session_tabs.borrow().active_tab.as_deref(),
+                Some("local:thr-keep")
+            );
+            assert!(matches!(
+                &*ui_rm.latest_selection.borrow(),
+                Some(LatestSelectionTarget::Thread {
+                    host_id: None,
+                    thread_id,
+                    ..
+                }) if thread_id == "thr-keep"
+            ));
+
+            // (c) Unhydrated off-page local successor tab converges and sends 1 SelectThread!
+            let mut prefs_off = UiPreferences::default();
+            prefs_off.open_session_tab("local:thr-a".to_owned(), None);
+            prefs_off.open_session_tab("local:thr-offpage".to_owned(), None);
+            prefs_off.set_session_tab_active(Some("local:thr-a".to_owned()));
+            update_ui_preferences(|p| *p = prefs_off.clone());
+            let ui_off = UiStore::new(
+                make_active_thread_store("thr-a"),
+                None,
+                prefs_off,
+                ThemeMode::Dark,
+                WindowChromeMode::Native,
+                1440.0,
+                900.0,
+                false,
+                None,
+                false,
+                false,
+            );
+            let mut drv_off = PumpDriver::new();
+            let off_out = drv_off.process_frames(
+                &ui_off,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::ThreadArchived {
+                        root_thread_id: "thr-a".to_owned(),
+                        archived_thread_ids: vec!["thr-a".to_owned()],
+                        archived_threads: Vec::new(),
+                        native_archive_synced_count: 1,
+                    },
+                })],
+                0,
+            );
+            assert_eq!(
+                ui_off.session_tabs.borrow().active_tab.as_deref(),
+                Some("local:thr-offpage")
+            );
+            assert_eq!(
+                ui_off.model.borrow().active_thread_id.as_deref(),
+                Some("thr-offpage")
+            );
+            assert!(matches!(
+                &*ui_off.latest_selection.borrow(),
+                Some(LatestSelectionTarget::Thread {
+                    host_id: None,
+                    thread_id,
+                    ..
+                }) if thread_id == "thr-offpage"
+            ));
+            assert_eq!(
+                off_out
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(c, UiCommand::SelectThread { thread_id, .. } if thread_id == "thr-offpage"))
+                    .count(),
+                1
+            );
+        }
+
+        // 7. P2-06: `shutdown_closing == true` blocks `UiIntent::Custom` before custom handlers!
+        {
+            let ui = make_test_ui_store(WorkbenchStore::empty_state());
+            let hits = Rc::new(Cell::new(0usize));
+            let h_c = Rc::clone(&hits);
+            ui.intent_handlers.register("p2_06_probe", move |_, _| {
+                h_c.set(h_c.get() + 1);
+                true
+            });
+            *ui.shutdown_closing.borrow_mut() = true;
+            handle_intent(
+                &ui,
+                UiIntent::Custom {
+                    domain: "composer",
+                    action: "edit".to_owned(),
+                    payload: None,
+                },
+            );
+            assert_eq!(
+                hits.get(),
+                0,
+                "UiIntent::Custom must be blocked once shutdown_closing is true"
+            );
         }
 
         owner.dispose();

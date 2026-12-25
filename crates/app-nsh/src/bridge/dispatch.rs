@@ -148,7 +148,7 @@ pub(crate) fn dispatch_tracked_read_command(
     read_track: ReadTrackMeta,
 ) -> Result<SendDisposition, CommandSendError> {
     if !has_live_command_transport(ui) {
-        on_read_track_accepted(ui, &read_track);
+        let _ = on_read_track_released(ui, &read_track, Some("后台核心命令通道不可用"), false);
         return Err(CommandSendError::Disconnected);
     }
     dispatch_tracked_read_command_with(ui, cmd, read_track, |c| try_send_to_transport(ui, c))
@@ -1758,11 +1758,13 @@ fn is_blocked_during_shutdown(intent: &UiIntent) -> bool {
 
 /// Central intent handler owned by `205` — the sole write entry point for all 11 Stage 2 features.
 pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
-    if matches!(intent, UiIntent::Custom { .. }) {
-        let _ = ui.intent_handlers.dispatch(ui, &intent);
+    if *ui.shutdown_closing.borrow()
+        && (matches!(intent, UiIntent::Custom { .. }) || is_blocked_during_shutdown(&intent))
+    {
         return;
     }
-    if *ui.shutdown_closing.borrow() && is_blocked_during_shutdown(&intent) {
+    if matches!(intent, UiIntent::Custom { .. }) {
+        let _ = ui.intent_handlers.dispatch(ui, &intent);
         return;
     }
 
@@ -2713,24 +2715,26 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
         .as_deref()
         .map(str::trim)
         .is_none_or(str::is_empty);
-    let pending_create = if is_first_create {
+    let (pending_create, pending_new_selection) = if is_first_create {
         let origin = if payload.remote_host_id.is_some() {
             PendingCreateOrigin::Remote
         } else {
             PendingCreateOrigin::Local
         };
-        let selection_gen = {
+        let (selection_gen, new_sel_candidate) = {
             let current = ui.latest_selection.borrow().clone();
             match current {
-                Some(LatestSelectionTarget::NewThread { generation, .. }) => generation,
+                Some(LatestSelectionTarget::NewThread { generation, .. }) => (generation, None),
                 _ => {
                     let next_gen = ui.next_request_generation();
-                    *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::NewThread {
-                        generation: next_gen,
-                        host_id: payload.remote_host_id.clone(),
-                        shared_workspace_id: payload.remote_shared_workspace_id.clone(),
-                    });
-                    next_gen
+                    (
+                        next_gen,
+                        Some(LatestSelectionTarget::NewThread {
+                            generation: next_gen,
+                            host_id: payload.remote_host_id.clone(),
+                            shared_workspace_id: payload.remote_shared_workspace_id.clone(),
+                        }),
+                    )
                 }
             }
         };
@@ -2770,22 +2774,25 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
         let origin_draft_key = payload
             .submit_source
             .effective_draft_key(&payload.draft_key);
-        Some(PendingThreadCreate {
-            origin,
-            lifecycle: PendingCreateLifecycle::QueuedUnaccepted { command_id },
-            selection_gen,
-            host_id,
-            shared_workspace_id,
-            workspace_id: payload.workspace_id.clone(),
-            draft_key: payload.draft_key.clone(),
-            origin_draft_key,
-            draft_version: payload.draft_version,
-            is_queued_submit: payload.submit_source.is_queued(),
-            created_at: Instant::now(),
-            preexisting_remote_thread_ids,
-        })
+        (
+            Some(PendingThreadCreate {
+                origin,
+                lifecycle: PendingCreateLifecycle::QueuedUnaccepted { command_id },
+                selection_gen,
+                host_id,
+                shared_workspace_id,
+                workspace_id: payload.workspace_id.clone(),
+                draft_key: payload.draft_key.clone(),
+                origin_draft_key,
+                draft_version: payload.draft_version,
+                is_queued_submit: payload.submit_source.is_queued(),
+                created_at: Instant::now(),
+                preexisting_remote_thread_ids,
+            }),
+            new_sel_candidate,
+        )
     } else {
-        None
+        (None, None)
     };
 
     // P2-09 / R2-03: only release accepted creations whose reply wait exceeded 15 s; queued
@@ -2820,6 +2827,11 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
     match build_submit_command(payload) {
         Ok(cmd) => {
             ui.transient.borrow_mut().last_submit_rejection = None;
+            // P2-02: only commit `latest_selection = NewThread` AFTER single-slot validation AND
+            // `build_submit_command` succeed so rejected/invalid submits never taint selection!
+            if let Some(new_sel) = pending_new_selection {
+                *ui.latest_selection.borrow_mut() = Some(new_sel);
+            }
             let pending_create_id = pending_create.as_ref().map(|p| p.command_id());
             if let Some(pending) = pending_create {
                 *ui.pending_thread_create.borrow_mut() = Some(pending);

@@ -144,14 +144,11 @@ impl GhostPresentTracker {
         self.pending_by_owner.clear();
         self.presented_by_owner.clear();
         self.invalidation_generation = self.invalidation_generation.saturating_add(1);
-        self.frame_floor = self
-            .frame_floor
-            .max(self.last_confirmed_frame_id)
-            .saturating_add(1);
+        self.frame_floor = self.frame_floor.max(self.last_confirmed_frame_id);
     }
 
     /// Updates the expected workbench window ID, invalidating both pending and presented state
-    /// and advancing the frame lower bound if changed (`Prep-E`).
+    /// and syncing the frame lower bound only when the window ID actually changes (`Prep-E`, `P2-04`).
     pub fn set_expected_window_id(&mut self, window_id: impl Into<String>) {
         let next = window_id.into();
         if self.expected_window_id != next {
@@ -161,20 +158,32 @@ impl GhostPresentTracker {
     }
 
     /// Updates window focus/active state; losing focus immediately invalidates BOTH pending and
-    /// presented keys and advances the monotonic frame lower bound (`Prep-E`).
+    /// presented keys idempotently without drifting `frame_floor` on repeated blur calls (`Prep-E`, `P2-04`).
     pub fn set_window_active(&mut self, active: bool) {
+        let was_active = self.window_active;
         self.window_active = active;
         if !active {
-            self.invalidate_pending_and_presented();
+            if was_active {
+                self.invalidate_pending_and_presented();
+            } else {
+                self.pending_by_owner.clear();
+                self.presented_by_owner.clear();
+            }
         }
     }
 
     /// Updates occlusion/minimized state; occluded windows invalidate BOTH pending and presented
-    /// keys and advance the monotonic frame lower bound (`Prep-E`).
+    /// keys idempotently without drifting `frame_floor` on repeated calls (`Prep-E`, `P2-04`).
     pub fn set_window_occluded(&mut self, occluded: bool) {
+        let was_occluded = self.window_occluded;
         self.window_occluded = occluded;
         if occluded {
-            self.invalidate_pending_and_presented();
+            if !was_occluded {
+                self.invalidate_pending_and_presented();
+            } else {
+                self.pending_by_owner.clear();
+                self.presented_by_owner.clear();
+            }
         }
     }
 
