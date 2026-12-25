@@ -200,6 +200,9 @@ pub(crate) fn consume_import_terminal_failure(ui: &UiStore, state: &CommandsFeat
         imp.importing
             && fail_seq > imp.last_consumed_terminal_failure_seq
             && imp
+                .active_import_batch_seq
+                .is_none_or(|seq| fail_seq == seq)
+            && imp
                 .import_origin_target
                 .as_ref()
                 .is_none_or(|origin| fail_seq == origin.batch_seq)
@@ -235,6 +238,7 @@ pub(crate) fn consume_import_uncertain_outcome(
         let imp = state.import_sessions.borrow();
         imp.importing
             && seq > imp.last_consumed_uncertain_outcome_seq
+            && imp.active_import_batch_seq.is_none_or(|s| seq == s)
             && imp
                 .import_origin_target
                 .as_ref()
@@ -249,6 +253,7 @@ pub(crate) fn consume_import_uncertain_outcome(
         let mut imp = state.import_sessions.borrow_mut();
         imp.last_consumed_uncertain_outcome_seq = seq;
         imp.importing = false;
+        imp.active_import_batch_seq = None;
         imp.import_origin_thread_id = None;
         imp.import_origin_target = None;
         imp.error_message = Some(reason.clone());
@@ -449,6 +454,17 @@ pub fn sync_overlay_transitions(cx: &FeatureCtx, state: &CommandsFeatureState) {
         sync_overlay_composing_flag(&cx.store, state);
     }
 
+    // H08: if the Core event channel closes while a local session scan is in flight, clear
+    // `scanning` immediately and surface an explicit interruption notice.
+    if *cx.store.event_channel_closed.borrow() && state.import_sessions.borrow().scanning {
+        {
+            let mut imp = state.import_sessions.borrow_mut();
+            imp.scanning = false;
+            imp.error_message = Some("事件通道已关闭，本地会话扫描已中断".to_owned());
+        }
+        state.bump_ui();
+    }
+
     // Reconcile disconnect / backpressure terminal import failure & uncertain-outcome unlock
     // so modal never stays locked (`P1-13`, `B04`, `B05`).
     if overlays.import_sessions_open || state.import_sessions.borrow().importing {
@@ -509,97 +525,171 @@ pub fn install(cx: &FeatureCtx) {
                 let attribution = ui
                     .transient
                     .borrow_mut()
-                    .last_import_outcome_attribution
-                    .take();
+                    .import_outcome_attributions
+                    .pop_front();
+                let (modal_importing, modal_batch_seq) = {
+                    let imp = state.import_sessions.borrow();
+                    (imp.importing, imp.active_import_batch_seq)
+                };
+                let modal_batch_is_queued_unaccepted = modal_importing
+                    && modal_batch_seq.is_some_and(|s| ui.is_import_batch_queued_unaccepted(s));
+                let apply_non_settling_late = || {
+                    state
+                        .import_sessions
+                        .borrow_mut()
+                        .apply_late_import_outcome_non_settling(outcome);
+                    let (tone, notice) =
+                        import_modal::format_import_outcome_toast_with_tone(outcome);
+                    show_local_toast(
+                        ui,
+                        tone,
+                        format!("前序导入批次已在后台完成（{notice}），当前批次仍在导入中"),
+                    );
+                    state.bump_ui();
+                };
                 match attribution {
                     Some(ImportOutcomeAttribution::LateUncertainBatch { .. }) => {
-                        // E07: late completion from an earlier `OutcomeUncertain` batch `A` while
-                        // newer active batch `B` is still importing — update summaries & already-
-                        // imported flags ONLY; NEVER clear `B`'s `importing`, NEVER take `B`'s
-                        // `import_origin_target`, NEVER close the modal, and NEVER jump focus!
-                        state
-                            .import_sessions
-                            .borrow_mut()
-                            .apply_late_import_outcome_non_settling(outcome);
-                        let (tone, notice) =
-                            import_modal::format_import_outcome_toast_with_tone(outcome);
-                        show_local_toast(
-                            ui,
-                            tone,
-                            format!("前序导入批次已在后台完成（{notice}），当前批次仍在导入中"),
-                        );
-                        state.bump_ui();
+                        // E07 + G06: late completion from an earlier `OutcomeUncertain` batch `A`
+                        // while newer active or queued-unaccepted batch `B` is locked — update
+                        // summaries & already-imported flags ONLY; NEVER touch `B`!
+                        apply_non_settling_late();
                     }
-                    Some(ImportOutcomeAttribution::AmbiguousWithActiveBatch { .. }) => {
-                        // E07: attribution between old `A` and active `B` was indeterminate — update
-                        // summaries & unlock modal safely for exit/rescan WITHOUT auto-closing or
-                        // auto-jumping focus and with 0 write replay!
-                        {
-                            let mut imp = state.import_sessions.borrow_mut();
-                            imp.apply_late_import_outcome_non_settling(outcome);
-                            imp.importing = false;
-                            imp.import_origin_thread_id = None;
-                            imp.import_origin_target = None;
-                            imp.error_message = Some(
-                                "收到无法区分批次归属的导入回执，已更新列表并解锁弹窗；请核对后退出或重扫"
-                                    .to_owned(),
-                            );
-                        }
-                        show_local_toast(
-                            ui,
-                            ToastTone::Warning,
-                            "收到待核对的导入回执，已安全解锁弹窗并保留当前焦点",
-                        );
-                        state.bump_ui();
-                    }
-                    Some(ImportOutcomeAttribution::ActiveBatch { .. })
-                    | Some(ImportOutcomeAttribution::Unattributed)
-                    | None => {
-                        let first_imported_tid =
-                            outcome.imported_threads.first().map(|t| t.id.clone());
-                        let (was_importing, origin_target, origin_tid) = {
-                            let mut imp = state.import_sessions.borrow_mut();
-                            (
-                                imp.importing,
-                                imp.import_origin_target.take(),
-                                imp.import_origin_thread_id.take(),
-                            )
-                        };
-                        // C07: if the modal was already unlocked via `OutcomeUncertain` (`!was_importing`),
-                        // a late `LocalSessionsImported` updates summaries idempotently WITHOUT auto-closing
-                        // or auto-jumping focus.
-                        let user_stayed_on_origin = if !was_importing {
-                            false
+                    Some(ImportOutcomeAttribution::AmbiguousWithActiveBatch {
+                        active_seq, ..
+                    }) => {
+                        let matches_modal = modal_importing
+                            && !modal_batch_is_queued_unaccepted
+                            && modal_batch_seq.is_none_or(|s| s == active_seq);
+                        if !matches_modal {
+                            apply_non_settling_late();
                         } else {
-                            let model = ui.model.borrow();
-                            if let Some(origin) = origin_target {
-                                origin.matches_current(&model)
-                            } else {
-                                model.active_remote_thread.is_none()
-                                    && model.active_thread_id == origin_tid
+                            // E07: attribution between old `A` and active `B` was indeterminate —
+                            // update summaries & unlock modal safely for exit/rescan WITHOUT
+                            // auto-closing or auto-jumping focus and with 0 write replay!
+                            {
+                                let mut imp = state.import_sessions.borrow_mut();
+                                imp.apply_late_import_outcome_non_settling(outcome);
+                                imp.importing = false;
+                                imp.active_import_batch_seq = None;
+                                imp.import_origin_thread_id = None;
+                                imp.import_origin_target = None;
+                                imp.error_message = Some(
+                                    "收到无法区分批次归属的导入回执，已更新列表并解锁弹窗；请核对后退出或重扫"
+                                        .to_owned(),
+                                );
                             }
-                        };
-                        state
-                            .import_sessions
-                            .borrow_mut()
-                            .apply_import_outcome(outcome);
-                        let (tone, notice) =
-                            import_modal::format_import_outcome_toast_with_tone(outcome);
-                        show_local_toast(ui, tone, notice);
-                        state.bump_ui();
+                            show_local_toast(
+                                ui,
+                                ToastTone::Warning,
+                                "收到待核对的导入回执，已安全解锁弹窗并保留当前焦点",
+                            );
+                            state.bump_ui();
+                        }
+                    }
+                    Some(ImportOutcomeAttribution::ActiveBatch { seq }) => {
+                        // G05 + G06: ONLY settle when the modal is actively locked on THIS exact
+                        // Core-accepted `batch_seq` (never let another batch or a late event steal
+                        // focus or settle a queued-unaccepted batch!).
+                        let matches_modal = modal_importing
+                            && modal_batch_seq == Some(seq)
+                            && !ui.is_import_batch_queued_unaccepted(seq);
+                        if !matches_modal {
+                            apply_non_settling_late();
+                        } else {
+                            let first_imported_tid =
+                                outcome.imported_threads.first().map(|t| t.id.clone());
+                            let (origin_target, origin_tid) = {
+                                let mut imp = state.import_sessions.borrow_mut();
+                                (
+                                    imp.import_origin_target.take(),
+                                    imp.import_origin_thread_id.take(),
+                                )
+                            };
+                            let user_stayed_on_origin = {
+                                let model = ui.model.borrow();
+                                if let Some(origin) = origin_target {
+                                    origin.matches_current(&model)
+                                } else {
+                                    model.active_remote_thread.is_none()
+                                        && model.active_thread_id == origin_tid
+                                }
+                            };
+                            state
+                                .import_sessions
+                                .borrow_mut()
+                                .apply_import_outcome(outcome);
+                            let (tone, notice) =
+                                import_modal::format_import_outcome_toast_with_tone(outcome);
+                            show_local_toast(ui, tone, notice);
+                            state.bump_ui();
 
-                        if outcome.failed_count == 0
-                            && outcome.imported_count > 0
-                            && user_stayed_on_origin
-                        {
-                            (emit_obs)(UiIntent::CloseImportModal);
-                            if let Some(tid) = first_imported_tid {
-                                (emit_obs)(UiIntent::SelectThread {
-                                    host_id: None,
-                                    shared_workspace_id: None,
-                                    thread_id: tid,
-                                    target_seq: None,
-                                });
+                            if outcome.failed_count == 0
+                                && outcome.imported_count > 0
+                                && user_stayed_on_origin
+                            {
+                                (emit_obs)(UiIntent::CloseImportModal);
+                                if let Some(tid) = first_imported_tid {
+                                    (emit_obs)(UiIntent::SelectThread {
+                                        host_id: None,
+                                        shared_workspace_id: None,
+                                        thread_id: tid,
+                                        target_seq: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Some(ImportOutcomeAttribution::Unattributed) | None => {
+                        // G06: an unattributed outcome MUST NEVER settle a queued-unaccepted batch!
+                        if modal_batch_is_queued_unaccepted {
+                            apply_non_settling_late();
+                        } else {
+                            let first_imported_tid =
+                                outcome.imported_threads.first().map(|t| t.id.clone());
+                            let (was_importing, origin_target, origin_tid) = {
+                                let mut imp = state.import_sessions.borrow_mut();
+                                (
+                                    imp.importing,
+                                    imp.import_origin_target.take(),
+                                    imp.import_origin_thread_id.take(),
+                                )
+                            };
+                            // C07: if the modal was already unlocked via `OutcomeUncertain`
+                            // (`!was_importing`), a late `LocalSessionsImported` updates summaries
+                            // idempotently WITHOUT auto-closing or auto-jumping focus.
+                            let user_stayed_on_origin = if !was_importing {
+                                false
+                            } else {
+                                let model = ui.model.borrow();
+                                if let Some(origin) = origin_target {
+                                    origin.matches_current(&model)
+                                } else {
+                                    model.active_remote_thread.is_none()
+                                        && model.active_thread_id == origin_tid
+                                }
+                            };
+                            state
+                                .import_sessions
+                                .borrow_mut()
+                                .apply_import_outcome(outcome);
+                            let (tone, notice) =
+                                import_modal::format_import_outcome_toast_with_tone(outcome);
+                            show_local_toast(ui, tone, notice);
+                            state.bump_ui();
+
+                            if outcome.failed_count == 0
+                                && outcome.imported_count > 0
+                                && user_stayed_on_origin
+                            {
+                                (emit_obs)(UiIntent::CloseImportModal);
+                                if let Some(tid) = first_imported_tid {
+                                    (emit_obs)(UiIntent::SelectThread {
+                                        host_id: None,
+                                        shared_workspace_id: None,
+                                        thread_id: tid,
+                                        target_seq: None,
+                                    });
+                                }
                             }
                         }
                     }
@@ -617,22 +707,62 @@ pub fn install(cx: &FeatureCtx) {
                     let err_attr = ui
                         .transient
                         .borrow_mut()
-                        .last_import_error_attribution
-                        .take();
-                    if matches!(
-                        err_attr,
-                        Some(ImportOutcomeAttribution::AmbiguousWithActiveBatch { .. })
-                    ) {
-                        state.import_sessions.borrow_mut().fail_import_batch(format!(
-                            "前序或当前导入返回错误（{message}），当前批次结果待核对，弹窗已解锁可安全退出或重扫核对"
-                        ));
-                    } else {
-                        state
-                            .import_sessions
-                            .borrow_mut()
-                            .fail_import_batch(format!("导入本地会话失败：{message}"));
+                        .import_error_attributions
+                        .pop_front();
+                    let (modal_importing, modal_batch_seq) = {
+                        let imp = state.import_sessions.borrow();
+                        (imp.importing, imp.active_import_batch_seq)
+                    };
+                    let modal_batch_is_queued_unaccepted = modal_importing
+                        && modal_batch_seq
+                            .is_some_and(|s| ui.is_import_batch_queued_unaccepted(s));
+                    match err_attr {
+                        Some(ImportOutcomeAttribution::LateUncertainBatch { .. }) => {
+                            // G06: late error from an earlier uncertain batch MUST NOT fail or
+                            // unlock a queued-unaccepted or newer active batch!
+                            show_local_toast(
+                                ui,
+                                ToastTone::Warning,
+                                format!("前序导入批次在后台失败：{message}"),
+                            );
+                            state.bump_ui();
+                        }
+                        Some(ImportOutcomeAttribution::AmbiguousWithActiveBatch {
+                            active_seq,
+                            ..
+                        }) => {
+                            let matches_modal = modal_importing
+                                && !modal_batch_is_queued_unaccepted
+                                && modal_batch_seq.is_none_or(|s| s == active_seq);
+                            if matches_modal {
+                                state.import_sessions.borrow_mut().fail_import_batch(format!(
+                                    "前序或当前导入返回错误（{message}），当前批次结果待核对，弹窗已解锁可安全退出或重扫核对"
+                                ));
+                                state.bump_ui();
+                            }
+                        }
+                        Some(ImportOutcomeAttribution::ActiveBatch { seq }) => {
+                            let matches_modal = modal_importing
+                                && modal_batch_seq == Some(seq)
+                                && !ui.is_import_batch_queued_unaccepted(seq);
+                            if matches_modal {
+                                state
+                                    .import_sessions
+                                    .borrow_mut()
+                                    .fail_import_batch(format!("导入本地会话失败：{message}"));
+                                state.bump_ui();
+                            }
+                        }
+                        Some(ImportOutcomeAttribution::Unattributed) | None => {
+                            if !modal_batch_is_queued_unaccepted {
+                                state
+                                    .import_sessions
+                                    .borrow_mut()
+                                    .fail_import_batch(format!("导入本地会话失败：{message}"));
+                                state.bump_ui();
+                            }
+                        }
                     }
-                    state.bump_ui();
                 } else if op.starts_with("SearchThreads") && ui.overlays.borrow().palette_open {
                     let _ = try_consume_palette_search_error(ui, &state);
                 }

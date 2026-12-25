@@ -319,6 +319,15 @@ pub struct RecoveryCoordinator {
     /// Expected local thread IDs requested during `RecoveryStage::AwaitingPinnedHydration` so
     /// unrelated delegated child thread summaries arriving mid-recovery never end the stage (`E04`).
     expected_recovery_hydrate_ids: BTreeSet<String>,
+    /// True after `AwaitingPinnedHydration` has emitted its single bounded refetch for remaining
+    /// uncovered target IDs following a partial `PinnedThreadsHydrated` summary (`G03`).
+    recovery_hydrate_partial_refetched: bool,
+    /// Set by `classify_incoming_event_with_context` when the accepted `PinnedThreadsHydrated`
+    /// frame only partially covered `expected_recovery_hydrate_ids` (`G03`).
+    last_recovery_hydrate_partial: bool,
+    /// Remaining expected recovery thread IDs confirmed absent/archived by the completing
+    /// `AwaitingPinnedHydration` frame (`G03`).
+    last_recovery_hydrate_absent_ids: Vec<String>,
     /// Timestamp when the active recovery cycle began (`R2-P2-04`).
     recovery_started_at: Option<Instant>,
     /// Start timestamp of the most recently completed recovery cycle (`R2-P2-04`).
@@ -356,6 +365,9 @@ impl Default for RecoveryCoordinator {
             last_accepted_hydrate_reconcile_ticket: None,
             last_matched_hydrate_permit: None,
             expected_recovery_hydrate_ids: BTreeSet::new(),
+            recovery_hydrate_partial_refetched: false,
+            last_recovery_hydrate_partial: false,
+            last_recovery_hydrate_absent_ids: Vec::new(),
             recovery_started_at: None,
             last_finished_recovery_started_at: None,
         }
@@ -587,6 +599,18 @@ impl RecoveryCoordinator {
         for id in ids {
             self.expected_recovery_hydrate_ids.insert(id.clone());
         }
+    }
+
+    /// Returns `true` when the most recently accepted `AwaitingPinnedHydration` frame only
+    /// partially covered `expected_recovery_hydrate_ids` (`G03`).
+    pub fn is_last_recovery_hydrate_partial(&self) -> bool {
+        self.last_recovery_hydrate_partial
+    }
+
+    /// Consumes the remaining expected recovery thread IDs confirmed absent/archived by the
+    /// completing `AwaitingPinnedHydration` frame (`G03`).
+    pub fn take_last_recovery_hydrate_absent_ids(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.last_recovery_hydrate_absent_ids)
     }
 
     /// Clears all pending solicited `Idle` hydration permits (e.g. on `Lagged` or disconnect, `C04`, `E04`).
@@ -934,6 +958,8 @@ impl RecoveryCoordinator {
                 let RecoveryStage::AwaitingPinnedHydration { generation, .. } = self.stage else {
                     return RecoveryEventDisposition::DropStale;
                 };
+                self.last_recovery_hydrate_partial = false;
+                self.last_recovery_hydrate_absent_ids.clear();
                 // E04: during `AwaitingPinnedHydration`, ignore unrelated unsolicited delegated
                 // child summaries whose thread IDs have ZERO intersection with the requested
                 // recovery hydration set (never prematurely advance or drain stale counters!).
@@ -976,6 +1002,31 @@ impl RecoveryCoordinator {
                         }
                     }
                     return RecoveryEventDisposition::DropStale;
+                }
+                // G03: progressively subtract actually covered thread IDs; if uncovered targets
+                // remain on a non-empty reply, perform at most 1 bounded refetch instead of
+                // prematurely completing `AwaitingPinnedHydration` and dropping target `B`.
+                if !self.expected_recovery_hydrate_ids.is_empty() {
+                    if threads.is_empty() {
+                        self.last_recovery_hydrate_absent_ids =
+                            self.expected_recovery_hydrate_ids.iter().cloned().collect();
+                        self.expected_recovery_hydrate_ids.clear();
+                        self.last_recovery_hydrate_partial = false;
+                    } else {
+                        for t in threads {
+                            self.expected_recovery_hydrate_ids.remove(&t.id);
+                        }
+                        if !self.expected_recovery_hydrate_ids.is_empty() {
+                            if !self.recovery_hydrate_partial_refetched {
+                                self.last_recovery_hydrate_partial = true;
+                            } else {
+                                self.last_recovery_hydrate_absent_ids =
+                                    self.expected_recovery_hydrate_ids.iter().cloned().collect();
+                                self.expected_recovery_hydrate_ids.clear();
+                                self.last_recovery_hydrate_partial = false;
+                            }
+                        }
+                    }
                 }
                 RecoveryEventDisposition::Accept
             }
@@ -1228,6 +1279,10 @@ impl RecoveryCoordinator {
         self.idle_extra_local_reload_to_drain = None;
         self.block_unsolicited_idle_remote_reload = None;
         self.clear_solicited_idle_hydrate_tickets();
+        self.expected_recovery_hydrate_ids.clear();
+        self.recovery_hydrate_partial_refetched = false;
+        self.last_recovery_hydrate_partial = false;
+        self.last_recovery_hydrate_absent_ids.clear();
         self.recovery_started_at = Some(now);
         self.stage_deadline = Some(now + self.stage_timeout);
         self.stage = RecoveryStage::AwaitingInitialState {
@@ -1270,6 +1325,9 @@ impl RecoveryCoordinator {
         // Remote `stale_remote_to_drain` is NEVER cleared here because remote RPC is asynchronous!
         self.stale_local_to_drain.clear();
         let hydrate_ids = collect_local_hydration_ids(prefs);
+        self.recovery_hydrate_partial_refetched = false;
+        self.last_recovery_hydrate_partial = false;
+        self.last_recovery_hydrate_absent_ids.clear();
         if !hydrate_ids.is_empty() {
             self.expected_recovery_hydrate_ids = hydrate_ids.iter().cloned().collect();
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
@@ -1290,7 +1348,8 @@ impl RecoveryCoordinator {
     }
 
     /// Advances single-flight recovery once `CoreEvent::PinnedThreadsHydrated` arrives for the
-    /// active `generation`.
+    /// active `generation` (`G03`: emits 1 bounded refetch for remaining uncovered targets when
+    /// only a partial summary arrived instead of prematurely leaving `AwaitingPinnedHydration`).
     pub fn on_pinned_threads_hydrated(
         &mut self,
         expected_generation: u64,
@@ -1301,7 +1360,26 @@ impl RecoveryCoordinator {
         if generation != expected_generation || generation != self.generation {
             return None;
         }
+        if self.last_recovery_hydrate_partial {
+            self.last_recovery_hydrate_partial = false;
+            self.recovery_hydrate_partial_refetched = true;
+            self.stage_command_state = StageCommandState::PendingDispatch;
+            self.stage_deadline = Some(Instant::now() + self.stage_timeout);
+            let uncovered: Vec<String> =
+                self.expected_recovery_hydrate_ids.iter().cloned().collect();
+            if !uncovered.is_empty() {
+                return Some(RecoveryCommand {
+                    generation,
+                    target: RecoveryTarget::PinnedHydration,
+                    command: UiCommand::HydratePinnedThreads {
+                        thread_ids: uncovered,
+                    },
+                });
+            }
+        }
         self.expected_recovery_hydrate_ids.clear();
+        self.recovery_hydrate_partial_refetched = false;
+        self.last_recovery_hydrate_partial = false;
         self.stage_command_state = StageCommandState::PendingDispatch;
         self.confirm_refetch_count = 0;
         self.advance_to_active_thread_reload(generation)
@@ -1523,6 +1601,9 @@ impl RecoveryCoordinator {
         self.stale_local_to_drain.clear();
         self.stale_remote_to_drain.clear();
         self.expected_recovery_hydrate_ids.clear();
+        self.recovery_hydrate_partial_refetched = false;
+        self.last_recovery_hydrate_partial = false;
+        self.last_recovery_hydrate_absent_ids.clear();
     }
 }
 

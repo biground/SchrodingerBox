@@ -52,6 +52,13 @@ pub enum StreamFlushOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum EffectRequest {
     DispatchCommand(Box<UiCommand>),
+    DispatchRemoteDisambiguationConfirm {
+        host_id: String,
+        thread_id: String,
+        direction: PageDirection,
+        generation: u64,
+        command: Box<UiCommand>,
+    },
     DispatchTrackedRead {
         command: Box<UiCommand>,
         read_track: ReadTrackMeta,
@@ -186,6 +193,7 @@ pub fn reduce(
     ui.page_coordinator.borrow_mut().last_page_event_isolated = false;
     let observer_clone = (!ui.event_observers.is_empty()).then(|| event.clone());
     let mut emitted_transition: Option<ThreadTransitionRecord> = None;
+    let mut suppress_isolated_page_observer = false;
 
     match event {
         CoreEvent::InitialStateLoaded(snapshot) => {
@@ -333,21 +341,29 @@ pub fn reduce(
             dirty.active_thread_changed = true;
         }
         CoreEvent::PinnedThreadsHydrated { threads } => {
-            *ui.pending_initial_hydration.borrow_mut() = false;
+            let (pump_matched, is_partial_recovery, recovery_absent_ids) = {
+                let mut tr = ui.transient.borrow_mut();
+                (
+                    tr.current_frame_matched_hydrate_permit.take(),
+                    std::mem::take(&mut tr.current_frame_partial_recovery_hydrate),
+                    std::mem::take(&mut tr.current_frame_recovery_absent_ids),
+                )
+            };
+            // G03: keep `pending_initial_hydration == true` while only a partial recovery
+            // hydration summary arrived so uncovered tabs (e.g. target B) are NEVER pruned early!
+            if !is_partial_recovery {
+                *ui.pending_initial_hydration.borrow_mut() = false;
+            }
             let hydrated_ids: Vec<String> = threads.iter().map(|t| t.id.clone()).collect();
             let has_authoritative_store = {
                 let mut model = ui.model.borrow_mut();
                 model.apply_hydrated_pinned_threads(threads);
                 !model.threads.is_empty() || !model.archived_threads.is_empty()
             };
-            // C04 + C06 + E04: prefer the exact classifier-matched `(ticket, covered_ids)` from
-            // `PumpDriver`; fall back to target-scoped permit matching (direct `reduce()` tests)
-            // or post-`Lagged` hydration ticket. Unrelated threads NEVER consume permits!
-            let pump_matched = ui
-                .transient
-                .borrow_mut()
-                .current_frame_matched_hydrate_permit
-                .take();
+            // C04 + C06 + E04 + G03: prefer the exact classifier-matched `(ticket, covered_ids)`
+            // from `PumpDriver`; fall back to target-scoped permit matching (direct `reduce()`
+            // tests) or post-`Lagged` hydration ticket. During partial recovery hydration, ONLY
+            // borrow (never `.take()`) `pending_lag_hydrate_reconcile_ticket`!
             let (reconcile_ids, confirmed_ticket) = if let Some((ticket, covered)) = pump_matched {
                 ui.sync_consume_solicited_hydrate_permit(ticket, &covered);
                 (covered.into_iter().collect(), Some(ticket))
@@ -355,6 +371,9 @@ pub fn reduce(
                 ui.consume_matching_solicited_hydrate_permit(&hydrated_ids)
             {
                 (covered, Some(ticket))
+            } else if is_partial_recovery {
+                let lag_ticket = ui.transient.borrow().pending_lag_hydrate_reconcile_ticket;
+                (hydrated_ids.clone(), lag_ticket)
             } else {
                 let lag_ticket = ui
                     .transient
@@ -365,14 +384,21 @@ pub fn reduce(
             };
             let mut reconciled =
                 ui.reconcile_local_threads_interactions(&reconcile_ids, confirmed_ticket);
-            if hydrated_ids.is_empty() && confirmed_ticket.is_some() {
-                reconciled += ui.clear_absent_local_thread_interactions(&reconcile_ids);
+            if !is_partial_recovery && confirmed_ticket.is_some() {
+                if hydrated_ids.is_empty() {
+                    reconciled += ui.clear_absent_local_thread_interactions(&reconcile_ids);
+                }
+                if !recovery_absent_ids.is_empty() {
+                    reconciled += ui.clear_absent_local_thread_interactions(&recovery_absent_ids);
+                }
             }
             if reconciled > 0 {
                 dirty.workspace = true;
                 dirty.transient = true;
             }
-            let pruned_tabs: Option<Vec<String>> = {
+            let pruned_tabs: Option<Vec<String>> = if is_partial_recovery {
+                None
+            } else {
                 let model = ui.model.borrow();
                 let mut tabs = ui.session_tabs.borrow_mut();
                 let changed = tabs.reconcile_with_store(&model);
@@ -515,6 +541,7 @@ pub fn reduce(
                     });
                     ui.notify_recovery_target(Some(tid.clone()), None, None);
                     let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
+                    prune_remote_disambiguation_effects(effects, None, None, None);
                     for (req, sw_id) in drain_remote_pages_and_prune_backpressure(ui, None, true) {
                         effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
                             &req,
@@ -587,8 +614,9 @@ pub fn reduce(
                     dirty.workspace = true;
                     dirty.transient = true;
                 }
-                // C01: switching to an active local thread closes any remote view; drain all
-                // tracked remote pagination waits so retries on returning to the remote thread work.
+                // C01 + G01: switching to an active local thread closes any remote view; drain all
+                // tracked remote pagination waits and prune pending disambiguation confirms.
+                prune_remote_disambiguation_effects(effects, None, None, None);
                 for (req, sw_id) in drain_remote_pages_and_prune_backpressure(ui, None, true) {
                     effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
                         &req,
@@ -912,6 +940,8 @@ pub fn reduce(
                         }
                     }
                 } else {
+                    ui.page_coordinator.borrow_mut().last_page_event_isolated = true;
+                    suppress_isolated_page_observer = true;
                     effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
                         &req,
                         None,
@@ -926,6 +956,8 @@ pub fn reduce(
                     dirty.mark_thread_list_rebuild(Origin::Local, tid);
                     dirty.prompt_rail = true;
                 }
+            } else if !unsolicited_fallback {
+                suppress_isolated_page_observer = true;
             }
 
             let next_queued = if had_matched_req {
@@ -1108,6 +1140,8 @@ pub fn reduce(
                         }
                     }
                 } else {
+                    ui.page_coordinator.borrow_mut().last_page_event_isolated = true;
+                    suppress_isolated_page_observer = true;
                     effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
                         &req,
                         None,
@@ -1122,6 +1156,8 @@ pub fn reduce(
                     dirty.mark_thread_list_rebuild(Origin::Local, tid);
                     dirty.prompt_rail = true;
                 }
+            } else if !unsolicited_fallback {
+                suppress_isolated_page_observer = true;
             }
 
             let next_queued = if had_matched_req {
@@ -2120,6 +2156,7 @@ pub fn reduce(
             // remote views & stream scope!
             if !revoked_hosts.is_empty() {
                 ui.clear_remote_opens_for_hosts(&revoked_hosts);
+                prune_remote_disambiguation_effects(effects, None, None, Some(&revoked_hosts));
                 for (req, sw_id) in
                     drain_remote_pages_for_hosts_and_prune_backpressure(ui, &revoked_hosts, false)
                 {
@@ -2685,8 +2722,9 @@ pub fn reduce(
                                     }
                                 }
                             }
-                            // C01: fresh remote view snapshot replaces the active remote window;
-                            // drain all prior remote pagination waits so same-cursor retries work.
+                            // C01 + G01: fresh remote view snapshot replaces the active remote window;
+                            // drain all prior remote pagination waits and prune pending confirms.
+                            prune_remote_disambiguation_effects(effects, None, None, None);
                             for (req, sw_opt) in
                                 drain_remote_pages_and_prune_backpressure(ui, None, true)
                             {
@@ -3060,6 +3098,7 @@ pub fn reduce(
                     (decision, prune_bp, next_cmd)
                 };
                 if let Some((ph, pt, pdir, pcursor)) = prune_confirm_bp {
+                    prune_remote_disambiguation_effects(effects, Some(&ph), Some(&pt), None);
                     ui.pending_backpressure.borrow_mut().retain(|entry| {
                         !matches!(
                             &entry.command,
@@ -3103,6 +3142,10 @@ pub fn reduce(
                             "远端会话当前未处于活动视图，历史页未落地",
                         )));
                     }
+                } else {
+                    // G02: isolated opposite-direction or unadvancing late/duplicate remote page
+                    // reply must NOT reach raw event observers after same-batch reduction.
+                    suppress_isolated_page_observer = true;
                 }
                 if let Some(cmd) = next_remote_cmd {
                     effects.push(EffectRequest::DispatchCommand(Box::new(cmd)));
@@ -3112,7 +3155,9 @@ pub fn reduce(
         CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
             let _ = ui.consume_opened_remote_stream(&host_id, &thread_id);
             let _ = ui.consume_uncertain_opened_stream(&host_id, &thread_id);
-            // C01: always drain any tracked remote pagination waits for the closed view.
+            // C01 + G01: always drain any tracked remote pagination waits and prune pending
+            // disambiguation confirm effects for the closed view.
+            prune_remote_disambiguation_effects(effects, Some(&host_id), Some(&thread_id), None);
             for (req, sw_id) in
                 drain_remote_pages_for_target_and_prune_backpressure(ui, &host_id, &thread_id, true)
             {
@@ -3511,12 +3556,20 @@ pub fn reduce(
             dirty.transient = true;
         }
         CoreEvent::LocalSessionsImported(outcome) => {
-            // E07: classify whether this outcome belongs to the active batch `B`, an earlier
-            // `OutcomeUncertain` batch `A`, or is indeterminate before clearing `B`'s lock!
+            // E07 + G05 + G06 + G07: classify against Core-accepted batches, enqueue per-event
+            // FIFO attribution, and NEVER clear the receipt of a batch still queued unaccepted!
             let attribution = ui.classify_and_consume_imported_outcome(&outcome);
+            let receipt_seq = ui
+                .transient
+                .borrow()
+                .last_import_dispatch_receipt
+                .as_ref()
+                .map(|r| r.seq);
+            let receipt_is_queued_unaccepted =
+                receipt_seq.is_some_and(|seq| ui.is_import_batch_queued_unaccepted(seq));
             {
                 let mut tr = ui.transient.borrow_mut();
-                tr.last_import_outcome_attribution = Some(attribution.clone());
+                tr.push_import_outcome_attribution(attribution.clone());
                 tr.last_local_sessions_import = Some(LocalSessionsImportSummary {
                     imported_count: outcome.imported_count,
                     skipped_duplicate_count: outcome.skipped_duplicate_count,
@@ -3525,11 +3578,16 @@ pub fn reduce(
                 });
                 match attribution {
                     ImportOutcomeAttribution::LateUncertainBatch { .. } => {
-                        // Keep active batch B's `accepted_in_flight_import_seq` and receipt intact!
+                        // Keep active or queued-unaccepted batch B's receipt and lock intact!
+                    }
+                    ImportOutcomeAttribution::Unattributed if receipt_is_queued_unaccepted => {
+                        // G06: never clear a queued-unaccepted batch B's dispatch receipt!
                     }
                     ImportOutcomeAttribution::AmbiguousWithActiveBatch { .. } => {
                         tr.import_terminal_failure = None;
-                        tr.last_import_dispatch_receipt = None;
+                        if !receipt_is_queued_unaccepted {
+                            tr.last_import_dispatch_receipt = None;
+                        }
                         tr.accepted_in_flight_import_seq = None;
                         tr.import_lagged_while_in_flight = false;
                         tr.import_uncertain_outcome = None;
@@ -3796,17 +3854,36 @@ pub fn reduce(
                 dirty.composer = true;
                 dirty.transient = true;
             }
-            // P1-2 / B05 / E07: classify batchless `ImportLocalSessions` error against uncertain
-            // vs active batches before clearing in-flight tracking.
+            // P1-2 / B05 / E07 / G05 / G06 / G07: classify batchless `ImportLocalSessions` error
+            // against uncertain vs active batches, push FIFO attribution, and NEVER clear a
+            // queued-unaccepted batch's receipt or lock!
             if base_op == "ImportLocalSessions" {
                 let err_attr = ui.classify_and_consume_import_error();
+                let receipt_seq = ui
+                    .transient
+                    .borrow()
+                    .last_import_dispatch_receipt
+                    .as_ref()
+                    .map(|r| r.seq);
+                let receipt_is_queued_unaccepted =
+                    receipt_seq.is_some_and(|seq| ui.is_import_batch_queued_unaccepted(seq));
                 let mut tr = ui.transient.borrow_mut();
-                tr.last_import_error_attribution = Some(err_attr);
-                tr.import_terminal_failure = None;
-                tr.last_import_dispatch_receipt = None;
-                tr.accepted_in_flight_import_seq = None;
-                tr.import_lagged_while_in_flight = false;
-                tr.import_uncertain_outcome = None;
+                tr.push_import_error_attribution(err_attr.clone());
+                let preserve_queued =
+                    matches!(
+                        err_attr,
+                        ImportOutcomeAttribution::LateUncertainBatch { .. }
+                    ) || (matches!(err_attr, ImportOutcomeAttribution::Unattributed)
+                        && receipt_is_queued_unaccepted);
+                if !preserve_queued {
+                    tr.import_terminal_failure = None;
+                    if !receipt_is_queued_unaccepted {
+                        tr.last_import_dispatch_receipt = None;
+                    }
+                    tr.accepted_in_flight_import_seq = None;
+                    tr.import_lagged_while_in_flight = false;
+                    tr.import_uncertain_outcome = None;
+                }
                 dirty.overlay = true;
                 dirty.transient = true;
             }
@@ -3997,6 +4074,7 @@ pub fn reduce(
                     )));
                 } else {
                     ui.page_coordinator.borrow_mut().last_page_event_isolated = true;
+                    suppress_isolated_page_observer = true;
                     suppress_page_error_toast = true;
                 }
                 if let Some(next) = next_page {
@@ -4067,6 +4145,7 @@ pub fn reduce(
                     )));
                 } else {
                     ui.page_coordinator.borrow_mut().last_page_event_isolated = true;
+                    suppress_isolated_page_observer = true;
                     suppress_page_error_toast = true;
                 }
                 if let Some(next) = next_page {
@@ -4118,16 +4197,24 @@ pub fn reduce(
                                 let moved =
                                     coord.take_remote_in_flight(err_host, err_tid, p_req.direction);
                                 if let Some((m_req, m_sw)) = moved {
+                                    let confirm_dir = m_req.direction;
+                                    let confirm_gen = m_req.generation;
+                                    let confirm_cmd =
+                                        build_remote_page_command(&m_req, m_sw.clone());
                                     coord
                                         .remote_disambiguating_pending_gens
                                         .insert(disambig_key);
-                                    coord
-                                        .remote_pending_dispatch_pages
-                                        .push_back((m_req.clone(), m_sw.clone()));
+                                    coord.remote_pending_dispatch_pages.push_back((m_req, m_sw));
                                     coord.last_page_event_isolated = true;
                                     (
                                         None,
-                                        Some(build_remote_page_command(&m_req, m_sw)),
+                                        Some((
+                                            err_host.to_owned(),
+                                            err_tid.to_owned(),
+                                            confirm_dir,
+                                            confirm_gen,
+                                            confirm_cmd,
+                                        )),
                                         None,
                                         None,
                                         true,
@@ -4205,8 +4292,10 @@ pub fn reduce(
                     };
                     if isolated {
                         suppress_page_error_toast = true;
+                        suppress_isolated_page_observer = true;
                     }
                     if let Some((ph, pt, pdir, pcursor)) = prune_confirm_bp {
+                        prune_remote_disambiguation_effects(effects, Some(&ph), Some(&pt), None);
                         ui.pending_backpressure.borrow_mut().retain(|entry| {
                             !matches!(
                                 &entry.command,
@@ -4232,8 +4321,14 @@ pub fn reduce(
                             message.clone(),
                         )));
                     }
-                    if let Some(cmd) = disambig_cmd {
-                        effects.push(EffectRequest::DispatchCommand(Box::new(cmd)));
+                    if let Some((chost, ctid, cdir, cgen, cmd)) = disambig_cmd {
+                        effects.push(EffectRequest::DispatchRemoteDisambiguationConfirm {
+                            host_id: chost,
+                            thread_id: ctid,
+                            direction: cdir,
+                            generation: cgen,
+                            command: Box::new(cmd),
+                        });
                     }
                     if let Some(cmd) = next_remote_cmd {
                         effects.push(EffectRequest::DispatchCommand(Box::new(cmd)));
@@ -4258,12 +4353,39 @@ pub fn reduce(
         dirty.prompt_rail = true;
     }
 
-    if let Some(ev) = observer_clone {
+    if !suppress_isolated_page_observer && let Some(ev) = observer_clone {
         effects.push(EffectRequest::NotifyObservers {
             event: Box::new(ev),
             transition: emitted_transition,
         });
     }
+}
+
+/// Immediately prunes any not-yet-dispatched `DispatchRemoteDisambiguationConfirm` effects
+/// from the current batch's `effects` once the underlying disambiguating pending slot has been
+/// settled or drained (`G01`).
+fn prune_remote_disambiguation_effects(
+    effects: &mut Vec<EffectRequest>,
+    host_id: Option<&str>,
+    thread_id: Option<&str>,
+    hosts: Option<&[String]>,
+) {
+    effects.retain(|eff| match eff {
+        EffectRequest::DispatchRemoteDisambiguationConfirm {
+            host_id: h,
+            thread_id: t,
+            ..
+        } => {
+            if let Some(hs) = hosts {
+                !hs.iter().any(|target| target == h)
+            } else if let (Some(th), Some(tt)) = (host_id, thread_id) {
+                !(h == th && t == tt)
+            } else {
+                false
+            }
+        }
+        _ => true,
+    });
 }
 
 fn has_queued_read_backpressure(ui: &UiStore, meta: &ReadTrackMeta) -> bool {
@@ -4897,6 +5019,7 @@ fn reconcile_authoritative_paired_peers(
             dirty.workspace = true;
         }
         ui.clear_remote_opens_for_hosts(&invalid_hosts);
+        prune_remote_disambiguation_effects(effects, None, None, Some(&invalid_hosts));
         for (req, sw_id) in
             drain_remote_pages_for_hosts_and_prune_backpressure(ui, &invalid_hosts, false)
         {
@@ -5283,6 +5406,21 @@ pub fn apply_ui_effect_immediate(ui: &UiStore, effect: EffectRequest) {
         }
         EffectRequest::DispatchCommand(cmd) => {
             let _ = super::dispatch::dispatch_core_command(ui, *cmd);
+        }
+        EffectRequest::DispatchRemoteDisambiguationConfirm {
+            host_id,
+            thread_id,
+            direction,
+            generation,
+            command,
+        } => {
+            let still_pending = ui
+                .page_coordinator
+                .borrow()
+                .has_remote_disambiguating_pending(&host_id, &thread_id, direction, generation);
+            if still_pending {
+                let _ = super::dispatch::dispatch_core_command(ui, *command);
+            }
         }
         EffectRequest::DispatchTrackedRead {
             command,
