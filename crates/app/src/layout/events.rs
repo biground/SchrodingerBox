@@ -8,6 +8,7 @@ use workbench_core::model::{
 use workbench_core::peer::RemoteThreadViewUpdate;
 
 use crate::sidebar::PeerModalFeedback;
+use crate::window::{NotificationCandidate, NotificationCategory, NotificationJumpTarget};
 
 use super::{WorkbenchShell, extract_remote_error_host_id};
 
@@ -37,6 +38,7 @@ impl WorkbenchShell {
         if refresh_anchors && let Some(id) = self.store.active_thread_id.clone() {
             self.request_thread_prompt_anchors(&id);
         }
+        self.sync_todo_attention_badge(window, cx);
         if needs_notify {
             cx.notify();
         }
@@ -214,6 +216,10 @@ impl WorkbenchShell {
                 if !self.is_one_shot_automation {
                     self.ensure_slash_sources_loaded(cx);
                 }
+                self.seed_known_todo_notifications();
+                if let Some(target) = crate::take_pending_notification_jump(cx) {
+                    self.jump_to_notification_target(target, false, window, cx);
+                }
                 true
             }
             CoreEvent::PinnedThreadsHydrated { threads } => {
@@ -328,6 +334,8 @@ impl WorkbenchShell {
             }
             CoreEvent::ThreadTailPageLoaded { thread, tail_page } => {
                 let target_tid = thread.id.clone();
+                let target_ws_id = thread.workspace_id.clone();
+                let target_title = thread.title.clone();
                 let effective_phase = self
                     .store
                     .effective_delegation_phase(&target_tid, thread.delegation_phase);
@@ -378,6 +386,21 @@ impl WorkbenchShell {
                     self.record_turn_finished_for_unread(
                         crate::theme::local_thread_pref_key(&target_tid),
                         crate::theme::TurnOutcome::Failed,
+                        cx,
+                    );
+                    self.maybe_dispatch_native_notification(
+                        NotificationCandidate {
+                            dedup_key: format!("delegation_failed:local:{target_tid}"),
+                            category: NotificationCategory::TaskFailed,
+                            title: format!("任务异常 · {target_title}"),
+                            body: "子任务执行失败，点击直达会话查看详情".to_string(),
+                            target: NotificationJumpTarget::local(
+                                Some(target_ws_id),
+                                target_tid.clone(),
+                                None,
+                            ),
+                        },
+                        window,
                         cx,
                     );
                 }
@@ -770,6 +793,17 @@ impl WorkbenchShell {
                 item,
             } => {
                 let tid = updated_thread.id.clone();
+                let ws_id = updated_thread.workspace_id.clone();
+                let thread_title = updated_thread.title.clone();
+                let notify_meta = match &item.item {
+                    TranscriptItem::Interaction { card, .. } => {
+                        Some((card.id.clone(), card.kind(), card.summary.clone()))
+                    }
+                    _ => updated_thread
+                        .pending_interactions
+                        .last()
+                        .map(|p| (p.id.clone(), p.kind, p.summary.clone())),
+                };
                 let is_active = self.store.active_thread_id.as_deref() == Some(tid.as_str());
                 if let Some(res) = self.store.apply_interaction_requested(updated_thread, item)
                     && is_active
@@ -784,6 +818,27 @@ impl WorkbenchShell {
                     // R-005: dynamically provision & subscribe InputState for newly pushed question cards.
                     self.ensure_question_inputs_for_active_thread(window, cx);
                 }
+                if let Some((iid, kind, summary)) = notify_meta {
+                    let category = match kind {
+                        workbench_core::model::PendingInteractionKind::Approval => {
+                            NotificationCategory::PendingApproval
+                        }
+                        workbench_core::model::PendingInteractionKind::Question => {
+                            NotificationCategory::PendingQuestion
+                        }
+                    };
+                    self.maybe_dispatch_native_notification(
+                        NotificationCandidate {
+                            dedup_key: format!("interaction:local:{tid}:{iid}"),
+                            category,
+                            title: format!("{} · {thread_title}", category.title_prefix()),
+                            body: summary,
+                            target: NotificationJumpTarget::local(Some(ws_id), tid, Some(iid)),
+                        },
+                        window,
+                        cx,
+                    );
+                }
                 true
             }
             CoreEvent::InteractionResolved {
@@ -792,6 +847,8 @@ impl WorkbenchShell {
                 resolution,
             } => {
                 let tid = updated_thread.id.clone();
+                self.notification_gate
+                    .forget_key(&format!("interaction:local:{tid}:{interaction_id}"));
                 self.decision_receipt(
                     None,
                     Some(&updated_thread.workspace_id),
@@ -995,6 +1052,15 @@ impl WorkbenchShell {
                 prompt_text,
                 reason,
             } => {
+                let notify_tid = thread_id.clone();
+                let notify_reason = reason.clone();
+                let (notify_ws, notify_title) = self
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == notify_tid)
+                    .map(|t| (Some(t.workspace_id.clone()), t.title.clone()))
+                    .unwrap_or_else(|| (None, "会话".to_string()));
                 self.store.set_disconnect_banner(
                     thread_id,
                     DisconnectBannerState::RetryPrompt {
@@ -1002,9 +1068,22 @@ impl WorkbenchShell {
                         reason,
                     },
                 );
+                self.maybe_dispatch_native_notification(
+                    NotificationCandidate {
+                        dedup_key: format!("disconnect:local:{notify_tid}"),
+                        category: NotificationCategory::TaskFailed,
+                        title: format!("连接中断 · {notify_title}"),
+                        body: notify_reason,
+                        target: NotificationJumpTarget::local(notify_ws, notify_tid, None),
+                    },
+                    window,
+                    cx,
+                );
                 true
             }
             CoreEvent::DisconnectRecoveryResolved { thread_id, .. } => {
+                self.notification_gate
+                    .forget_key(&format!("disconnect:local:{thread_id}"));
                 self.store.clear_disconnect_banner(&thread_id);
                 true
             }
@@ -1013,12 +1092,21 @@ impl WorkbenchShell {
                 state,
                 turn_metrics,
             } => {
-                let prev_was_running = self
-                    .store
-                    .threads
-                    .iter()
-                    .find(|t| t.id == thread_id)
-                    .is_some_and(super::compose::is_thread_running_for_queue);
+                let (prev_was_running, prev_state, notify_ws, notify_title, has_pending_interactions) =
+                    self.store
+                        .threads
+                        .iter()
+                        .find(|t| t.id == thread_id)
+                        .map(|t| {
+                            (
+                                super::compose::is_thread_running_for_queue(t),
+                                Some(t.state.clone()),
+                                Some(t.workspace_id.clone()),
+                                t.title.clone(),
+                                !t.pending_interactions.is_empty(),
+                            )
+                        })
+                        .unwrap_or((false, None, None, "会话".to_string(), false));
                 let was_user_stop = self.stop_pending_for.as_deref() == Some(thread_id.as_str());
                 let auto_dequeue = self.queued_messages.try_auto_dequeue_next_local(
                     &self.store,
@@ -1028,9 +1116,34 @@ impl WorkbenchShell {
                 );
                 if !state.is_running() {
                     self.clear_stop_pending_for(&thread_id);
+                } else {
+                    self.notification_gate
+                        .forget_key(&format!("failed:local:{thread_id}"));
+                    self.notification_gate
+                        .forget_key(&format!("needs_attention:local:{thread_id}"));
                 }
                 self.store
                     .apply_thread_state_updated(&thread_id, state.clone(), turn_metrics);
+                if state == ThreadRunState::NeedsAttention
+                    && prev_state.as_ref() != Some(&ThreadRunState::NeedsAttention)
+                    && !has_pending_interactions
+                {
+                    self.maybe_dispatch_native_notification(
+                        NotificationCandidate {
+                            dedup_key: format!("needs_attention:local:{thread_id}"),
+                            category: NotificationCategory::NeedsAttention,
+                            title: format!("需要关注 · {notify_title}"),
+                            body: "会话正在等待你的确认或回复".to_string(),
+                            target: NotificationJumpTarget::local(
+                                notify_ws.clone(),
+                                thread_id.clone(),
+                                None,
+                            ),
+                        },
+                        window,
+                        cx,
+                    );
+                }
                 if prev_was_running {
                     let key = crate::theme::local_thread_pref_key(&thread_id);
                     if state == ThreadRunState::Completed {
@@ -1043,6 +1156,21 @@ impl WorkbenchShell {
                         self.record_turn_finished_for_unread(
                             key,
                             crate::theme::TurnOutcome::Failed,
+                            cx,
+                        );
+                        self.maybe_dispatch_native_notification(
+                            NotificationCandidate {
+                                dedup_key: format!("failed:local:{thread_id}"),
+                                category: NotificationCategory::TaskFailed,
+                                title: format!("任务异常 · {notify_title}"),
+                                body: "会话执行异常结束，点击查看详情".to_string(),
+                                target: NotificationJumpTarget::local(
+                                    notify_ws,
+                                    thread_id.clone(),
+                                    None,
+                                ),
+                            },
+                            window,
                             cx,
                         );
                     }
@@ -1487,7 +1615,45 @@ impl WorkbenchShell {
                     self.peer_host_groups
                         .record_host_success(&page.host_id, format!("{hh:02}:{mm:02}"));
                 }
+                let page_host_id = page.host_id.clone();
+                let failed_remote_threads: Vec<(String, String, String)> = page
+                    .threads
+                    .iter()
+                    .filter(|t| {
+                        let key =
+                            crate::theme::remote_thread_pref_key(&page.host_id, &t.thread_id);
+                        incoming_transitions
+                            .iter()
+                            .any(|(k, out)| k == &key && *out == crate::theme::TurnOutcome::Failed)
+                    })
+                    .map(|t| {
+                        (
+                            t.thread_id.clone(),
+                            t.shared_workspace_id.clone(),
+                            t.title.clone(),
+                        )
+                    })
+                    .collect();
                 self.store.apply_remote_host_threads_loaded(page);
+                let remote_host_label = self.store.peer_display_name(&page_host_id);
+                for (tid, sw_id, title) in failed_remote_threads {
+                    self.maybe_dispatch_native_notification(
+                        NotificationCandidate {
+                            dedup_key: format!("failed:remote:{page_host_id}:{tid}"),
+                            category: NotificationCategory::TaskFailed,
+                            title: format!("任务异常 · @{remote_host_label} · {title}"),
+                            body: "远端会话执行异常结束，点击直达查看".to_string(),
+                            target: NotificationJumpTarget::remote(
+                                page_host_id.clone(),
+                                Some(sw_id),
+                                tid,
+                                None,
+                            ),
+                        },
+                        window,
+                        cx,
+                    );
+                }
                 for (key, outcome) in incoming_transitions {
                     self.record_turn_finished_for_unread(key, outcome, cx);
                 }
@@ -1501,11 +1667,90 @@ impl WorkbenchShell {
                 is_append,
                 pending_interactions,
             } => {
+                let is_revoked = self
+                    .store
+                    .paired_peers
+                    .iter()
+                    .find(|p| p.host_id == host_id)
+                    .is_some_and(|p| p.revoked);
+                let prev_keys: std::collections::BTreeSet<(String, String)> = self
+                    .store
+                    .remote_host_states
+                    .get(&host_id)
+                    .map(|st| {
+                        st.pending_interactions
+                            .iter()
+                            .filter(|p| p.host_id == host_id)
+                            .map(|p| (p.thread_id.clone(), p.interaction_id.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let incoming_keys: std::collections::BTreeSet<(String, String)> =
+                    pending_interactions
+                        .iter()
+                        .filter(|p| p.host_id == host_id)
+                        .map(|p| (p.thread_id.clone(), p.interaction_id.clone()))
+                        .collect();
+                let newly_arrived: Vec<_> = if is_revoked {
+                    Vec::new()
+                } else {
+                    pending_interactions
+                        .iter()
+                        .filter(|p| {
+                            p.host_id == host_id
+                                && !prev_keys
+                                    .contains(&(p.thread_id.clone(), p.interaction_id.clone()))
+                        })
+                        .cloned()
+                        .collect()
+                };
                 self.store.apply_remote_host_pending_interactions_synced(
                     &host_id,
                     is_append,
                     pending_interactions,
                 );
+                if !is_append {
+                    for (tid, iid) in prev_keys.difference(&incoming_keys) {
+                        self.notification_gate
+                            .forget_key(&format!("interaction:remote:{host_id}:{tid}:{iid}"));
+                    }
+                }
+                if !newly_arrived.is_empty() {
+                    let host_name = self.store.peer_display_name(&host_id);
+                    for item in newly_arrived {
+                        let category = match item.kind {
+                            workbench_core::model::PendingInteractionKind::Approval => {
+                                NotificationCategory::PendingApproval
+                            }
+                            workbench_core::model::PendingInteractionKind::Question => {
+                                NotificationCategory::PendingQuestion
+                            }
+                        };
+                        self.maybe_dispatch_native_notification(
+                            NotificationCandidate {
+                                dedup_key: format!(
+                                    "interaction:remote:{host_id}:{}:{}",
+                                    item.thread_id, item.interaction_id
+                                ),
+                                category,
+                                title: format!(
+                                    "{} · @{host_name} · {}",
+                                    category.title_prefix(),
+                                    item.thread_title
+                                ),
+                                body: item.summary,
+                                target: NotificationJumpTarget::remote(
+                                    host_id.clone(),
+                                    Some(item.shared_workspace_id),
+                                    item.thread_id,
+                                    Some(item.interaction_id),
+                                ),
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
                 true
             }
             CoreEvent::RemoteThreadOpened {
@@ -1641,9 +1886,23 @@ impl WorkbenchShell {
                         }
                         _ => None,
                     };
+                    let remote_interaction_notify = match &update {
+                        RemoteThreadViewUpdate::InteractionRequested { item, .. } => {
+                            match &item.item {
+                                TranscriptItem::Interaction { card, .. } => {
+                                    Some((card.id.clone(), card.kind(), card.summary.clone()))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
                     if let RemoteThreadViewUpdate::InteractionResolved { interaction_id, .. } =
                         &update
                     {
+                        self.notification_gate.forget_key(&format!(
+                            "interaction:remote:{host_id}:{thread_id}:{interaction_id}"
+                        ));
                         self.remove_question_inputs_for_card(interaction_id);
                     }
                     let needs_question_inputs = matches!(
@@ -1686,10 +1945,57 @@ impl WorkbenchShell {
                     if needs_question_inputs {
                         self.ensure_question_inputs_for_active_thread(window, cx);
                     }
+                    if let Some((iid, kind, summary)) = remote_interaction_notify {
+                        let host_name = self.store.peer_display_name(&host_id);
+                        let (sw_id, thread_title) = self
+                            .store
+                            .active_remote_thread
+                            .as_ref()
+                            .filter(|r| r.host_id == host_id && r.summary.thread_id == thread_id)
+                            .map(|r| {
+                                (
+                                    Some(r.shared_workspace_id.clone()),
+                                    r.summary.title.clone(),
+                                )
+                            })
+                            .unwrap_or_else(|| (None, "远端会话".to_string()));
+                        let category = match kind {
+                            workbench_core::model::PendingInteractionKind::Approval => {
+                                NotificationCategory::PendingApproval
+                            }
+                            workbench_core::model::PendingInteractionKind::Question => {
+                                NotificationCategory::PendingQuestion
+                            }
+                        };
+                        self.maybe_dispatch_native_notification(
+                            NotificationCandidate {
+                                dedup_key: format!(
+                                    "interaction:remote:{host_id}:{thread_id}:{iid}"
+                                ),
+                                category,
+                                title: format!(
+                                    "{} · @{host_name} · {thread_title}",
+                                    category.title_prefix()
+                                ),
+                                body: summary,
+                                target: NotificationJumpTarget::remote(
+                                    host_id.clone(),
+                                    sw_id,
+                                    thread_id.clone(),
+                                    Some(iid),
+                                ),
+                            },
+                            window,
+                            cx,
+                        );
+                    }
                     if let Some(state) = next_remote_state {
                         let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
                         if !state.is_running() {
                             self.clear_stop_pending_for(&remote_key);
+                        } else {
+                            self.notification_gate
+                                .forget_key(&format!("failed:remote:{host_id}:{thread_id}"));
                         }
                         if prev_remote_running {
                             let pref_key =
@@ -1704,6 +2010,41 @@ impl WorkbenchShell {
                                 self.record_turn_finished_for_unread(
                                     pref_key,
                                     crate::theme::TurnOutcome::Failed,
+                                    cx,
+                                );
+                                let host_name = self.store.peer_display_name(&host_id);
+                                let (sw_id, thread_title) = self
+                                    .store
+                                    .active_remote_thread
+                                    .as_ref()
+                                    .filter(|r| {
+                                        r.host_id == host_id && r.summary.thread_id == thread_id
+                                    })
+                                    .map(|r| {
+                                        (
+                                            Some(r.shared_workspace_id.clone()),
+                                            r.summary.title.clone(),
+                                        )
+                                    })
+                                    .unwrap_or_else(|| (None, "远端会话".to_string()));
+                                self.maybe_dispatch_native_notification(
+                                    NotificationCandidate {
+                                        dedup_key: format!(
+                                            "failed:remote:{host_id}:{thread_id}"
+                                        ),
+                                        category: NotificationCategory::TaskFailed,
+                                        title: format!(
+                                            "任务异常 · @{host_name} · {thread_title}"
+                                        ),
+                                        body: "远端会话执行异常结束，点击直达查看".to_string(),
+                                        target: NotificationJumpTarget::remote(
+                                            host_id.clone(),
+                                            sw_id,
+                                            thread_id.clone(),
+                                            None,
+                                        ),
+                                    },
+                                    window,
                                     cx,
                                 );
                             }
@@ -1857,6 +2198,9 @@ impl WorkbenchShell {
                 resolved,
                 already_resolved,
             } => {
+                self.notification_gate.forget_key(&format!(
+                    "interaction:remote:{host_id}:{thread_id}:{interaction_id}"
+                ));
                 self.decision_receipt(
                     Some(&host_id),
                     None,
@@ -2434,11 +2778,49 @@ impl WorkbenchShell {
                     let resolved_scope = submit_error_scope
                         .or_else(|| super::compose::parse_remote_submit_error_scope(&operation));
                     if let Some(err_scope) = resolved_scope {
+                        let notify_target = if let Some(thread) =
+                            self.store.threads.iter().find(|t| t.id == err_scope)
+                        {
+                            Some((
+                                thread.title.clone(),
+                                NotificationJumpTarget::local(
+                                    Some(thread.workspace_id.clone()),
+                                    thread.id.clone(),
+                                    None,
+                                ),
+                            ))
+                        } else if let Some((host_id, tid)) =
+                            parse_remote_op_pair(&operation, "SendRemoteThreadPrompt(")
+                                .or_else(|| {
+                                    parse_remote_op_pair(&operation, "SendRemoteAnnotatedPrompt(")
+                                })
+                        {
+                            let host_name = self.store.peer_display_name(&host_id);
+                            Some((
+                                format!("@{host_name}"),
+                                NotificationJumpTarget::remote(host_id, None, tid, None),
+                            ))
+                        } else {
+                            None
+                        };
                         self.set_submit_contextual_error_for_scope(
-                            err_scope,
+                            err_scope.clone(),
                             operation.clone(),
                             message.clone(),
                         );
+                        if let Some((label, target)) = notify_target {
+                            self.maybe_dispatch_native_notification(
+                                NotificationCandidate {
+                                    dedup_key: format!("error:{err_scope}:{operation}"),
+                                    category: NotificationCategory::TaskFailed,
+                                    title: format!("任务异常 · {label}"),
+                                    body: message.clone(),
+                                    target,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
                 self.last_core_error = Some(format!("{operation}: {message}"));
@@ -2446,6 +2828,24 @@ impl WorkbenchShell {
             }
             CoreEvent::WatchdogStatusUpdated { alerts } => {
                 let now = std::time::Instant::now();
+                let newly_terminated: Vec<(String, String, String)> = alerts
+                    .iter()
+                    .filter(|alert| {
+                        alert.phase == workbench_core::command::WatchdogEntryPhase::Terminated
+                            && !self.watchdog_alerts.iter().any(|prev| {
+                                prev.thread_id == alert.thread_id
+                                    && prev.phase
+                                        == workbench_core::command::WatchdogEntryPhase::Terminated
+                            })
+                    })
+                    .map(|alert| {
+                        (
+                            alert.thread_id.clone(),
+                            alert.title.clone(),
+                            alert.detail.clone(),
+                        )
+                    })
+                    .collect();
                 let recovered = crate::thread::watchdog::detect_watchdog_recovered_notice(
                     &self.watchdog_alerts,
                     &alerts,
@@ -2461,6 +2861,25 @@ impl WorkbenchShell {
                 self.watchdog_expanded_alert_ids
                     .retain(|id| alerts.iter().any(|alert| &alert.thread_id == id));
                 self.watchdog_alerts = alerts;
+                for (tid, title, detail) in newly_terminated {
+                    let ws_id = self
+                        .store
+                        .threads
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| t.workspace_id.clone());
+                    self.maybe_dispatch_native_notification(
+                        NotificationCandidate {
+                            dedup_key: format!("watchdog_terminated:local:{tid}"),
+                            category: NotificationCategory::TaskFailed,
+                            title: format!("看门狗已终止 · {title}"),
+                            body: detail,
+                            target: NotificationJumpTarget::local(ws_id, tid, None),
+                        },
+                        window,
+                        cx,
+                    );
+                }
                 if let Some(notice) = recovered {
                     self.set_watchdog_recovered_notice(notice, cx);
                 } else if let Some(existing) = self.watchdog_recovered_notice.as_ref()

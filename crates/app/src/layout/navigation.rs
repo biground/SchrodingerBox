@@ -2847,6 +2847,231 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    pub(crate) fn is_ready_for_notification_jump(&self) -> bool {
+        self.initial_state_loaded || self.core_handle.is_none()
+    }
+
+    pub(super) fn seed_known_todo_notifications(&mut self) {
+        let now = Instant::now();
+        for thread in &self.store.threads {
+            for pending in &thread.pending_interactions {
+                self.notification_gate
+                    .seed_known_key(format!("interaction:local:{}:{}", thread.id, pending.id), now);
+            }
+            if thread.state == workbench_core::model::ThreadRunState::NeedsAttention {
+                self.notification_gate
+                    .seed_known_key(format!("needs_attention:local:{}", thread.id), now);
+            }
+        }
+        for (host_id, st) in &self.store.remote_host_states {
+            let is_revoked = self
+                .store
+                .paired_peers
+                .iter()
+                .find(|p| p.host_id == *host_id)
+                .is_some_and(|p| p.revoked);
+            if is_revoked {
+                continue;
+            }
+            for item in &st.pending_interactions {
+                if item.host_id == *host_id {
+                    self.notification_gate.seed_known_key(
+                        format!(
+                            "interaction:remote:{}:{}:{}",
+                            host_id, item.thread_id, item.interaction_id
+                        ),
+                        now,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn maybe_dispatch_native_notification(
+        &mut self,
+        candidate: crate::window::NotificationCandidate,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_one_shot_automation {
+            return;
+        }
+        let enabled = crate::theme::desktop_notifications_enabled(cx);
+        let window_focused = window.is_window_active() && self.window_is_active;
+        if let crate::window::NotificationGateDecision::Dispatch(payload) = self
+            .notification_gate
+            .evaluate(candidate, enabled, window_focused, Instant::now())
+        {
+            crate::dispatch_native_notification(payload, cx);
+        }
+    }
+
+    pub(super) fn sync_todo_attention_badge(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let todo_count = crate::window::compute_todo_attention_summary(&self.store).total_pending();
+        if self.last_synced_todo_badge != Some(todo_count) {
+            self.last_synced_todo_badge = Some(todo_count);
+            crate::sync_main_window_todo_badge(todo_count, window, cx);
+        }
+    }
+
+    fn select_local_thread_and_focus_interaction(
+        &mut self,
+        thread_id: String,
+        focus_interaction_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.sidebar_host_filter,
+            crate::sidebar::SidebarHostFilter::Remote(_)
+        ) {
+            self.sidebar_host_filter = crate::sidebar::SidebarHostFilter::Local;
+        }
+        self.peer_host_groups.local_collapsed = false;
+
+        self.cold_start_ignition.interrupt();
+        self.pending_library_asset_jump = None;
+        self.store.set_active_search_jump(None);
+        self.composer_menu = None;
+        self.flush_pending_draft_save();
+        let was_remote = self.store.active_remote_thread.is_some();
+        if was_remote && self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
+        let prev_thread_id = self.store.active_thread_id.clone();
+        if self
+            .store
+            .select_thread(&thread_id, focus_interaction_id.as_deref())
+        {
+            let same_thread = !was_remote && prev_thread_id.as_deref() == Some(thread_id.as_str());
+            if same_thread {
+                if let (Some(thread), Some(target_id)) = (
+                    self.store.active_thread(),
+                    self.store.focused_interaction_id.as_deref(),
+                ) {
+                    self.transcript
+                        .focus_interaction_in_active_thread(thread, target_id);
+                }
+            } else {
+                self.pending_history_anchor = None;
+                self.pending_newer_history_thread = None;
+                self.question_inputs.clear();
+                self.question_textareas.clear();
+                let focused_id = self.store.focused_interaction_id.clone();
+                self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
+                if self.core_handle.is_some() {
+                    if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+                        self.dispatch_core_command(UiCommand::SelectThread {
+                            thread_id: thread_id.clone(),
+                            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                        });
+                    }
+                } else {
+                    self.ensure_question_inputs_for_active_thread(window, cx);
+                }
+            }
+            self.sync_composer_from_store_draft(window, cx);
+            self.layout
+                .close_drawer_if_narrow(f32::from(window.viewport_size().width));
+            crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+            let local_key = crate::theme::local_thread_pref_key(&thread_id);
+            self.mark_thread_viewed_on_switch(&local_key, cx);
+            self.on_session_tab_opened_key(&local_key, cx);
+            cx.notify();
+        }
+    }
+
+    /// Jumps directly to a notification or topbar pending target: switches host, switches session,
+    /// scrolls to the target approval/question card, and optionally opens the Pending inspector (`WO-158`).
+    pub(crate) fn jump_to_notification_target(
+        &mut self,
+        target: crate::window::NotificationJumpTarget,
+        open_pending_panel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match crate::window::resolve_jump_plan(&self.store, &target) {
+            crate::window::ResolvedTodoJump::Local {
+                thread_id,
+                interaction_id,
+                open_inspector_approval,
+            } => {
+                self.select_local_thread_and_focus_interaction(
+                    thread_id.clone(),
+                    interaction_id.clone(),
+                    window,
+                    cx,
+                );
+                if open_inspector_approval
+                    && let Some(iid) = interaction_id.as_deref()
+                    && self.focus_inspector_target(None, None, &thread_id, iid, window, cx)
+                {
+                    return;
+                }
+                if open_pending_panel {
+                    self.open_pending_list(window, cx);
+                }
+            }
+            crate::window::ResolvedTodoJump::Remote {
+                host_id,
+                shared_workspace_id,
+                thread_id,
+                interaction_id,
+                open_inspector_approval,
+            } => {
+                let host_visible = match &self.sidebar_host_filter {
+                    crate::sidebar::SidebarHostFilter::All => true,
+                    crate::sidebar::SidebarHostFilter::Remote(active) => active == &host_id,
+                    crate::sidebar::SidebarHostFilter::Local => false,
+                };
+                if !host_visible {
+                    self.sidebar_host_filter = crate::sidebar::resolve_sidebar_host_filter(
+                        &crate::sidebar::SidebarHostFilter::Remote(host_id.clone()),
+                        &self.store.paired_peers,
+                    );
+                }
+                self.peer_host_groups.mark_remote_expanded(&host_id);
+                self.open_remote_thread_at_interaction(
+                    host_id.clone(),
+                    thread_id.clone(),
+                    shared_workspace_id.clone(),
+                    interaction_id.clone(),
+                    window,
+                    cx,
+                );
+                if open_inspector_approval
+                    && let Some(iid) = interaction_id.as_deref()
+                    && self.focus_inspector_target(
+                        Some(&host_id),
+                        shared_workspace_id.as_deref(),
+                        &thread_id,
+                        iid,
+                        window,
+                        cx,
+                    )
+                {
+                    return;
+                }
+                if open_pending_panel {
+                    self.open_pending_list(window, cx);
+                }
+            }
+            crate::window::ResolvedTodoJump::Unavailable {
+                fallback_open_pending,
+                message,
+            } => {
+                if fallback_open_pending || open_pending_panel {
+                    self.open_pending_list(window, cx);
+                }
+                self.show_toast(crate::theme::ToastTone::Info, message, cx);
+            }
+        }
+    }
+
     pub fn select_thread(
         &mut self,
         thread_id: String,

@@ -1626,7 +1626,7 @@ impl WorkbenchShell {
         let collapsed =
             metrics.sidebar_width == RAIL_WIDTH && !self.tree_overlay && !metrics.sidebar_is_drawer;
         let changes = active.map_or(0, confirmed_count);
-        let pending_count = store.pending_interaction_count();
+        let pending_count = crate::window::compute_todo_attention_summary(store).total_pending();
         let selected = if !metrics.right_panel_visible {
             None
         } else if self.right_panel_tab == RightPanelViewTab::Review {
@@ -1742,6 +1742,10 @@ impl WorkbenchShell {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if on {
                         this.close_right_panel(window, cx);
+                    } else if tab == SignalTab::Pending
+                        && let Some(target) = crate::window::resolve_primary_todo_target(&this.store)
+                    {
+                        this.jump_to_notification_target(target, true, window, cx);
                     } else {
                         this.show_signal(tab, window, cx);
                     }
@@ -3410,6 +3414,7 @@ impl Render for WorkbenchShell {
         }
 
         self.sync_inspector(metrics.right_panel_visible, cx);
+        self.sync_todo_attention_badge(window, cx);
 
         let now = Instant::now();
         let reduce_motion = cx.reduce_motion();
@@ -3940,7 +3945,7 @@ impl Render for WorkbenchShell {
         let header_plan = compute_header_plan(
             vw - update_width,
             chrome_mode,
-            store.pending_interaction_count(),
+            crate::window::compute_todo_attention_summary(store).total_pending(),
             store.active_display_thread().map_or(0, confirmed_count),
             self.has_secondary_context_strip(),
         );
