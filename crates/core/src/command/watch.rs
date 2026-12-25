@@ -1696,6 +1696,10 @@ fn run_watchdog_judge_inner(
     crate::harness::apply_sanitized_harness_env(&mut command, &[]);
     command
         .current_dir(std::env::temp_dir())
+        .env_remove(ENV_P4D_CONTROL_PIPE)
+        .env_remove(ENV_P4D_SESSION_TOKEN)
+        .env_remove(ENV_P4D_CLI_PATH)
+        .env_remove(ENV_P4D_PARENT_PID)
         .env_remove(ENV_SB_CONTROL_PIPE)
         .env_remove(ENV_SB_SESSION_TOKEN)
         .env_remove(ENV_SB_CLI_PATH)

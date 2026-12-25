@@ -16,7 +16,9 @@ pub const PATH_TUNNEL_PREFIX: &str = "/tunnel/";
 /// Optional HTTP upgrade header carrying the one-time tunnel attach token.
 pub const HEADER_TUNNEL_TOKEN: &str = "x-workbench-tunnel-token";
 /// Optional HTTP upgrade header carrying the self-hosted relay access token.
-pub const HEADER_RELAY_AUTH_TOKEN: &str = "x-sb-relay-token";
+pub const HEADER_RELAY_AUTH_TOKEN: &str = "x-p4d-relay-token";
+/// Legacy HTTP upgrade header accepted alongside [`HEADER_RELAY_AUTH_TOKEN`] for transition compat.
+pub const LEGACY_HEADER_RELAY_AUTH_TOKEN: &str = "x-sb-relay-token";
 
 /// Explicit WebSocket application close codes (`4000-4999` RFC 6455 private range).
 pub mod close_codes {

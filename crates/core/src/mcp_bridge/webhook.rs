@@ -508,7 +508,7 @@ where
     req.push_str(&format!("POST {} HTTP/1.1\r\n", parsed.path_and_query));
     req.push_str(&format!("Host: {}\r\n", parsed.host_header()));
     req.push_str("Connection: close\r\n");
-    req.push_str("User-Agent: SchrodingerBox-MCP-Gateway/1.0\r\n");
+    req.push_str("User-Agent: Pocket4D-MCP-Gateway/1.0\r\n");
     let mut has_content_type = false;
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("content-type") {

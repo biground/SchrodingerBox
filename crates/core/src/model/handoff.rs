@@ -1311,7 +1311,7 @@ pub fn pack_cross_harness_handover(
         }
         for tid in omitted_tids {
             middle_lines.push(format!(
-                "按需回查命令：`$SB_CLI_PATH thread read --thread-id {tid} --view messages`"
+                "按需回查命令：`$P4D_CLI_PATH thread read --thread-id {tid} --view messages`"
             ));
         }
         let cap = HANDOFF_TIER2_MIDDLE_MAX_BYTES

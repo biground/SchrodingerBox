@@ -57,6 +57,7 @@ fn session_status_send_and_cancel_resolve_local_thread_uris() {
     };
     for uri in [
         format!("thread://{id}"),
+        format!("p4d://local/threads/{id}"),
         format!("sb://local/threads/{id}"),
         format!("workbench://local/threads/{id}"),
     ] {

@@ -178,8 +178,8 @@ pub struct CoreRuntimeConfig {
     /// Defaults to `false` so unit/integration tests never mutate the developer's OS scheduler.
     pub enable_os_scheduler_sync: bool,
     /// When `true`, file-backed `CoreRuntime` publishes `schedule-endpoint.json` beside the DB
-    /// so OS-triggered `sb-cli schedule trigger` calls route into this long-lived desktop instance.
-    /// MUST stay `false` for short-lived headless `sb-cli` workers so concurrent offline triggers
+    /// so OS-triggered `p4d-cli schedule trigger` calls route into this long-lived desktop instance.
+    /// MUST stay `false` for short-lived headless `p4d-cli` workers so concurrent offline triggers
     /// never attach to or terminate each other (`WO-159` P1-3).
     pub publish_schedule_endpoint: bool,
 }
@@ -674,7 +674,7 @@ pub enum UiCommand {
         relay_url: Option<String>,
         ttl_ms: Option<i64>,
     },
-    /// Generates a permissioned one-time `sbpair2:` pairing code persisted in `peer_invites` (`WO-119A-1`/`WO-136`).
+    /// Generates a permissioned one-time `p4dpair2:` pairing code persisted in `peer_invites` (`WO-119A-1`/`WO-136`).
     GeneratePermissionedPairingCode {
         draft: PeerGrantDraft,
         ttl_ms: Option<i64>,
@@ -926,7 +926,7 @@ pub enum UiCommand {
     CancelBtwSideExplain {
         request_id: String,
     },
-    /// Updates SchrodingerBox external MCP gateway settings and hot-reloads the listener (`WO-137A`).
+    /// Updates Pocket4D external MCP gateway settings and hot-reloads the listener (`WO-137A`).
     ConfigureMcpBridge {
         enabled: Option<bool>,
         port: Option<u16>,

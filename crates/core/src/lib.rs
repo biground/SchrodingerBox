@@ -1,4 +1,4 @@
-//! Pure, GPUI-free core logic for Harness Workbench.
+//! Pure, GPUI-free core logic for Pocket4D (哆啦A梦的四次元口袋).
 //!
 //! Keeps layout geometry, theme token tables, and future persistence/protocol
 //! logic strictly decoupled from the GPUI presentation layer.

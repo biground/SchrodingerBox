@@ -69,7 +69,7 @@ pub const INLINE_PAYLOAD_PREVIEW_BYTES: usize = 8 * 1024;
 pub const PREF_BACKGROUND_HOST_MODE: &str = "background_host_mode";
 /// Preference key in `app_preferences` storing the local host's default cloud Relay WSS URL (`M7-03`).
 pub const PREF_PEER_RELAY_URL: &str = "peer_relay_url";
-/// Persisted optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+/// Persisted optional pre-shared access token for self-hosted `p4d-relay` (`WO-156`).
 pub const PREF_PEER_RELAY_TOKEN: &str = "peer_relay_token";
 /// Preference key prefix in `app_preferences` storing workspace-cached `agy` slash commands (`V3-10`).
 pub const PREF_AGY_WORKSPACE_COMMANDS_PREFIX: &str = "agy_workspace_commands:";
@@ -528,31 +528,318 @@ pub(crate) fn local_calendar_parts_for_epoch_ms(
     calendar_parts_for_epoch_ms(epoch_ms)
 }
 
-/// Resolves the platform per-user default SQLite database path (`workbench.db`), shared by
-/// both the desktop `sb` binary and `sb-cli` headless scheduled-task triggers (`WO-159`).
-pub fn default_workbench_db_path() -> PathBuf {
+const DEFAULT_DATA_DIR_NAME: &str = "p4d";
+const LEGACY_DATA_DIR_NAME: &str = "gpui-harness-workbench";
+
+const MIGRATABLE_PREF_FILES: &[&str] = &[
+    "theme-preference.txt",
+    "ui-preferences.conf",
+    "workspace-harness-preferences.txt",
+];
+
+fn resolve_default_data_dir_candidates() -> (PathBuf, Vec<PathBuf>) {
     #[cfg(windows)]
-    let root = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let root = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")));
-    #[cfg(not(target_os = "macos"))]
-    let data_dir = root.map(|p| p.join("gpui-harness-workbench"));
-    #[cfg(target_os = "macos")]
-    let data_dir = std::env::home_dir().map(|home| {
-        let native = home.join("Library/Application Support/gpui-harness-workbench");
-        let legacy = home.join(".local/share/gpui-harness-workbench");
-        if !native.exists() && legacy.is_dir() {
-            legacy
-        } else {
-            native
+    {
+        let root = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        match root {
+            Some(r) => (
+                r.join(DEFAULT_DATA_DIR_NAME),
+                vec![r.join(LEGACY_DATA_DIR_NAME)],
+            ),
+            None => (PathBuf::new(), Vec::new()),
         }
-    });
-    data_dir.unwrap_or_default().join("workbench.db")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let root = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")));
+        match root {
+            Some(r) => (
+                r.join(DEFAULT_DATA_DIR_NAME),
+                vec![r.join(LEGACY_DATA_DIR_NAME)],
+            ),
+            None => (PathBuf::new(), Vec::new()),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match std::env::home_dir() {
+            Some(home) => (
+                home.join("Library/Application Support").join(DEFAULT_DATA_DIR_NAME),
+                vec![
+                    home.join("Library/Application Support").join(LEGACY_DATA_DIR_NAME),
+                    home.join(".local/share").join(LEGACY_DATA_DIR_NAME),
+                ],
+            ),
+            None => (PathBuf::new(), Vec::new()),
+        }
+    }
+}
+
+fn dir_has_migratable_state(dir: &Path) -> bool {
+    dir.join("workbench.db").is_file()
+        || dir.join("peer_identity").is_dir()
+        || dir.join("attachments").is_dir()
+        || MIGRATABLE_PREF_FILES
+            .iter()
+            .any(|name| dir.join(name).is_file())
+}
+
+/// Pure data-directory selector shared by desktop `p4d` and `p4d-cli`:
+/// prefers `primary` once populated (or on fresh installs), and falls back smoothly to the
+/// first populated legacy directory until migration completes (`WO-155`).
+pub fn select_default_data_dir(primary: &Path, legacy_dirs: &[PathBuf]) -> PathBuf {
+    if primary.join("workbench.db").is_file() {
+        return primary.to_path_buf();
+    }
+    for legacy in legacy_dirs {
+        if dir_has_migratable_state(legacy) {
+            return legacy.clone();
+        }
+    }
+    primary.to_path_buf()
+}
+
+/// Resolves the platform per-user default SQLite database path (`workbench.db`), shared by
+/// both the desktop `p4d` binary and `p4d-cli` headless scheduled-task triggers (`WO-159`/`WO-155`).
+pub fn default_workbench_db_path() -> PathBuf {
+    let (primary, legacy_dirs) = resolve_default_data_dir_candidates();
+    select_default_data_dir(&primary, &legacy_dirs).join("workbench.db")
+}
+
+fn copy_dir_recursive_preserving_files(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|err| format!("failed to create {}: {err}", dst.display()))?;
+    let entries = std::fs::read_dir(src)
+        .map_err(|err| format!("failed to read {}: {err}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to iterate {}: {err}", src.display()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("failed to stat {}: {err}", entry.path().display()))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive_preserving_files(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&src_path, &dst_path).map_err(|err| {
+                format!(
+                    "failed to copy {} -> {}: {err}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_sqlite_db_for_migration(src_db: &Path, dst_db: &Path) -> Result<(), String> {
+    let dst_str = dst_db
+        .to_str()
+        .ok_or_else(|| "migration destination DB path is not valid UTF-8".to_string())?;
+    let open_rw = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let open_ro = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(src_db, open_rw)
+        .or_else(|_| Connection::open_with_flags(src_db, open_ro))
+        .map_err(|err| format!("failed to open legacy DB {}: {err}", src_db.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+    conn.execute("VACUUM INTO ?1", params![dst_str])
+        .map_err(|err| format!("failed to snapshot legacy DB via VACUUM INTO: {err}"))?;
+    drop(conn);
+
+    // Verify integrity of the migrated standalone SQLite file before activating it.
+    let verify_conn = Connection::open_with_flags(dst_db, open_ro)
+        .map_err(|err| format!("failed to reopen migrated DB {}: {err}", dst_db.display()))?;
+    let check: String = verify_conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|err| format!("migrated DB integrity_check failed: {err}"))?;
+    if !check.eq_ignore_ascii_case("ok") {
+        return Err(format!("migrated DB integrity_check returned '{check}'"));
+    }
+    Ok(())
+}
+
+fn migrate_uncategorized_default_path_in_new_db(new_db: &Path) {
+    let Some(legacy_uncat) = crate::model::legacy_uncategorized_workspace_dir() else {
+        return;
+    };
+    let new_uncat = default_uncategorized_workspace_dir();
+    let legacy_norm =
+        crate::model::normalize_local_workspace_path(&legacy_uncat.to_string_lossy());
+    let new_norm = crate::model::normalize_local_workspace_path(&new_uncat.to_string_lossy());
+    if legacy_norm.is_empty() || new_norm.is_empty() || legacy_norm == new_norm {
+        return;
+    }
+    let Ok(conn) = Connection::open(new_db) else {
+        return;
+    };
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT path FROM projects WHERE id = ?1",
+            params![UNCATEGORIZED_WORKSPACE_ID],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(existing_path) = existing else {
+        return;
+    };
+    let existing_norm = crate::model::normalize_local_workspace_path(&existing_path);
+    let matches_legacy = if cfg!(windows) {
+        existing_norm.eq_ignore_ascii_case(&legacy_norm)
+    } else {
+        existing_norm == legacy_norm
+    };
+    if !matches_legacy {
+        return;
+    }
+    if legacy_uncat.is_dir() && !new_uncat.exists() {
+        if copy_dir_recursive_preserving_files(&legacy_uncat, &new_uncat).is_err() {
+            return;
+        }
+    } else if std::fs::create_dir_all(&new_uncat).is_err() {
+        return;
+    }
+    let _ = conn.execute(
+        "UPDATE projects SET path = ?1 WHERE id = ?2",
+        params![new_norm, UNCATEGORIZED_WORKSPACE_ID],
+    );
+}
+
+/// Atomically migrates a legacy data directory (`gpui-harness-workbench/`) into `primary` (`p4d/`)
+/// using a staging directory + WAL-safe SQLite `VACUUM INTO` snapshot + integrity check (`WO-155`).
+///
+/// Safety guarantees:
+/// - No-op if `primary/workbench.db` already exists (never overwrites or double-writes).
+/// - Legacy directory is NEVER deleted or modified in place (stays intact for safe fallback/retry).
+/// - Copies `peer_identity/`, `attachments/`, and sibling preference files alongside `workbench.db`.
+pub fn migrate_legacy_data_dir_to_primary(
+    primary: &Path,
+    legacy_dirs: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    if primary.as_os_str().is_empty() || primary.join("workbench.db").is_file() {
+        return Ok(None);
+    }
+    let Some(legacy) = legacy_dirs.iter().find(|d| dir_has_migratable_state(d)) else {
+        return Ok(None);
+    };
+    if primary.exists()
+        && (primary.join("peer_identity").is_dir() || primary.join("attachments").is_dir())
+    {
+        return Err(format!(
+            "refusing to overwrite partial target data directory {}",
+            primary.display()
+        ));
+    }
+    let parent = primary
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("invalid target data directory {}", primary.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stage = parent.join(format!(".p4d-migrate-{}-{seq}.tmp", std::process::id()));
+    if stage.exists() {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    std::fs::create_dir_all(&stage)
+        .map_err(|err| format!("failed to create staging dir {}: {err}", stage.display()))?;
+
+    let stage_result = (|| -> Result<(), String> {
+        let legacy_peer = legacy.join("peer_identity");
+        if legacy_peer.is_dir() {
+            copy_dir_recursive_preserving_files(&legacy_peer, &stage.join("peer_identity"))?;
+        }
+        let legacy_attachments = legacy.join("attachments");
+        if legacy_attachments.is_dir() {
+            copy_dir_recursive_preserving_files(&legacy_attachments, &stage.join("attachments"))?;
+        }
+        for pref in MIGRATABLE_PREF_FILES {
+            let src = legacy.join(pref);
+            if src.is_file() {
+                std::fs::copy(&src, stage.join(pref)).map_err(|err| {
+                    format!("failed to copy {} into staging dir: {err}", src.display())
+                })?;
+            }
+        }
+        let legacy_db = legacy.join("workbench.db");
+        if legacy_db.is_file() {
+            let staged_db = stage.join("workbench.db");
+            snapshot_sqlite_db_for_migration(&legacy_db, &staged_db)?;
+            migrate_uncategorized_default_path_in_new_db(&staged_db);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = stage_result {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(err);
+    }
+
+    if !primary.exists() {
+        if let Err(err) = std::fs::rename(&stage, primary) {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(format!(
+                "failed to activate migrated data dir {} -> {}: {err}",
+                stage.display(),
+                primary.display()
+            ));
+        }
+    } else {
+        // Target directory already existed empty: move non-DB items first and `workbench.db` last.
+        let move_result = (|| -> Result<(), String> {
+            for name in ["peer_identity", "attachments"] {
+                let src = stage.join(name);
+                if src.exists() {
+                    std::fs::rename(&src, primary.join(name)).map_err(|err| {
+                        format!("failed to move {name} into {}: {err}", primary.display())
+                    })?;
+                }
+            }
+            for pref in MIGRATABLE_PREF_FILES {
+                let src = stage.join(pref);
+                if src.is_file() {
+                    std::fs::rename(&src, primary.join(pref)).map_err(|err| {
+                        format!("failed to move {pref} into {}: {err}", primary.display())
+                    })?;
+                }
+            }
+            let staged_db = stage.join("workbench.db");
+            if staged_db.is_file() {
+                std::fs::rename(&staged_db, primary.join("workbench.db")).map_err(|err| {
+                    format!(
+                        "failed to move workbench.db into {}: {err}",
+                        primary.display()
+                    )
+                })?;
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&stage);
+        move_result?;
+    }
+
+    Ok(Some(primary.join("workbench.db")))
+}
+
+/// Runs one-time smooth migration from the legacy `gpui-harness-workbench/` data directory to
+/// `p4d/` before opening SQLite or sibling preferences. Never called for explicit `--db-path`
+/// or M0 replay/in-memory runs (`WO-155`).
+pub fn migrate_default_data_dir_if_needed() -> Result<Option<PathBuf>, String> {
+    let (primary, legacy_dirs) = resolve_default_data_dir_candidates();
+    migrate_legacy_data_dir_to_primary(&primary, &legacy_dirs)
 }
 
 /// Formats a transcript message timestamp from its persisted `created_at_ms`:
@@ -5491,7 +5778,7 @@ impl WorkbenchDb {
         Ok(deleted)
     }
 
-    /// Lightweight active thread listing for the MCP `sb_list_threads` tool (`WO-137A`).
+    /// Lightweight active thread listing for the MCP `p4d_list_threads` tool (`WO-137A`).
     pub fn list_mcp_threads(
         &self,
         workspace_id: Option<&str>,
@@ -13219,5 +13506,74 @@ mod tests {
 
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo_155_legacy_data_dir_migration_preserves_wal_db_identity_attachments_and_prefs() {
+        let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "p4d-wo155-migrate-{}-{seq}",
+            std::process::id()
+        ));
+        let legacy = root.join("gpui-harness-workbench");
+        let primary = root.join("p4d");
+        std::fs::create_dir_all(legacy.join("peer_identity")).unwrap();
+        std::fs::create_dir_all(legacy.join("attachments")).unwrap();
+
+        // Populate a real WAL-mode SQLite database plus sibling identity/attachments/prefs.
+        let legacy_db_path = legacy.join("workbench.db");
+        {
+            let mut db = WorkbenchDb::open(&legacy_db_path).expect("open legacy db");
+            db.set_preference("theme_sentinel", "cyber-blue", 1_700_000_000_000)
+                .expect("write pref");
+        }
+        std::fs::write(legacy.join("peer_identity/host_identity.json"), r#"{"host_id":"wb-test"}"#)
+            .unwrap();
+        std::fs::write(legacy.join("attachments/sample.txt"), b"hello-attachment").unwrap();
+        std::fs::write(legacy.join("theme-preference.txt"), "dark\n").unwrap();
+        std::fs::write(legacy.join("ui-preferences.conf"), "font_size=15\n").unwrap();
+
+        // Before migration, selector smoothly falls back to legacy.
+        assert_eq!(select_default_data_dir(&primary, &[legacy.clone()]), legacy);
+
+        // First migration copies everything atomically into `p4d/` and leaves legacy untouched.
+        let migrated = migrate_legacy_data_dir_to_primary(&primary, &[legacy.clone()])
+            .expect("migration succeeds");
+        assert_eq!(migrated, Some(primary.join("workbench.db")));
+        assert_eq!(select_default_data_dir(&primary, &[legacy.clone()]), primary);
+
+        let reopened = WorkbenchDb::open(primary.join("workbench.db")).expect("open migrated db");
+        assert_eq!(
+            reopened.get_preference("theme_sentinel").unwrap().as_deref(),
+            Some("cyber-blue")
+        );
+        drop(reopened);
+
+        assert_eq!(
+            std::fs::read_to_string(primary.join("peer_identity/host_identity.json")).unwrap(),
+            r#"{"host_id":"wb-test"}"#
+        );
+        assert_eq!(
+            std::fs::read(primary.join("attachments/sample.txt")).unwrap(),
+            b"hello-attachment"
+        );
+        assert_eq!(
+            std::fs::read_to_string(primary.join("theme-preference.txt")).unwrap(),
+            "dark\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(primary.join("ui-preferences.conf")).unwrap(),
+            "font_size=15\n"
+        );
+        // Legacy directory remains intact as a non-destructive backup.
+        assert!(legacy_db_path.is_file());
+
+        // Second migration call is an idempotent no-op.
+        assert_eq!(
+            migrate_legacy_data_dir_to_primary(&primary, &[legacy.clone()]).unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

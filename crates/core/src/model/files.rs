@@ -1048,6 +1048,7 @@ mod tests {
         for url in [
             "https://example.com/a.apk#L10",
             "mailto:help@app.test",
+            "p4d://local/threads/1",
             "sb://local/threads/1",
         ] {
             assert_eq!(LocalFileLink::parse(url), None);
@@ -1071,7 +1072,7 @@ mod tests {
     #[test]
     fn wo_143_reveal_ignored_apk_is_lazy_and_keeps_the_target_past_the_cap() {
         let root = temp_workspace("ignored-apk");
-        let rel = "dist/android/sb-android-arm64-debug.apk";
+        let rel = "dist/android/p4d-android-arm64-debug.apk";
         let dir = root.join("dist/android");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();

@@ -1,4 +1,4 @@
-//! Per-peer fine-grained authorization model, `PeerContext`, and `sbpair2:` permissioned
+//! Per-peer fine-grained authorization model, `PeerContext`, and `p4dpair2:` permissioned
 //! pairing code codec (`WO-119A-1` / `WO-130`).
 //!
 //! Security invariants:
@@ -6,7 +6,7 @@
 //!   business RPCs.
 //! - [`PeerContext`] is constructed exclusively by the server from an authenticated mTLS stream
 //!   (`stream.peer()`) and deliberately does NOT implement `Deserialize`.
-//! - `sbpair2:` codes carry a 32-byte CSPRNG secret (redacted from `Debug` output) and a
+//! - `p4dpair2:` codes carry a 32-byte CSPRNG secret (redacted from `Debug` output) and a
 //!   non-leaking count/tag summary + deterministic `grant_digest`; local filesystem paths are
 //!   never encoded into pairing codes.
 
@@ -25,14 +25,24 @@ use super::policy::validate_opaque_remote_id;
 use super::PeerError;
 use crate::model::HarnessKind;
 
-/// String prefix identifying version-2 permissioned out-of-band SchrodingerBox pairing codes.
-pub const PAIRING_V2_PREFIX: &str = "sbpair2:";
+/// String prefix identifying version-2 permissioned out-of-band Pocket4D pairing codes.
+pub const PAIRING_V2_PREFIX: &str = "p4dpair2:";
+/// Legacy SchrodingerBox version-2 pairing code prefix accepted for backward-compatible decoding.
+pub const LEGACY_SB_PAIRING_V2_PREFIX: &str = "sbpair2:";
 /// Legacy version-2 pairing code prefix accepted for backward-compatible decoding.
 pub const LEGACY_PAIRING_V2_PREFIX: &str = "wbpair2:";
 /// Wire schema version embedded inside [`PairingV2Payload`].
 pub const PAIRING_V2_VERSION: u8 = 2;
-/// Maximum allowed length of an `sbpair2:` pairing code string before decoding (16 KiB).
+/// Maximum allowed length of a `p4dpair2:` pairing code string before decoding (16 KiB).
 const MAX_PAIRING_V2_CODE_LEN: usize = 16 * 1024;
+
+/// Returns `true` when `raw` starts with the primary `p4dpair2:` or legacy `sbpair2:` / `wbpair2:` prefix.
+pub fn is_pairing_v2_code_prefix(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with(PAIRING_V2_PREFIX)
+        || trimmed.starts_with(LEGACY_SB_PAIRING_V2_PREFIX)
+        || trimmed.starts_with(LEGACY_PAIRING_V2_PREFIX)
+}
 /// Maximum allowed model identifier length inside a grant draft.
 const MAX_MODEL_ID_LEN: usize = 256;
 
@@ -602,7 +612,7 @@ pub fn generate_pairing_v2_secret_hex() -> Result<String, PeerError> {
     let rng = SystemRandom::new();
     let mut bytes = [0u8; 32];
     rng.fill(&mut bytes)
-        .map_err(|_| PeerError::Crypto("OS CSPRNG failed to generate sbpair2 secret".into()))?;
+        .map_err(|_| PeerError::Crypto("OS CSPRNG failed to generate p4dpair2 secret".into()))?;
     Ok(encode_lower_hex(&bytes))
 }
 
@@ -644,7 +654,7 @@ fn sanitize_v2_endpoints(endpoints: Vec<String>) -> Result<Vec<String>, PeerErro
 fn validate_pairing_v2_payload(payload: &PairingV2Payload) -> Result<(), PeerError> {
     if payload.version != PAIRING_V2_VERSION {
         return Err(PeerError::InvalidInput(format!(
-            "unsupported sbpair2 payload version {}",
+            "unsupported p4dpair2 payload version {}",
             payload.version
         )));
     }
@@ -653,20 +663,20 @@ fn validate_pairing_v2_payload(payload: &PairingV2Payload) -> Result<(), PeerErr
     let secret = payload.secret.trim();
     if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(PeerError::InvalidInput(
-            "sbpair2 secret must be a 32-byte (64-hex-char) random token".into(),
+            "p4dpair2 secret must be a 32-byte (64-hex-char) random token".into(),
         ));
     }
     validate_host_id(&payload.issuer_host_id)?;
     if payload.issuer_display_name.trim().is_empty() {
         return Err(PeerError::InvalidInput(
-            "sbpair2 issuer_display_name must not be empty".into(),
+            "p4dpair2 issuer_display_name must not be empty".into(),
         ));
     }
     normalize_sha256_hex(&payload.issuer_fp)?;
     normalize_sha256_hex(&payload.grant_digest)?;
     if payload.expires_at_ms <= 0 {
         return Err(PeerError::InvalidInput(
-            "sbpair2 expires_at_ms must be positive".into(),
+            "p4dpair2 expires_at_ms must be positive".into(),
         ));
     }
     if payload.summary.workspace_count == 0
@@ -674,7 +684,7 @@ fn validate_pairing_v2_payload(payload: &PairingV2Payload) -> Result<(), PeerErr
         || payload.summary.model_count == 0
     {
         return Err(PeerError::InvalidInput(
-            "sbpair2 summary counts must all be positive".into(),
+            "p4dpair2 summary counts must all be positive".into(),
         ));
     }
     Ok(())
@@ -767,7 +777,7 @@ impl PeerInviteRedeemResponse {
     }
 }
 
-/// Encodes a validated [`PairingV2Payload`] into an `sbpair2:<base64url>` pairing code.
+/// Encodes a validated [`PairingV2Payload`] into a `p4dpair2:<base64url>` pairing code.
 pub fn encode_pairing_v2_code(payload: &PairingV2Payload) -> Result<String, PeerError> {
     let mut normalized = payload.clone();
     normalized.invite_id = normalized.invite_id.trim().to_string();
@@ -781,7 +791,7 @@ pub fn encode_pairing_v2_code(payload: &PairingV2Payload) -> Result<String, Peer
     validate_pairing_v2_payload(&normalized)?;
 
     let json = serde_json::to_vec(&normalized).map_err(|err| {
-        PeerError::InvalidInput(format!("failed to serialize sbpair2 payload: {err}"))
+        PeerError::InvalidInput(format!("failed to serialize p4dpair2 payload: {err}"))
     })?;
     Ok(format!(
         "{PAIRING_V2_PREFIX}{}",
@@ -789,28 +799,29 @@ pub fn encode_pairing_v2_code(payload: &PairingV2Payload) -> Result<String, Peer
     ))
 }
 
-/// Decodes and structurally validates an `sbpair2:<base64url>` (or legacy `wbpair2:<base64url>`)
+/// Decodes and structurally validates a `p4dpair2:<base64url>` (or legacy `sbpair2:` / `wbpair2:`)
 /// permissioned pairing code.
 pub fn decode_pairing_v2_code(code: &str) -> Result<PairingV2Payload, PeerError> {
     let trimmed = code.trim();
     if trimmed.len() > MAX_PAIRING_V2_CODE_LEN {
         return Err(PeerError::InvalidInput(
-            "sbpair2 pairing code exceeds maximum length".into(),
+            "p4dpair2 pairing code exceeds maximum length".into(),
         ));
     }
     let Some(encoded) = trimmed
         .strip_prefix(PAIRING_V2_PREFIX)
+        .or_else(|| trimmed.strip_prefix(LEGACY_SB_PAIRING_V2_PREFIX))
         .or_else(|| trimmed.strip_prefix(LEGACY_PAIRING_V2_PREFIX))
     else {
         return Err(PeerError::InvalidInput(format!(
-            "sbpair2 pairing code must start with '{PAIRING_V2_PREFIX}' or '{LEGACY_PAIRING_V2_PREFIX}'"
+            "p4dpair2 pairing code must start with '{PAIRING_V2_PREFIX}', '{LEGACY_SB_PAIRING_V2_PREFIX}', or '{LEGACY_PAIRING_V2_PREFIX}'"
         )));
     };
     let json_bytes = URL_SAFE_NO_PAD.decode(encoded.as_bytes()).map_err(|err| {
-        PeerError::InvalidInput(format!("invalid sbpair2 base64url payload: {err}"))
+        PeerError::InvalidInput(format!("invalid p4dpair2 base64url payload: {err}"))
     })?;
     let mut payload: PairingV2Payload = serde_json::from_slice(&json_bytes)
-        .map_err(|err| PeerError::InvalidInput(format!("invalid sbpair2 JSON: {err}")))?;
+        .map_err(|err| PeerError::InvalidInput(format!("invalid p4dpair2 JSON: {err}")))?;
     payload.invite_id = payload.invite_id.trim().to_string();
     payload.secret = payload.secret.trim().to_ascii_lowercase();
     payload.issuer_host_id = validate_host_id(&payload.issuer_host_id)?;

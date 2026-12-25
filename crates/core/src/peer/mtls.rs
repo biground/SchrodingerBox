@@ -40,7 +40,8 @@ use crate::store::WorkbenchDb;
 
 /// ALPN protocol negotiated for Workbench peer-to-peer mTLS streams.
 pub const PEER_ALPN_PROTOCOL: &[u8] = b"workbench-peer/1";
-/// ALPN protocol negotiated exclusively for first-time `sbpair2:` remote enrollment streams (`WO-130`).
+/// ALPN protocol negotiated exclusively for first-time `p4dpair2:` remote enrollment streams (`WO-130`).
+/// Wire bytes `b"sb-pair/1"` are frozen for cross-version TLS interoperability.
 pub const PAIR_ALPN_PROTOCOL: &[u8] = b"sb-pair/1";
 
 /// RFC 8410 Ed25519 SubjectPublicKeyInfo inner DER prefix (AlgorithmIdentifier + BIT STRING header).
@@ -458,7 +459,7 @@ impl ClientCertVerifier for PinnedClientCertVerifier {
 }
 
 /// Custom `ServerCertVerifier` for first-time `sb-pair/1` enrollment: strictly pins the server's
-/// `issuer_host_id` + `issuer_cert_fp` from the decoded `sbpair2:` invite code.
+/// `issuer_host_id` + `issuer_cert_fp` from the decoded `p4dpair2:` invite code.
 #[derive(Debug)]
 struct PinnedFingerprintServerCertVerifier {
     expected_host_id: String,
@@ -541,7 +542,7 @@ impl ServerCertVerifier for PinnedFingerprintServerCertVerifier {
     }
 }
 
-/// Custom `ClientCertVerifier` for first-time `sb-pair/1` enrollment: requires a valid SB-format
+/// Custom `ClientCertVerifier` for first-time `sb-pair/1` enrollment: requires a valid Pocket4D-format
 /// self-signed Ed25519 client certificate and verifies TLS 1.3 `CertificateVerify` proof of key
 /// possession without querying `PeerTrustStore` (since the enrolling device is not paired yet).
 #[derive(Debug)]

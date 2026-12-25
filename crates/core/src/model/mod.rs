@@ -292,12 +292,17 @@ pub fn is_uncategorized_workspace_id(id: &str) -> bool {
 
 /// Returns the isolated fallback working directory for the built-in「未分类」workspace (`WO-113`).
 ///
-/// Prefers `<home>/.sb/uncategorized` and falls back to `<temp_dir>/sb-uncategorized` so Codex,
+/// Prefers `<home>/.p4d/uncategorized` and falls back to `<temp_dir>/p4d-uncategorized` so Codex,
 /// Pi, and agy processes always receive a valid `cwd` without touching any user repository.
 pub fn default_uncategorized_workspace_dir() -> std::path::PathBuf {
     resolve_user_home_dir()
-        .map(|home| home.join(".sb").join("uncategorized"))
-        .unwrap_or_else(|| std::env::temp_dir().join("sb-uncategorized"))
+        .map(|home| home.join(".p4d").join("uncategorized"))
+        .unwrap_or_else(|| std::env::temp_dir().join("p4d-uncategorized"))
+}
+
+/// Returns the legacy `<home>/.sb/uncategorized` default path used during data-directory migration.
+pub fn legacy_uncategorized_workspace_dir() -> Option<std::path::PathBuf> {
+    resolve_user_home_dir().map(|home| home.join(".sb").join("uncategorized"))
 }
 
 /// A local directory workspace grouping related threads.
@@ -894,7 +899,7 @@ pub struct InitialStoreSnapshot {
     /// Persisted default cloud Relay WSS URL (`M7-03`).
     #[serde(default)]
     pub peer_relay_url: Option<String>,
-    /// Persisted optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+    /// Persisted optional pre-shared access token for self-hosted `p4d-relay` (`WO-156`).
     #[serde(default)]
     pub peer_relay_token: Option<String>,
     /// Workspace-scoped cached `agy` native slash commands hydrated from `app_preferences` (`V3-10`).
@@ -915,7 +920,7 @@ pub struct InitialStoreSnapshot {
     /// Active Watch counts (`Armed` / `PendingDelivery`) keyed by `notify_thread_id` (`WO-151`).
     #[serde(default)]
     pub active_watch_counts: BTreeMap<String, usize>,
-    /// Live status snapshot of the SchrodingerBox external MCP Gateway (`WO-137A`).
+    /// Live status snapshot of the Pocket4D external MCP Gateway (`WO-137A`).
     #[serde(default)]
     pub mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot,
     /// Persisted system-level scheduled tasks (`Schema v21`, `WO-159`).
@@ -2601,13 +2606,13 @@ pub struct WorkbenchStore {
     pub peer_server_listen_addr: Option<String>,
     /// Configured default cloud Relay WSS URL persisted in SQLite `app_preferences` (`M7-03`).
     pub peer_relay_url: Option<String>,
-    /// Configured optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+    /// Configured optional pre-shared access token for self-hosted `p4d-relay` (`WO-156`).
     pub peer_relay_token: Option<String>,
     /// Whether the local host is currently registered online on `peer_relay_url` (`M7-03`).
     pub peer_relay_connected: bool,
     /// Human-readable status text for the local host's Relay registration daemon (`M7-03`).
     pub peer_relay_status_message: Option<String>,
-    /// Live status snapshot of the SchrodingerBox external MCP Gateway (`WO-137A` / `WO-137B`).
+    /// Live status snapshot of the Pocket4D external MCP Gateway (`WO-137A` / `WO-137B`).
     pub mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot,
     /// Persisted system-level scheduled tasks displayed in the dedicated sidebar section (`WO-159`).
     pub scheduled_tasks: Vec<crate::schedule::ScheduledTaskRecord>,
@@ -3007,7 +3012,7 @@ impl WorkbenchStore {
                     vec![
                         TranscriptItem::user(
                             "msg-hist-0a",
-                            "先把 SB 深浅青碧令牌与 0.70 圆角回退表固化到 core crate。",
+                            "先把 P4D 深浅青碧令牌与 0.70 圆角回退表固化到 core crate。",
                             "13:20",
                         ),
                         TranscriptItem::assistant(
@@ -3071,7 +3076,7 @@ impl WorkbenchStore {
                         id: "tool-web-1".into(),
                         category: ToolCategory::Web,
                         tool_name: "web".into(),
-                        summary: "对照 SB 视觉规范工具卡圆角与 Diff 着色令牌".into(),
+                        summary: "对照 P4D 视觉规范工具卡圆角与 Diff 着色令牌".into(),
                         status: ToolStatus::Succeeded,
                         line_count: None,
                         duration_ms: Some(640),

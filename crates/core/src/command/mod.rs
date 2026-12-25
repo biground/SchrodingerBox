@@ -20,12 +20,13 @@ use flume::{Receiver, Selector, Sender, TrySendError};
 
 use crate::control::{
     CodexToolCallBinding, ControlCall, ControlClient, ControlError, ControlOneshotSender,
-    ControlRequest, ControlResponse, DEFAULT_CONTROL_CHANNEL_CAPACITY, ENV_SB_CLI_PATH,
-    ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CLI_PATH,
-    ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN, EventSubscription,
-    EventSubscriptionRegistry, NamedPipeControlServer, PeerRpcControlReply, PendingTurnLaunch,
-    PendingTurnLaunchGuard, SessionControlCommand, SessionCredentialRegistry, SessionToolReply,
-    SubscriberFrame, discover_workbench_cli_binary,
+    ControlRequest, ControlResponse, DEFAULT_CONTROL_CHANNEL_CAPACITY, ENV_P4D_CLI_PATH,
+    ENV_P4D_CONTROL_PIPE, ENV_P4D_SESSION_TOKEN, ENV_SB_CLI_PATH, ENV_SB_CONTROL_PIPE,
+    ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CLI_PATH, ENV_WORKBENCH_CONTROL_PIPE,
+    ENV_WORKBENCH_SESSION_TOKEN, EventSubscription, EventSubscriptionRegistry,
+    NamedPipeControlServer, PeerRpcControlReply, PendingTurnLaunch, PendingTurnLaunchGuard,
+    SessionControlCommand, SessionCredentialRegistry, SessionToolReply, SubscriberFrame,
+    discover_workbench_cli_binary,
 };
 use crate::delegation::{
     DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES, DEFAULT_THREAD_READ_RESULT_MAX_BYTES,
@@ -153,7 +154,9 @@ use crate::peer::rpc::{
     VerifyFileBytesGrantParams, VerifyFileBytesGrantResponse,
     canonical_remote_delegate_payload_hash_with_worktree,
 };
-use crate::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler};
+use crate::process::{
+    ENV_P4D_PARENT_PID, ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler,
+};
 use crate::store::{
     InteractionResolveAction, StoreError, StoredTranscriptForkRow, WorkbenchDb, truncate_utf8_bytes,
     unix_epoch_ms,
@@ -1761,7 +1764,7 @@ struct CoreWorker {
     remote_watch_subscribers: HashMap<String, Vec<RemoteWatchSubscriber>>,
     /// Configured default cloud Relay WSS URL persisted in SQLite `app_preferences` (`M7-03`).
     peer_relay_url: Option<String>,
-    /// Configured optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+    /// Configured optional pre-shared access token for self-hosted `p4d-relay` (`WO-156`).
     peer_relay_token: Option<String>,
     /// Outer TLS trust config for outbound WSS Relay connections (`M7-03`).
     peer_relay_tls: RelayTlsConfig,

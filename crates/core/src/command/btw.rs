@@ -434,7 +434,11 @@ fn build_btw_command(spec: &BtwCliSpec, cwd: Option<&Path>) -> Command {
     apply_sanitized_harness_env(&mut cmd, &spec.extra_env);
     // Explicitly scrub all session-control environment variables after `extra_env` so isolated
     // `/btw` processes can never access main-session control pipes or bearer tokens.
-    cmd.env_remove(ENV_SB_CONTROL_PIPE)
+    cmd.env_remove(ENV_P4D_CONTROL_PIPE)
+        .env_remove(ENV_P4D_SESSION_TOKEN)
+        .env_remove(ENV_P4D_CLI_PATH)
+        .env_remove(ENV_P4D_PARENT_PID)
+        .env_remove(ENV_SB_CONTROL_PIPE)
         .env_remove(ENV_SB_SESSION_TOKEN)
         .env_remove(ENV_SB_CLI_PATH)
         .env_remove(ENV_SB_PARENT_PID)

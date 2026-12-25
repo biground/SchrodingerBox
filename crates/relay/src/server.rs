@@ -29,8 +29,9 @@ use crate::config::{RelayConfig, RelayTlsMode};
 use crate::error::RelayError;
 use crate::limiter::TokenBucket;
 use crate::protocol::{
-    ControlClientMessage, ControlServerMessage, HEADER_RELAY_AUTH_TOKEN, RelayRoute,
-    TunnelControlMessage, close_codes, parse_request_route,
+    ControlClientMessage, ControlServerMessage, HEADER_RELAY_AUTH_TOKEN,
+    LEGACY_HEADER_RELAY_AUTH_TOKEN, RelayRoute, TunnelControlMessage, close_codes,
+    parse_request_route,
 };
 
 const CONTROL_CHANNEL_CAPACITY: usize = 64;
@@ -1261,15 +1262,32 @@ fn register_slot_sync(
 }
 
 fn extract_relay_auth_token(headers: &HeaderMap) -> Result<Option<&str>, ()> {
-    let custom = match headers.get(HEADER_RELAY_AUTH_TOKEN) {
-        None => None,
-        Some(val) => {
-            let raw = val.to_str().map_err(|_| ())?.trim();
-            if raw.is_empty() {
+    let parse_header = |name: &str| -> Result<Option<&str>, ()> {
+        match headers.get(name) {
+            None => Ok(None),
+            Some(val) => {
+                let raw = val.to_str().map_err(|_| ())?.trim();
+                if raw.is_empty() {
+                    Err(())
+                } else {
+                    Ok(Some(raw))
+                }
+            }
+        }
+    };
+    let primary = parse_header(HEADER_RELAY_AUTH_TOKEN)?;
+    let legacy = parse_header(LEGACY_HEADER_RELAY_AUTH_TOKEN)?;
+    let custom = match (primary, legacy) {
+        (Some(a), Some(b)) => {
+            if constant_time_eq(a.as_bytes(), b.as_bytes()) {
+                Some(a)
+            } else {
                 return Err(());
             }
-            Some(raw)
         }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     };
     let bearer = match headers.get(AUTHORIZATION) {
         None => None,

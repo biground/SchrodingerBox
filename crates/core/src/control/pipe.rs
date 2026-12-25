@@ -29,17 +29,24 @@ use crate::model::HarnessKind;
 use crate::process::discovery::executable_file;
 
 /// Primary environment variable providing the local control endpoint path to Pi / agy / CLI processes.
-pub const ENV_SB_CONTROL_PIPE: &str = "SB_CONTROL_PIPE";
+pub const ENV_P4D_CONTROL_PIPE: &str = "P4D_CONTROL_PIPE";
 /// Primary environment variable providing the 256-bit single-session bearer token.
+pub const ENV_P4D_SESSION_TOKEN: &str = "P4D_SESSION_TOKEN";
+/// Primary environment variable providing the resolved `p4d-cli` binary path when available.
+pub const ENV_P4D_CLI_PATH: &str = "P4D_CLI_PATH";
+
+/// Legacy alias for [`ENV_P4D_CONTROL_PIPE`] retained for backwards compatibility.
+pub const ENV_SB_CONTROL_PIPE: &str = "SB_CONTROL_PIPE";
+/// Legacy alias for [`ENV_P4D_SESSION_TOKEN`] retained for backwards compatibility.
 pub const ENV_SB_SESSION_TOKEN: &str = "SB_SESSION_TOKEN";
-/// Primary environment variable providing the resolved `sb-cli` binary path when available.
+/// Legacy alias for [`ENV_P4D_CLI_PATH`] retained for backwards compatibility.
 pub const ENV_SB_CLI_PATH: &str = "SB_CLI_PATH";
 
-/// Legacy alias for [`ENV_SB_CONTROL_PIPE`] retained for backwards compatibility.
+/// Legacy alias for [`ENV_P4D_CONTROL_PIPE`] retained for backwards compatibility.
 pub const ENV_WORKBENCH_CONTROL_PIPE: &str = "WORKBENCH_CONTROL_PIPE";
-/// Legacy alias for [`ENV_SB_SESSION_TOKEN`] retained for backwards compatibility.
+/// Legacy alias for [`ENV_P4D_SESSION_TOKEN`] retained for backwards compatibility.
 pub const ENV_WORKBENCH_SESSION_TOKEN: &str = "WORKBENCH_SESSION_TOKEN";
-/// Legacy alias for [`ENV_SB_CLI_PATH`] retained for backwards compatibility.
+/// Legacy alias for [`ENV_P4D_CLI_PATH`] retained for backwards compatibility.
 pub const ENV_WORKBENCH_CLI_PATH: &str = "WORKBENCH_CLI_PATH";
 
 /// Maximum newline-delimited JSON request frame accepted over the local Named Pipe (256 KiB).
@@ -365,7 +372,7 @@ impl SessionCredentialRegistry {
     }
 }
 
-/// Wire request frame sent by `sb-cli` over the local control endpoint.
+/// Wire request frame sent by `p4d-cli` over the local control endpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipeControlRequest {
     pub token: String,
@@ -464,11 +471,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn discover_cli_binary_with_env_and_dirs(
+    p4d_env: Option<&std::ffi::OsStr>,
     sb_env: Option<&std::ffi::OsStr>,
     legacy_env: Option<&std::ffi::OsStr>,
     search_dirs: &[PathBuf],
 ) -> Option<PathBuf> {
-    for raw in [sb_env, legacy_env].into_iter().flatten() {
+    for raw in [p4d_env, sb_env, legacy_env].into_iter().flatten() {
         if raw.is_empty() {
             continue;
         }
@@ -478,16 +486,21 @@ fn discover_cli_binary_with_env_and_dirs(
         }
     }
     let primary_name = if cfg!(windows) {
+        "p4d-cli.exe"
+    } else {
+        "p4d-cli"
+    };
+    let legacy_sb_name = if cfg!(windows) {
         "sb-cli.exe"
     } else {
         "sb-cli"
     };
-    let legacy_name = if cfg!(windows) {
+    let legacy_wb_name = if cfg!(windows) {
         "workbench-cli.exe"
     } else {
         "workbench-cli"
     };
-    for exe_name in [primary_name, legacy_name] {
+    for exe_name in [primary_name, legacy_sb_name, legacy_wb_name] {
         for dir in search_dirs {
             let candidate = dir.join(exe_name);
             if executable_file(&candidate) {
@@ -498,9 +511,10 @@ fn discover_cli_binary_with_env_and_dirs(
     None
 }
 
-/// Attempts to locate the sibling `sb-cli` binary (with fallback to legacy `workbench-cli`)
+/// Attempts to locate the sibling `p4d-cli` binary (with fallback to legacy `sb-cli` / `workbench-cli`)
 /// for environment injection.
 pub fn discover_workbench_cli_binary() -> Option<PathBuf> {
+    let p4d_env = std::env::var_os(ENV_P4D_CLI_PATH);
     let sb_env = std::env::var_os(ENV_SB_CLI_PATH);
     let legacy_env = std::env::var_os(ENV_WORKBENCH_CLI_PATH);
     let mut search_dirs = Vec::new();
@@ -517,7 +531,12 @@ pub fn discover_workbench_cli_binary() -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         search_dirs.extend(std::env::split_paths(&path_var));
     }
-    discover_cli_binary_with_env_and_dirs(sb_env.as_deref(), legacy_env.as_deref(), &search_dirs)
+    discover_cli_binary_with_env_and_dirs(
+        p4d_env.as_deref(),
+        sb_env.as_deref(),
+        legacy_env.as_deref(),
+        &search_dirs,
+    )
 }
 
 /// Generates a unique local control endpoint for a `CoreRuntime` instance.
@@ -530,7 +549,7 @@ pub fn next_control_pipe_name() -> Result<String, PipeControlError> {
     #[cfg(windows)]
     {
         Ok(format!(
-            r"\\.\pipe\gpui-workbench-ctrl-{pid}-{seq}-{suffix}"
+            r"\\.\pipe\p4d-ctrl-{pid}-{seq}-{suffix}"
         ))
     }
     #[cfg(unix)]
@@ -542,11 +561,11 @@ pub fn next_control_pipe_name() -> Result<String, PipeControlError> {
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|root| root.is_absolute() && root.is_dir())
-            .map(|root| root.join("gpui-harness-workbench"))
+            .map(|root| root.join("p4d"))
             .filter(|dir| {
                 std::os::unix::net::SocketAddr::from_pathname(dir.join(&filename)).is_ok()
             })
-            .unwrap_or_else(|| PathBuf::from(format!("/tmp/gpui-harness-workbench-{uid}")));
+            .unwrap_or_else(|| PathBuf::from(format!("/tmp/p4d-{uid}")));
         if let Err(err) = std::fs::DirBuilder::new().mode(0o700).create(&dir)
             && err.kind() != std::io::ErrorKind::AlreadyExists
         {
@@ -1744,12 +1763,12 @@ mod tests {
     }
 
     #[test]
-    fn wo_111_discover_cli_binary_prefers_sb_env_and_bin_with_workbench_fallback() {
+    fn wo_155_discover_cli_binary_prefers_p4d_over_sb_and_workbench_fallback() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!(
-            "sb-cli-discover-test-{}-{nanos}",
+            "p4d-cli-discover-test-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("create temp discover dir");
@@ -1767,6 +1786,7 @@ mod tests {
             p
         };
 
+        let env_p4d = make_exec("custom-p4d-cli.exe");
         let env_sb = make_exec("custom-sb-cli.exe");
         let env_legacy = make_exec("custom-workbench-cli.exe");
         let bin_legacy = make_exec(if cfg!(windows) {
@@ -1776,9 +1796,21 @@ mod tests {
         });
         let dirs = vec![dir.clone()];
 
-        // 1. SB_CLI_PATH wins over WORKBENCH_CLI_PATH and search directories.
+        // 1. P4D_CLI_PATH wins over SB_CLI_PATH, WORKBENCH_CLI_PATH, and search directories.
         assert_eq!(
             discover_cli_binary_with_env_and_dirs(
+                Some(env_p4d.as_os_str()),
+                Some(env_sb.as_os_str()),
+                Some(env_legacy.as_os_str()),
+                &dirs,
+            ),
+            Some(env_p4d)
+        );
+
+        // 2. SB_CLI_PATH fallback wins over WORKBENCH_CLI_PATH when P4D_CLI_PATH is unset/blank.
+        assert_eq!(
+            discover_cli_binary_with_env_and_dirs(
+                Some(std::ffi::OsStr::new("")),
                 Some(env_sb.as_os_str()),
                 Some(env_legacy.as_os_str()),
                 &dirs,
@@ -1786,9 +1818,10 @@ mod tests {
             Some(env_sb)
         );
 
-        // 2. WORKBENCH_CLI_PATH fallback works when SB_CLI_PATH is unset or blank.
+        // 3. WORKBENCH_CLI_PATH fallback works when P4D_CLI_PATH and SB_CLI_PATH are unset/blank.
         assert_eq!(
             discover_cli_binary_with_env_and_dirs(
+                None,
                 Some(std::ffi::OsStr::new("")),
                 Some(env_legacy.as_os_str()),
                 &dirs,
@@ -1796,21 +1829,30 @@ mod tests {
             Some(env_legacy)
         );
 
-        // 3. Directory search falls back to legacy workbench-cli when sb-cli is absent.
+        // 4. Directory search falls back to legacy workbench-cli -> sb-cli -> primary p4d-cli.
         assert_eq!(
-            discover_cli_binary_with_env_and_dirs(None, None, &dirs),
+            discover_cli_binary_with_env_and_dirs(None, None, None, &dirs),
             Some(bin_legacy)
         );
 
-        // 4. Once sb-cli exists in search dirs, it takes priority over legacy workbench-cli.
         let bin_sb = make_exec(if cfg!(windows) {
             "sb-cli.exe"
         } else {
             "sb-cli"
         });
         assert_eq!(
-            discover_cli_binary_with_env_and_dirs(None, None, &dirs),
+            discover_cli_binary_with_env_and_dirs(None, None, None, &dirs),
             Some(bin_sb)
+        );
+
+        let bin_p4d = make_exec(if cfg!(windows) {
+            "p4d-cli.exe"
+        } else {
+            "p4d-cli"
+        });
+        assert_eq!(
+            discover_cli_binary_with_env_and_dirs(None, None, None, &dirs),
+            Some(bin_p4d)
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -2031,7 +2031,7 @@ fn wo_156_relay_link_cross_crate_roundtrip_and_token_registration_e2e() {
             workbench_core::peer::format_relay_connection_link(url, &token).unwrap();
         assert_eq!(
             from_relay, from_core,
-            "workbench-relay and workbench-core must emit byte-identical sbrelay:// links"
+            "workbench-relay and workbench-core must emit byte-identical p4d-relay:// links"
         );
 
         let parsed_by_core = workbench_core::peer::parse_relay_connection_link(&format!(
@@ -2046,16 +2046,21 @@ fn wo_156_relay_link_cross_crate_roundtrip_and_token_registration_e2e() {
         assert_eq!(parsed_by_relay.token, token);
     }
 
-    // Trailing-dot sbrelay:// URI must canonicalize identically across both crates.
-    let dot_uri = format!("sbrelay://Relay.Example.COM.?token={token}");
-    assert_eq!(
-        workbench_relay::parse_relay_link(&dot_uri)
-            .unwrap()
-            .relay_url,
-        workbench_core::peer::parse_relay_connection_link(&dot_uri)
-            .unwrap()
-            .relay_url
-    );
+    // Trailing-dot p4d-relay:// (and legacy sbrelay://) URIs must canonicalize identically across both crates.
+    for dot_uri in [
+        format!("p4d-relay://Relay.Example.COM.?token={token}"),
+        format!("sb-relay://Relay.Example.COM.?token={token}"),
+        format!("sbrelay://Relay.Example.COM.?token={token}"),
+    ] {
+        assert_eq!(
+            workbench_relay::parse_relay_link(&dot_uri)
+                .unwrap()
+                .relay_url,
+            workbench_core::peer::parse_relay_connection_link(&dot_uri)
+                .unwrap()
+                .relay_url
+        );
+    }
 
     // Non-ASCII / Chinese input must return Err cleanly without panicking in either crate.
     for non_ascii in ["中中中中", "中文错误提示信息", "🔐🔐🔐🔐"] {
@@ -2112,7 +2117,7 @@ fn wo_156_relay_link_cross_crate_roundtrip_and_token_registration_e2e() {
         "expected auth failure message, got: {err_msg}"
     );
 
-    // 2) Importing the real sbrelay:// link registers BOTH Host A and Host B online.
+    // 2) Importing the real p4d-relay:// link registers BOTH Host A and Host B online.
     let link = workbench_relay::format_relay_link(&relay_url, &token).unwrap();
     let imported = workbench_core::peer::parse_relay_connection_link(&link).unwrap();
     for handle in [&host_a, &host_b] {

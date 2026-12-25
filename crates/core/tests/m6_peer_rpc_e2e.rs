@@ -1632,13 +1632,15 @@ fn codex_dynamic_tools_and_workbench_cli_transparent_cross_host_routing() {
     use std::path::Path;
     use std::process::Command;
     use workbench_core::control::{
-        ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CONTROL_PIPE,
-        ENV_WORKBENCH_SESSION_TOKEN, discover_workbench_cli_binary,
+        ENV_P4D_CONTROL_PIPE, ENV_P4D_SESSION_TOKEN, ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN,
+        ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN, discover_workbench_cli_binary,
     };
     use workbench_core::model::SubmitOrigin;
-    use workbench_core::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID};
+    use workbench_core::process::{
+        ENV_P4D_PARENT_PID, ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID,
+    };
 
-    // Resolve or build `sb-cli.exe`.
+    // Resolve or build `p4d-cli.exe`.
     let cli_bin = discover_workbench_cli_binary().unwrap_or_else(|| {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let workspace_root = manifest_dir
@@ -1646,14 +1648,14 @@ fn codex_dynamic_tools_and_workbench_cli_transparent_cross_host_routing() {
             .and_then(Path::parent)
             .expect("workspace root");
         let status = Command::new("cargo")
-            .args(["build", "--bin", "sb-cli"])
+            .args(["build", "--bin", "p4d-cli"])
             .current_dir(workspace_root)
             .status()
-            .expect("build sb-cli");
-        assert!(status.success(), "cargo build --bin sb-cli failed");
-        workspace_root.join("target").join("debug").join("sb-cli.exe")
+            .expect("build p4d-cli");
+        assert!(status.success(), "cargo build --bin p4d-cli failed");
+        workspace_root.join("target").join("debug").join("p4d-cli.exe")
     });
-    assert!(cli_bin.is_file(), "sb-cli.exe must exist");
+    assert!(cli_bin.is_file(), "p4d-cli.exe must exist");
 
     // Host B: standard shared host with mock Codex.
     let host_b = spawn_host_fixture("cli-b", "sws-cli-b", Duration::from_millis(15));
@@ -1879,7 +1881,7 @@ fn codex_dynamic_tools_and_workbench_cli_transparent_cross_host_routing() {
         json!("Secret-Free Shared Result From Host B")
     );
 
-    // 2. Real `sb-cli.exe` over Windows Named Pipe: cross-host `thread read` and `delegate start`.
+    // 2. Real `p4d-cli.exe` over Windows Named Pipe: cross-host `thread read` and `delegate start`.
     let pipe_name = handle_a
         .control_pipe_name()
         .expect("Named Pipe control server running")
@@ -1898,21 +1900,24 @@ fn codex_dynamic_tools_and_workbench_cli_transparent_cross_host_routing() {
             "--view",
             "result",
         ])
-        .env(ENV_SB_CONTROL_PIPE, &pipe_name)
-        .env(ENV_SB_SESSION_TOKEN, &cred.token)
+        .env(ENV_P4D_CONTROL_PIPE, &pipe_name)
+        .env(ENV_P4D_SESSION_TOKEN, &cred.token)
+        .env_remove(ENV_P4D_PARENT_PID)
+        .env_remove(ENV_SB_CONTROL_PIPE)
+        .env_remove(ENV_SB_SESSION_TOKEN)
         .env_remove(ENV_SB_PARENT_PID)
         .env_remove(ENV_WORKBENCH_CONTROL_PIPE)
         .env_remove(ENV_WORKBENCH_SESSION_TOKEN)
         .env_remove(ENV_WORKBENCH_PARENT_PID)
         .output()
-        .expect("run sb-cli thread read");
+        .expect("run p4d-cli thread read");
     assert!(
         read_out.status.success(),
-        "sb-cli thread read failed: {}",
+        "p4d-cli thread read failed: {}",
         String::from_utf8_lossy(&read_out.stderr)
     );
     let read_json: Value =
-        serde_json::from_slice(&read_out.stdout).expect("parse sb-cli thread read JSON");
+        serde_json::from_slice(&read_out.stdout).expect("parse p4d-cli thread read JSON");
     assert_eq!(
         read_json["result"]["content"],
         json!("Secret-Free Shared Result From Host B")
@@ -1929,23 +1934,26 @@ fn codex_dynamic_tools_and_workbench_cli_transparent_cross_host_routing() {
             "--request-id",
             "cli-remote-del-1",
             "--prompt",
-            "Delegate via real sb-cli.exe",
+            "Delegate via real p4d-cli.exe",
         ])
-        .env(ENV_SB_CONTROL_PIPE, &pipe_name)
-        .env(ENV_SB_SESSION_TOKEN, &cred.token)
+        .env(ENV_P4D_CONTROL_PIPE, &pipe_name)
+        .env(ENV_P4D_SESSION_TOKEN, &cred.token)
+        .env_remove(ENV_P4D_PARENT_PID)
+        .env_remove(ENV_SB_CONTROL_PIPE)
+        .env_remove(ENV_SB_SESSION_TOKEN)
         .env_remove(ENV_SB_PARENT_PID)
         .env_remove(ENV_WORKBENCH_CONTROL_PIPE)
         .env_remove(ENV_WORKBENCH_SESSION_TOKEN)
         .env_remove(ENV_WORKBENCH_PARENT_PID)
         .output()
-        .expect("run sb-cli delegate start");
+        .expect("run p4d-cli delegate start");
     assert!(
         del_out.status.success(),
-        "sb-cli delegate start failed: {}",
+        "p4d-cli delegate start failed: {}",
         String::from_utf8_lossy(&del_out.stderr)
     );
     let del_json: Value =
-        serde_json::from_slice(&del_out.stdout).expect("parse sb-cli delegate start JSON");
+        serde_json::from_slice(&del_out.stdout).expect("parse p4d-cli delegate start JSON");
     assert_eq!(del_json["ok"], json!(true));
     assert_eq!(del_json["delegation"]["phase"], json!("accepted"));
     wait_until(Duration::from_secs(5), || {

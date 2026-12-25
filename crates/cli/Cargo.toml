@@ -5,7 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [[bin]]
-name = "sb-cli"
+name = "p4d-cli"
 path = "src/main.rs"
 
 [dependencies]

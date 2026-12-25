@@ -790,13 +790,13 @@ async fn enforces_optional_relay_auth_token_on_register_and_dial() {
         other => panic!("expected HTTP 401 for unauthenticated dial, got {other:?}"),
     }
 
-    // 5) With valid x-sb-relay-token header, /dial succeeds and notifies host.
+    // 5) With valid x-p4d-relay-token header, /dial succeeds and notifies host.
     let dialer = try_ws(
         &format!("/dial/{host_id}"),
         &[(HEADER_RELAY_AUTH_TOKEN, secret_token)],
     )
     .await
-    .expect("valid x-sb-relay-token must allow dial");
+    .expect("valid x-p4d-relay-token must allow dial");
     match recv_text_json::<ControlServerMessage>(&mut ctrl).await {
         ControlServerMessage::IncomingTunnel { .. } => {}
         other => panic!("expected IncomingTunnel, got {other:?}"),

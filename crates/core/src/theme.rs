@@ -390,7 +390,7 @@ pub struct RadiusScale {
 }
 
 impl RadiusScale {
-    pub const SB_GPUI_FALLBACK: Self = Self {
+    pub const P4D_GPUI_FALLBACK: Self = Self {
         xs: 4.0,
         sm: 6.0,
         md: 8.0,
@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn fallback_radius_matches_0_70_table() {
-        let scale = RadiusScale::SB_GPUI_FALLBACK;
+        let scale = RadiusScale::P4D_GPUI_FALLBACK;
         assert_eq!(fallback_radius(6.0), scale.xs);
         assert_eq!(fallback_radius(9.0), scale.sm);
         assert_eq!(fallback_radius(12.0), scale.md);

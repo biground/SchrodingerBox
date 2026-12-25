@@ -236,8 +236,8 @@ async fn handle_sequenced_event(
                 is_streaming: false,
                 ..
             } => {
-                // Loop-prevention guard: never emit `sb.message.created` for replies written by
-                // `sb_reply_thread` (`external_reply` mode).
+                // Loop-prevention guard: never emit `p4d.message.created` for replies written by
+                // `p4d_reply_thread` (`external_reply` mode).
                 if id.starts_with(MCP_EXTERNAL_REPLY_ID_PREFIX) {
                     return;
                 }
@@ -414,7 +414,9 @@ async fn handle_sequenced_event(
 }
 
 fn subscription_matches(sub: &McpEventSubscriptionRecord, ev: &OutboundMcpEvent) -> bool {
-    if sub.event_name != ev.event_name {
+    if super::canonical_mcp_event_name(&sub.event_name)
+        != super::canonical_mcp_event_name(ev.event_name)
+    {
         return false;
     }
     let filter = sub.parsed_filter();

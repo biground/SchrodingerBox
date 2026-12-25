@@ -2218,16 +2218,19 @@ fn wo_119c2_remote_list_dir_read_file_and_list_changes_enforce_grants_and_sandbo
 }
 
 #[test]
-fn wo_130_sbpair2_prefix_and_legacy_wbpair2_compat() {
+fn wo_155_p4dpair2_prefix_and_legacy_sbpair2_wbpair2_compat() {
     use workbench_core::peer::{
-        LEGACY_PAIRING_CODE_PREFIX, LEGACY_PAIRING_V2_PREFIX, PAIRING_CODE_PREFIX,
-        PAIRING_CODE_VERSION, PAIRING_V2_VERSION, PairingPayload, PairingV2Payload,
-        PairingV2Summary, decode_pairing_code, encode_pairing_code, encode_pairing_v2_code,
+        LEGACY_PAIRING_CODE_PREFIX, LEGACY_PAIRING_V2_PREFIX, LEGACY_SB_PAIRING_CODE_PREFIX,
+        LEGACY_SB_PAIRING_V2_PREFIX, PAIRING_CODE_PREFIX, PAIRING_CODE_VERSION, PAIRING_V2_VERSION,
+        PairingPayload, PairingV2Payload, PairingV2Summary, decode_pairing_code,
+        encode_pairing_code, encode_pairing_v2_code,
     };
 
-    assert_eq!(PAIRING_V2_PREFIX, "sbpair2:");
+    assert_eq!(PAIRING_V2_PREFIX, "p4dpair2:");
+    assert_eq!(LEGACY_SB_PAIRING_V2_PREFIX, "sbpair2:");
     assert_eq!(LEGACY_PAIRING_V2_PREFIX, "wbpair2:");
-    assert_eq!(PAIRING_CODE_PREFIX, "sbpair1:");
+    assert_eq!(PAIRING_CODE_PREFIX, "p4dpair1:");
+    assert_eq!(LEGACY_SB_PAIRING_CODE_PREFIX, "sbpair1:");
     assert_eq!(LEGACY_PAIRING_CODE_PREFIX, "wbpair1:");
 
     let host = HostIdentity::generate_ephemeral().expect("host identity");
@@ -2252,21 +2255,21 @@ fn wo_130_sbpair2_prefix_and_legacy_wbpair2_compat() {
         grant_digest: draft.digest_hex(),
     };
 
-    let code_v2 = encode_pairing_v2_code(&payload_v2).expect("encode sbpair2");
-    assert!(code_v2.starts_with("sbpair2:"));
+    let code_v2 = encode_pairing_v2_code(&payload_v2).expect("encode p4dpair2");
+    assert!(code_v2.starts_with("p4dpair2:"));
     assert_eq!(
-        decode_pairing_v2_code(&code_v2).expect("decode sbpair2"),
+        decode_pairing_v2_code(&code_v2).expect("decode p4dpair2"),
         payload_v2
     );
 
-    let legacy_v2 = format!(
-        "wbpair2:{}",
-        code_v2.strip_prefix("sbpair2:").expect("sbpair2 prefix")
-    );
-    assert_eq!(
-        decode_pairing_v2_code(&legacy_v2).expect("decode legacy wbpair2"),
-        payload_v2
-    );
+    let b64_v2 = code_v2.strip_prefix("p4dpair2:").expect("p4dpair2 prefix");
+    for legacy_prefix in ["sbpair2:", "wbpair2:"] {
+        let legacy_v2 = format!("{legacy_prefix}{b64_v2}");
+        assert_eq!(
+            decode_pairing_v2_code(&legacy_v2).expect("decode legacy v2 pairing code"),
+            payload_v2
+        );
+    }
 
     let payload_v1 = PairingPayload {
         version: PAIRING_CODE_VERSION,
@@ -2278,24 +2281,24 @@ fn wo_130_sbpair2_prefix_and_legacy_wbpair2_compat() {
         expires_at_ms: 1_900_000_000_000,
         nonce: "a".repeat(64),
     };
-    let code_v1 = encode_pairing_code(&payload_v1).expect("encode sbpair1");
-    assert!(code_v1.starts_with("sbpair1:"));
+    let code_v1 = encode_pairing_code(&payload_v1).expect("encode p4dpair1");
+    assert!(code_v1.starts_with("p4dpair1:"));
     assert_eq!(
-        decode_pairing_code(&code_v1).expect("decode sbpair1"),
+        decode_pairing_code(&code_v1).expect("decode p4dpair1"),
         payload_v1
     );
-    let legacy_v1 = format!(
-        "wbpair1:{}",
-        code_v1.strip_prefix("sbpair1:").expect("sbpair1 prefix")
-    );
-    assert_eq!(
-        decode_pairing_code(&legacy_v1).expect("decode legacy wbpair1"),
-        payload_v1
-    );
+    let b64_v1 = code_v1.strip_prefix("p4dpair1:").expect("p4dpair1 prefix");
+    for legacy_prefix in ["sbpair1:", "wbpair1:"] {
+        let legacy_v1 = format!("{legacy_prefix}{b64_v1}");
+        assert_eq!(
+            decode_pairing_code(&legacy_v1).expect("decode legacy v1 pairing code"),
+            payload_v1
+        );
+    }
 }
 
 #[test]
-fn wo_130_sbpair2_remote_enrollment_over_tls_and_mtls_followup() {
+fn wo_130_p4dpair2_remote_enrollment_over_tls_and_mtls_followup() {
     use std::sync::Arc;
     use workbench_core::peer::{
         LivePeerTrustStore, PAIRING_V2_VERSION, PairingV2Payload, PairingV2Summary,
@@ -2346,7 +2349,7 @@ fn wo_130_sbpair2_remote_enrollment_over_tls_and_mtls_followup() {
         "sb-pair/1 must close connection when no active invite exists"
     );
 
-    // 2. Issue two active sbpair2: invites: inv_1 for redemption, inv_2 kept active so replay of
+    // 2. Issue two active p4dpair2: invites: inv_1 for redemption, inv_2 kept active so replay of
     //    inv_1 reaches the transactional redeem handler and returns `invite_already_redeemed`.
     server
         .try_send(UiCommand::GeneratePermissionedPairingCode {

@@ -89,7 +89,7 @@ pub struct PeerDialTarget {
     pub host_id: String,
     pub endpoints: Vec<String>,
     pub relay_url: Option<String>,
-    /// Optional pre-shared access token for self-hosted `sb-relay` (`WO-156`), attached ONLY
+    /// Optional pre-shared access token for self-hosted `p4d-relay` (`WO-156`), attached ONLY
     /// when dialing the user's matching configured relay. Redacted in `Debug` output.
     pub relay_auth_token: Option<String>,
     pub relay_tls: RelayTlsConfig,

@@ -46,7 +46,9 @@ use super::PeerError;
 /// HTTP upgrade header carrying the one-time tunnel attach token (`R-028` hygiene: never in query).
 pub const HEADER_TUNNEL_TOKEN: &str = "x-workbench-tunnel-token";
 /// Optional HTTP upgrade header carrying the self-hosted relay pre-shared access token (`WO-156`).
-pub const HEADER_RELAY_AUTH_TOKEN: &str = "x-sb-relay-token";
+pub const HEADER_RELAY_AUTH_TOKEN: &str = "x-p4d-relay-token";
+/// Legacy HTTP upgrade header name retained for cross-version relay compatibility.
+pub const LEGACY_HEADER_RELAY_AUTH_TOKEN: &str = "x-sb-relay-token";
 
 /// Maximum opaque binary payload emitted per WebSocket frame (stays comfortably below relay's
 /// default 256 KiB `max_frame_bytes` ceiling).
@@ -931,7 +933,7 @@ where
 }
 
 /// Spawns the host-side `workbench-relay` registration daemon with an optional pre-shared relay
-/// access token sent over HTTP upgrade headers (`Authorization: Bearer` + `x-sb-relay-token`, `WO-156`).
+/// access token sent over HTTP upgrade headers (`Authorization: Bearer` + `x-p4d-relay-token`, `WO-156`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_relay_registration_daemon_with_token<F>(
     rt: &tokio::runtime::Handle,

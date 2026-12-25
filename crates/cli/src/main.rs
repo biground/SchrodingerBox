@@ -1,9 +1,9 @@
-//! Control & system-scheduled-task trigger CLI (`sb-cli`).
+//! Control & system-scheduled-task trigger CLI (`p4d-cli`).
 //!
 //! - For interactive Harness sub-agent control (`delegate` / `thread`), exchanges newline-delimited
 //!   JSON over the local Named Pipe or Unix domain socket using the session bearer token.
 //! - For OS-triggered scheduled tasks (`schedule trigger|list|status|sync`), connects to a running
-//!   desktop `sb` instance via `schedule-endpoint.json` when available, and automatically falls
+//!   desktop `p4d` instance via `schedule-endpoint.json` when available, and automatically falls
 //!   back to headless standalone `CoreRuntime` execution when the desktop app is closed (`WO-159`).
 
 use std::fmt;
@@ -15,9 +15,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-const ENV_CONTROL_PIPE: &str = "SB_CONTROL_PIPE";
-const ENV_SESSION_TOKEN: &str = "SB_SESSION_TOKEN";
-const ENV_PARENT_PID: &str = "SB_PARENT_PID";
+const ENV_CONTROL_PIPE: &str = "P4D_CONTROL_PIPE";
+const ENV_SESSION_TOKEN: &str = "P4D_SESSION_TOKEN";
+const ENV_PARENT_PID: &str = "P4D_PARENT_PID";
+
+const LEGACY_SB_ENV_CONTROL_PIPE: &str = "SB_CONTROL_PIPE";
+const LEGACY_SB_ENV_SESSION_TOKEN: &str = "SB_SESSION_TOKEN";
+const LEGACY_SB_ENV_PARENT_PID: &str = "SB_PARENT_PID";
 
 const LEGACY_ENV_CONTROL_PIPE: &str = "WORKBENCH_CONTROL_PIPE";
 const LEGACY_ENV_SESSION_TOKEN: &str = "WORKBENCH_SESSION_TOKEN";
@@ -140,7 +144,7 @@ fn main() -> ExitCode {
     match run(&raw_args) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            eprintln!("sb-cli error: {err}");
+            eprintln!("p4d-cli error: {err}");
             ExitCode::from(err.exit_code)
         }
     }
@@ -149,7 +153,7 @@ fn main() -> ExitCode {
 fn run(raw_args: &[String]) -> Result<u8, CliError> {
     let parsed = parse_args(raw_args)?;
     for warning in &parsed.warnings {
-        eprintln!("sb-cli warning: {warning}");
+        eprintln!("p4d-cli warning: {warning}");
     }
 
     match parsed.action {
@@ -158,7 +162,7 @@ fn run(raw_args: &[String]) -> Result<u8, CliError> {
             Ok(EXIT_OK)
         }
         CliAction::Version => {
-            println!("sb-cli {}", env!("CARGO_PKG_VERSION"));
+            println!("p4d-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(EXIT_OK)
         }
         CliAction::Schedule(schedule_action) => run_schedule_action(
@@ -184,7 +188,13 @@ fn run(raw_args: &[String]) -> Result<u8, CliError> {
 
             let pipe_name = parsed
                 .pipe
-                .or_else(|| non_empty_env_with_fallback(ENV_CONTROL_PIPE, LEGACY_ENV_CONTROL_PIPE))
+                .or_else(|| {
+                    non_empty_env_with_fallbacks(
+                        ENV_CONTROL_PIPE,
+                        LEGACY_SB_ENV_CONTROL_PIPE,
+                        LEGACY_ENV_CONTROL_PIPE,
+                    )
+                })
                 .ok_or_else(|| {
                     CliError::usage(format!(
                         "missing control pipe name (pass --pipe or set {ENV_CONTROL_PIPE})"
@@ -193,7 +203,11 @@ fn run(raw_args: &[String]) -> Result<u8, CliError> {
             let token = parsed
                 .token
                 .or_else(|| {
-                    non_empty_env_with_fallback(ENV_SESSION_TOKEN, LEGACY_ENV_SESSION_TOKEN)
+                    non_empty_env_with_fallbacks(
+                        ENV_SESSION_TOKEN,
+                        LEGACY_SB_ENV_SESSION_TOKEN,
+                        LEGACY_ENV_SESSION_TOKEN,
+                    )
                 })
                 .unwrap_or_default();
 
@@ -323,7 +337,7 @@ fn run_schedule_action(
             let cli_path = std::env::current_exe()
                 .ok()
                 .or_else(discover_workbench_cli_binary)
-                .unwrap_or_else(|| PathBuf::from("sb-cli"));
+                .unwrap_or_else(|| PathBuf::from("p4d-cli"));
             let ctx = OsSchedulerContext::for_db(cli_path, db_path.clone(), now);
             let driver: Box<dyn OsSchedulerDriver> = if dry_run {
                 Box::new(NoopOsSchedulerDriver)
@@ -354,7 +368,7 @@ fn run_schedule_action(
                 "force": force,
             });
 
-            // Tier 1: If the desktop `sb` instance is running, dispatch live over its control pipe.
+            // Tier 1: If the desktop `p4d` instance is running, dispatch live over its control pipe.
             if !headless_only {
                 let endpoint_pair = if let (Some(p), Some(t)) =
                     (pipe_override.clone(), token_override.clone())
@@ -474,7 +488,7 @@ fn run_schedule_action(
                     let cli_path = std::env::current_exe()
                         .ok()
                         .or_else(discover_workbench_cli_binary)
-                        .unwrap_or_else(|| PathBuf::from("sb-cli"));
+                        .unwrap_or_else(|| PathBuf::from("p4d-cli"));
                     let ctx = OsSchedulerContext::for_db(cli_path, db_path.clone(), now);
                     let _ = rearm_triggered_task_with_driver(
                         &mut db,
@@ -615,24 +629,39 @@ fn emit_response(resp: &PipeResponseFrame, format: OutputFormat) -> Result<(), C
     Ok(())
 }
 
-fn resolve_env_value(primary: Option<&str>, fallback: Option<&str>) -> Option<String> {
+fn resolve_env_value(
+    primary: Option<&str>,
+    legacy_sb: Option<&str>,
+    legacy_wb: Option<&str>,
+) -> Option<String> {
     let clean = |v: Option<&str>| {
         v.map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    clean(primary).or_else(|| clean(fallback))
+    clean(primary)
+        .or_else(|| clean(legacy_sb))
+        .or_else(|| clean(legacy_wb))
 }
 
-fn non_empty_env_with_fallback(primary: &str, fallback: &str) -> Option<String> {
+fn non_empty_env_with_fallbacks(primary: &str, legacy_sb: &str, legacy_wb: &str) -> Option<String> {
     let primary_val = std::env::var(primary).ok();
-    let fallback_val = std::env::var(fallback).ok();
-    resolve_env_value(primary_val.as_deref(), fallback_val.as_deref())
+    let sb_val = std::env::var(legacy_sb).ok();
+    let wb_val = std::env::var(legacy_wb).ok();
+    resolve_env_value(
+        primary_val.as_deref(),
+        sb_val.as_deref(),
+        wb_val.as_deref(),
+    )
 }
 
 fn env_parent_pid() -> Option<u32> {
-    non_empty_env_with_fallback(ENV_PARENT_PID, LEGACY_ENV_PARENT_PID)
-        .and_then(|s| s.parse::<u32>().ok())
+    non_empty_env_with_fallbacks(
+        ENV_PARENT_PID,
+        LEGACY_SB_ENV_PARENT_PID,
+        LEGACY_ENV_PARENT_PID,
+    )
+    .and_then(|s| s.parse::<u32>().ok())
 }
 
 fn generate_default_request_id() -> String {
@@ -1439,14 +1468,14 @@ fn next_flag_value(raw_args: &[String], idx: &mut usize, flag: &str) -> Result<S
 
 fn usage_text() -> &'static str {
     concat!(
-        "sb-cli — local control CLI for 薛定谔的魔盒 (SchrodingerBox / SB)\n\n",
+        "p4d-cli — local control CLI for 哆啦A梦的四次元口袋 (Pocket4D / p4d)\n\n",
         "USAGE:\n",
-        "  sb-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n\n",
+        "  p4d-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n\n",
         "GLOBAL OPTIONS:\n",
-        "  --pipe <name>            Named Pipe or Unix socket path (default: $SB_CONTROL_PIPE)\n",
-        "  --token <hex>            Session bearer token (default: $SB_SESSION_TOKEN)\n",
+        "  --pipe <name>            Named Pipe or Unix socket path (default: $P4D_CONTROL_PIPE)\n",
+        "  --token <hex>            Session bearer token (default: $P4D_SESSION_TOKEN)\n",
         "  --format <json|compact>  Output format (default: json)\n",
-        "  --watch-parent-pid <pid> Exit immediately if parent PID terminates (default: $SB_PARENT_PID)\n",
+        "  --watch-parent-pid <pid> Exit immediately if parent PID terminates (default: $P4D_PARENT_PID)\n",
         "  --timeout-ms <ms>        Pipe connect timeout in ms (default: 5000)\n",
         "  -h, --help               Show this help\n",
         "  -V, --version            Show version\n\n",
@@ -2097,28 +2126,32 @@ mod tests {
         let instructions = workbench_core::harness::workbench_cli_system_instructions();
         assert!(
             !instructions.to_ascii_lowercase().contains("codexhost"),
-            "sb-cli instructions must never reference CodexHost"
+            "p4d-cli instructions must never reference CodexHost"
         );
         assert!(
             !instructions.contains("GPUI Harness Workbench"),
-            "sb-cli instructions must use SchrodingerBox branding"
+            "p4d-cli instructions must use Pocket4D branding"
         );
         assert!(
-            !instructions.contains("workbench-cli"),
-            "sb-cli instructions must reference sb-cli rather than workbench-cli"
+            !instructions.contains("SchrodingerBox"),
+            "p4d-cli instructions must use Pocket4D branding"
         );
-        assert!(instructions.contains("SchrodingerBox"));
-        assert!(instructions.contains("$SB_CLI_PATH"));
-        assert!(instructions.contains("$env:SB_CLI_PATH"));
-        assert!(instructions.contains("sb://local/threads/"));
-        assert!(instructions.contains("Real sb-cli subcommands:"));
+        assert!(
+            !instructions.contains("workbench-cli") && !instructions.contains("sb-cli"),
+            "p4d-cli instructions must reference p4d-cli rather than legacy CLI names"
+        );
+        assert!(instructions.contains("Pocket4D"));
+        assert!(instructions.contains("$P4D_CLI_PATH"));
+        assert!(instructions.contains("$env:P4D_CLI_PATH"));
+        assert!(instructions.contains("p4d://local/threads/"));
+        assert!(instructions.contains("Real p4d-cli subcommands:"));
         assert!(
             !instructions.contains("--watch-timeout-ms") && !instructions.contains("--ttl-ms"),
-            "WO-151: sb-cli instructions must omit deprecated watch timeout flags"
+            "WO-151: p4d-cli instructions must omit deprecated watch timeout flags"
         );
 
         // Verify every documented subcommand and flag in the instructions parses cleanly
-        // against the real `sb-cli` parser.
+        // against the real `p4d-cli` parser.
         let cases: &[(&[&str], &str)] = &[
             (
                 &[
@@ -2163,7 +2196,7 @@ mod tests {
                     "thread",
                     "read",
                     "--thread-id",
-                    "sb://local/threads/thr-1",
+                    "p4d://local/threads/thr-1",
                     "--view",
                     "result",
                     "--host",
@@ -2488,21 +2521,25 @@ mod tests {
     }
 
     #[test]
-    fn wo_111_sb_env_primary_and_legacy_workbench_fallback() {
+    fn wo_155_p4d_env_primary_and_legacy_sb_workbench_fallbacks() {
         assert_eq!(
-            resolve_env_value(Some("sb-pipe"), Some("legacy-pipe")).as_deref(),
+            resolve_env_value(Some("p4d-pipe"), Some("sb-pipe"), Some("legacy-pipe")).as_deref(),
+            Some("p4d-pipe")
+        );
+        assert_eq!(
+            resolve_env_value(Some("  "), Some("sb-pipe"), Some("legacy-pipe")).as_deref(),
             Some("sb-pipe")
         );
         assert_eq!(
-            resolve_env_value(Some("  "), Some("legacy-pipe")).as_deref(),
+            resolve_env_value(None, Some("  "), Some("legacy-pipe")).as_deref(),
             Some("legacy-pipe")
         );
         assert_eq!(
-            resolve_env_value(None, Some(" legacy-tok ")).as_deref(),
+            resolve_env_value(None, None, Some(" legacy-tok ")).as_deref(),
             Some("legacy-tok")
         );
-        assert_eq!(resolve_env_value(None, Some("   ")), None);
-        assert_eq!(resolve_env_value(None, None), None);
+        assert_eq!(resolve_env_value(None, None, Some("   ")), None);
+        assert_eq!(resolve_env_value(None, None, None), None);
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub struct RelayConfig {
     /// `require_dial_auth` is enabled or whenever a client supplies a token header).
     pub auth_token: Option<String>,
     /// When `true` alongside `auth_token`, `/dial` also strictly requires the access token.
-    /// Defaults to `false` so mobile `sbpair2:` QR pairing can dial an already-registered host slot
+    /// Defaults to `false` so mobile `p4dpair2:` QR pairing can dial an already-registered host slot
     /// while inner pinned mTLS still authenticates the peer end-to-end.
     pub require_dial_auth: bool,
     pub max_global_conns: usize,
