@@ -20,10 +20,10 @@ use workbench_core::model::{
 };
 
 use crate::shell::shortcuts::ShellFocusRegion;
-use crate::store::{RowKey, UiStore};
+use crate::store::{PageDirection, RowKey, UiStore};
 use crate::window::SettingsSection;
 
-use super::intent::UiIntent;
+use super::intent::{PageConsumer, UiIntent};
 use super::viewport::apply_table_viewport_hook_with_context;
 
 /// Identifies which visible top-level NSH window owns a mounted feature tree.
@@ -632,6 +632,107 @@ impl PreflightRevalidateRegistry {
             .collect();
         for cb in snapshot {
             cb(ui, notice);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.listeners.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.listeners.borrow().is_empty()
+    }
+}
+
+/// Terminal outcome kind for one tracked pagination request (`B01` / `B02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageOutcomeKind {
+    Landed {
+        items_count: usize,
+        applied_count: usize,
+        has_more: bool,
+        earliest_seq: Option<i64>,
+        latest_seq: Option<i64>,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+/// Authoritative terminal notice emitted exactly once when any tracked local or remote
+/// pagination request leaves [`crate::store::PageCoordinatorState`] (`B01` / `B02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageOutcomeNotice {
+    pub consumer: PageConsumer,
+    pub host_id: Option<String>,
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    pub direction: PageDirection,
+    pub cursor_seq: i64,
+    pub generation: u64,
+    pub outcome: PageOutcomeKind,
+}
+
+/// Listener registered on [`PageOutcomeBus`] to observe pagination terminal notices (`B01` / `B02`).
+pub type PageOutcomeListener = Rc<dyn Fn(&UiStore, &PageOutcomeNotice)>;
+
+/// Shared lock-free-callback broadcast bus delivering [`PageOutcomeNotice`] without holding
+/// any `RefCell` borrow across listener invocations (`B01` / `B02`).
+#[derive(Default)]
+pub struct PageOutcomeBus {
+    listeners: RefCell<Vec<PageOutcomeListener>>,
+}
+
+impl PageOutcomeBus {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn subscribe(&self, listener: impl Fn(&UiStore, &PageOutcomeNotice) + 'static) {
+        self.listeners.borrow_mut().push(Rc::new(listener));
+    }
+
+    /// Notifies all subscribers after cloning the listener list so no `RefCell` borrow is held.
+    pub fn notify(&self, ui: &UiStore, notice: &PageOutcomeNotice) {
+        let snapshot: Vec<PageOutcomeListener> = self.listeners.borrow().clone();
+        for cb in snapshot {
+            cb(ui, notice);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.listeners.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.listeners.borrow().is_empty()
+    }
+}
+
+/// Listener registered on [`PreflightCancelBus`] to reclaim cancelled/evicted preflight request IDs (`N01`).
+pub type PreflightCancelListener = Rc<dyn Fn(&UiStore, u64)>;
+
+/// Shared broadcast bus notifying `210`/`211` when a preflight request context is removed or
+/// evicted from `UiStore` (`N01`).
+#[derive(Default)]
+pub struct PreflightCancelBus {
+    listeners: RefCell<Vec<PreflightCancelListener>>,
+}
+
+impl PreflightCancelBus {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn subscribe(&self, listener: impl Fn(&UiStore, u64) + 'static) {
+        self.listeners.borrow_mut().push(Rc::new(listener));
+    }
+
+    /// Notifies all subscribers after cloning the listener list so no `RefCell` borrow is held.
+    pub fn notify(&self, ui: &UiStore, request_id: u64) {
+        let snapshot: Vec<PreflightCancelListener> = self.listeners.borrow().clone();
+        for cb in snapshot {
+            cb(ui, request_id);
         }
     }
 

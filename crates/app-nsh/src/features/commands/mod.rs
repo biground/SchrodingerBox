@@ -217,6 +217,55 @@ pub(crate) fn consume_import_terminal_failure(ui: &UiStore, state: &CommandsFeat
     true
 }
 
+/// Reconciles an accepted import whose reply may have been lost across `Lagged` or event-channel
+/// closure (`B05`): unlocks `importing = false` so `Esc`/close works safely, clears
+/// `import_origin_target` without auto-jumping or replaying `ImportLocalSessions`, updates
+/// already-imported flags from `ui.model.threads`, and triggers a read-only `ScanLocalSessions`
+/// refresh when the command channel is still live.
+pub(crate) fn consume_import_uncertain_outcome(
+    ui: &UiStore,
+    state: &CommandsFeatureState,
+    emit: &dyn Fn(UiIntent),
+) -> bool {
+    let uncertain = ui.transient.borrow().import_uncertain_outcome.clone();
+    let Some((seq, reason)) = uncertain else {
+        return false;
+    };
+    let should_apply = {
+        let imp = state.import_sessions.borrow();
+        imp.importing
+            && seq > imp.last_consumed_uncertain_outcome_seq
+            && imp
+                .import_origin_target
+                .as_ref()
+                .is_none_or(|origin| seq == origin.batch_seq)
+    };
+    if !should_apply {
+        return false;
+    }
+    ui.transient.borrow_mut().import_uncertain_outcome = None;
+    {
+        let model = ui.model.borrow();
+        let mut imp = state.import_sessions.borrow_mut();
+        imp.last_consumed_uncertain_outcome_seq = seq;
+        imp.importing = false;
+        imp.import_origin_thread_id = None;
+        imp.import_origin_target = None;
+        imp.error_message = Some(reason.clone());
+        imp.sync_already_imported_from_model(&model);
+    }
+    show_local_toast(ui, ToastTone::Warning, reason);
+    let can_rescan = !*ui.transport_disconnected.borrow() && ui.has_live_transport();
+    if can_rescan {
+        state.import_sessions.borrow_mut().scanning = true;
+        emit(UiIntent::DispatchCore(Box::new(
+            UiCommand::ScanLocalSessions { roots: None },
+        )));
+    }
+    state.bump_ui();
+    true
+}
+
 /// Attempts to consume a freshly landed `SearchConsumer::Palette` page at most once (`P1-14`).
 fn try_consume_palette_search_result(ui: &UiStore, state: &CommandsFeatureState) -> bool {
     let (page_opt, result_seq, result_gen) = {
@@ -387,9 +436,11 @@ pub fn sync_overlay_transitions(cx: &FeatureCtx, state: &CommandsFeatureState) {
         sync_overlay_composing_flag(&cx.store, state);
     }
 
-    // Reconcile disconnect / backpressure terminal import failure so modal never stays locked (`P1-13`).
-    if overlays.import_sessions_open {
+    // Reconcile disconnect / backpressure terminal import failure & uncertain-outcome unlock
+    // so modal never stays locked (`P1-13`, `B04`, `B05`).
+    if overlays.import_sessions_open || state.import_sessions.borrow().importing {
         let _ = consume_import_terminal_failure(&cx.store, state);
+        let _ = consume_import_uncertain_outcome(&cx.store, state, &*cx.emit);
     }
 }
 
@@ -426,6 +477,9 @@ pub fn install(cx: &FeatureCtx) {
             return;
         };
         match event {
+            CoreEvent::InitialStateLoaded(_) => {
+                let _ = consume_import_uncertain_outcome(ui, &state, &*emit_obs);
+            }
             CoreEvent::SearchResults(_) => {
                 if ui.overlays.borrow().palette_open {
                     let _ = try_consume_palette_search_result(ui, &state);
@@ -530,6 +584,10 @@ pub fn install(cx: &FeatureCtx) {
                 action,
                 payload,
             } if *domain == "commands" => match action.as_str() {
+                "withdraw_queued_import" => {
+                    let _ = consume_import_terminal_failure(ui, &state);
+                    true
+                }
                 "open_import_modal" => {
                     *state.pending_import_workspace_filter.borrow_mut() = payload
                         .as_deref()

@@ -2141,6 +2141,7 @@ fn p1_13_p2_04_p2_06_import_disconnect_backpressure_origin_isolation_and_ui_font
         assert!(
             !ImportOriginTarget {
                 is_remote: false,
+                is_remote_new_draft: false,
                 host_id: None,
                 shared_workspace_id: None,
                 local_thread_id: None,
@@ -2536,5 +2537,430 @@ fn p2_4_and_p2_6_palette_disconnect_error_consumption_and_close_focus_restore() 
             hits_before + 1,
             "AcceptSelected closing palette must restore focus to live workbench region"
         );
+    });
+}
+
+#[test]
+fn b04_queued_import_behind_manual_blocked_write_head_can_withdraw_after_toast_expires() {
+    use workbench_core::command::CommandSendError;
+    use workbench_core::model::DraftPayload;
+
+    use crate::bridge::dispatch::{
+        MAX_MUTATING_BACKPRESSURE_RETRIES, dispatch_core_command, retry_backpressured_commands,
+        retry_exhausted_commands,
+    };
+
+    use super::import_modal::withdraw_queued_import_from_modal;
+
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/b04"));
+    store.active_workspace_id = "ws-1".to_owned();
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        let mode = Rc::new(Cell::new(1u8)); // 1 = Backpressure, 0 = Ok
+        let sent_log = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+        {
+            let m_c = Rc::clone(&mode);
+            let s_c = Rc::clone(&sent_log);
+            *h.ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                if m_c.get() == 0 {
+                    s_c.borrow_mut().push(cmd);
+                    Ok(SendDisposition::Queued)
+                } else {
+                    Err(CommandSendError::Backpressure {
+                        command: Box::new(cmd),
+                        capacity: 1,
+                    })
+                }
+            }));
+        }
+
+        // 1. Preceding SaveDraft exhausts into exhausted_backpressure, then 5s toast expires/dismisses.
+        let _ = dispatch_core_command(
+            &h.ui,
+            UiCommand::SaveDraft {
+                payload: DraftPayload {
+                    draft_key: "thr-pre".to_owned(),
+                    text: "head write".to_owned(),
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    version: 1,
+                },
+            },
+        );
+        for _ in 0..=MAX_MUTATING_BACKPRESSURE_RETRIES {
+            let _ = retry_backpressured_commands(&h.ui);
+        }
+        assert!(h.ui.has_manual_blocked_write_head());
+        let _ = h.ui.toast.borrow_mut().dismiss();
+        assert!(!h.ui.toast.borrow().is_visible());
+
+        // 2. Open import modal, select candidate, submit -> queued behind manual-blocked head!
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![sample_discovered(
+                    HarnessKind::Codex,
+                    "ext-b04-1",
+                    "排队撤回测试",
+                    "/repo/b04",
+                    false,
+                    None,
+                )],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-b04-1");
+        submit_import_selected_sessions(&h.cx, &state);
+
+        assert!(state.import_sessions.borrow().importing);
+        let batch_seq = state
+            .import_sessions
+            .borrow()
+            .import_origin_target
+            .as_ref()
+            .expect("origin recorded")
+            .batch_seq;
+        assert!(h.ui.is_import_batch_queued_unaccepted(batch_seq));
+        assert!(h.ui.has_manual_blocked_write_head());
+        // Even after dismissing any new toast, persistent modal withdraw entry remains reachable!
+        let _ = h.ui.toast.borrow_mut().dismiss();
+        assert!(!handle_import_modal_escape(&h.cx, &state));
+
+        // 3. Withdraw queued import atomically -> unlocks modal & Esc, keeps SaveDraft in exhausted.
+        assert!(withdraw_queued_import_from_modal(&h.cx, &state));
+        assert!(!state.import_sessions.borrow().importing);
+        assert!(!h.ui.is_import_batch_queued_unaccepted(batch_seq));
+        assert!(h.ui.has_manual_blocked_write_head());
+        assert_eq!(h.ui.exhausted_backpressure.borrow().len(), 1);
+        assert!(handle_import_modal_escape(&h.cx, &state));
+        assert!(!h.ui.overlays.borrow().import_sessions_open);
+
+        // 4. Restore transport & retry exhausted SaveDraft -> SaveDraft sends 1 time, withdrawn
+        //    import sends ZERO times!
+        mode.set(0);
+        let _ = retry_exhausted_commands(&h.ui);
+        assert_eq!(
+            sent_log
+                .borrow()
+                .iter()
+                .filter(|c| matches!(c, UiCommand::SaveDraft { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            sent_log
+                .borrow()
+                .iter()
+                .filter(|c| matches!(c, UiCommand::ImportLocalSessions { .. }))
+                .count(),
+            0,
+            "withdrawn import MUST NEVER replay when preceding write retries"
+        );
+
+        // 5. Reopen & manually submit again -> sends strictly 1 import!
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![sample_discovered(
+                    HarnessKind::Codex,
+                    "ext-b04-1",
+                    "排队撤回测试",
+                    "/repo/b04",
+                    false,
+                    None,
+                )],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-b04-1");
+        submit_import_selected_sessions(&h.cx, &state);
+        assert_eq!(
+            sent_log
+                .borrow()
+                .iter()
+                .filter(|c| matches!(c, UiCommand::ImportLocalSessions { .. }))
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+fn b05_accepted_import_uncertain_outcome_across_lagged_and_channel_closed() {
+    use std::collections::BTreeMap;
+    use workbench_core::control::SubscriberFrame;
+    use workbench_core::model::InitialStoreSnapshot;
+
+    use crate::bridge::pump::PumpDriver;
+
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/b05"));
+    store.active_workspace_id = "ws-1".to_owned();
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        let import_sends = Rc::new(Cell::new(0usize));
+        let scan_sends = Rc::new(Cell::new(0usize));
+        {
+            let imp_c = Rc::clone(&import_sends);
+            let scn_c = Rc::clone(&scan_sends);
+            *h.ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                match cmd {
+                    UiCommand::ImportLocalSessions { .. } => imp_c.set(imp_c.get() + 1),
+                    UiCommand::ScanLocalSessions { .. } => scn_c.set(scn_c.get() + 1),
+                    _ => {}
+                }
+                Ok(SendDisposition::Queued)
+            }));
+        }
+
+        // Case (a): Accepted import -> Lagged -> InitialStateLoaded (without LocalSessionsImported)
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![sample_discovered(
+                    HarnessKind::Codex,
+                    "ext-b05-1",
+                    "Lagged 丢失回执会话",
+                    "/repo/b05",
+                    false,
+                    None,
+                )],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-b05-1");
+        submit_import_selected_sessions(&h.cx, &state);
+        assert!(state.import_sessions.borrow().importing);
+        assert_eq!(import_sends.get(), 1);
+        let scans_before_lag = scan_sends.get();
+
+        let mut drv = PumpDriver::new();
+        let _ = drv.process_frames(
+            &h.ui,
+            vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+            1,
+        );
+        let mut landed_thr =
+            sample_thread("thr-b05-landed", "ws-1", "已落库会话", HarnessKind::Codex);
+        landed_thr.native_session_id = Some("ext-b05-1".to_owned());
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::InitialStateLoaded(InitialStoreSnapshot {
+                projects: vec![WorkspaceProject::from_local_path("ws-1", "/repo/b05")],
+                threads_page: ThreadSearchPage {
+                    query: String::new(),
+                    inbox_only: false,
+                    threads: vec![landed_thr],
+                    results: Vec::new(),
+                    total_matches: 1,
+                    page: 0,
+                    page_size: 20,
+                    has_more: false,
+                },
+                drafts: BTreeMap::new(),
+                draft_payloads: BTreeMap::new(),
+                native_session_files: BTreeMap::new(),
+                thread_worktrees: BTreeMap::new(),
+                thread_forks: BTreeMap::new(),
+                background_host_mode: false,
+                long_session_policy: Default::default(),
+                long_session_enabled_threads: Vec::new(),
+                local_host_identity: None,
+                paired_peers: Vec::new(),
+                shared_workspaces: Vec::new(),
+                peer_relay_url: None,
+                mcp_bridge: Default::default(),
+                agy_workspace_commands: BTreeMap::new(),
+                slash_templates: Vec::new(),
+                harness_defaults: BTreeMap::new(),
+            }),
+        );
+        sync_overlay_transitions(&h.cx, &state);
+
+        assert!(
+            !state.import_sessions.borrow().importing,
+            "Lagged -> InitialStateLoaded MUST unlock accepted import modal"
+        );
+        assert!(state.import_sessions.borrow().error_message.is_some());
+        assert!(
+            state.import_sessions.borrow().sessions[0].already_imported,
+            "uncertain unlock must reconcile already_imported from authoritative snapshot threads"
+        );
+        assert_eq!(
+            import_sends.get(),
+            1,
+            "uncertain unlock MUST NEVER auto-replay ImportLocalSessions"
+        );
+        assert_eq!(
+            scan_sends.get(),
+            scans_before_lag + 1,
+            "live transport must trigger read-only ScanLocalSessions reconciliation"
+        );
+        assert!(handle_import_modal_escape(&h.cx, &state));
+
+        // Case (b): Accepted import -> handle_event_channel_closed -> unlocks without replay!
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![sample_discovered(
+                    HarnessKind::Codex,
+                    "ext-b05-2",
+                    "通道关闭会话",
+                    "/repo/b05",
+                    false,
+                    None,
+                )],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-b05-2");
+        submit_import_selected_sessions(&h.cx, &state);
+        assert!(state.import_sessions.borrow().importing);
+        assert_eq!(import_sends.get(), 2);
+
+        drv.handle_event_channel_closed(&h.ui);
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(
+            !state.import_sessions.borrow().importing,
+            "event channel close MUST unlock accepted import modal"
+        );
+        assert_eq!(
+            import_sends.get(),
+            2,
+            "event channel close MUST NEVER auto-replay ImportLocalSessions"
+        );
+        assert!(handle_import_modal_escape(&h.cx, &state));
+    });
+}
+
+#[test]
+fn n09_import_origin_strictly_distinguishes_local_blank_from_remote_new_draft() {
+    use workbench_core::model::{RemoteNewThreadDraft, ThinkingLevel};
+
+    use super::import_modal::ImportOriginTarget;
+
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/n09"));
+    store.active_workspace_id = "ws-1".to_owned();
+    store.active_thread_id = None;
+    store.active_remote_thread = None;
+    store.remote_new_thread_draft = Some(RemoteNewThreadDraft {
+        host_id: "peer-n09".to_owned(),
+        host_display_name: "Peer N09".to_owned(),
+        shared_workspace_id: "sw-alpha".to_owned(),
+        workspace_name: "Alpha".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: ThinkingLevel::Medium,
+    });
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+
+        // 1. Capture origin on remote_new_thread_draft -> switch to local blank -> must NOT match!
+        let remote_draft_origin = ImportOriginTarget::capture(&h.ui.model.borrow(), 1);
+        assert!(remote_draft_origin.is_remote);
+        assert!(remote_draft_origin.is_remote_new_draft);
+        assert!(remote_draft_origin.matches_current(&h.ui.model.borrow()));
+
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![sample_discovered(
+                    HarnessKind::Codex,
+                    "ext-n09-1",
+                    "远端草稿期导入",
+                    "/repo/n09",
+                    false,
+                    None,
+                )],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-n09-1");
+        submit_import_selected_sessions(&h.cx, &state);
+
+        // Switch from remote new-thread draft to local blank new-thread draft while importing.
+        h.ui.model.borrow_mut().remote_new_thread_draft = None;
+        let local_blank_origin = ImportOriginTarget::capture(&h.ui.model.borrow(), 1);
+        assert!(!local_blank_origin.is_remote);
+        assert!(!local_blank_origin.is_remote_new_draft);
+        assert!(!remote_draft_origin.matches_current(&h.ui.model.borrow()));
+
+        let intents_before = h.emitted_intents.borrow().len();
+        let mut imported = sample_thread("thr-n09-imp", "ws-1", "导入结果", HarnessKind::Codex);
+        imported.native_session_id = Some("ext-n09-1".to_owned());
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsImported(LocalSessionImportOutcome {
+                imported_count: 1,
+                skipped_duplicate_count: 0,
+                failed_count: 0,
+                created_workspaces: Vec::new(),
+                workspaces: vec![WorkspaceProject::from_local_path("ws-1", "/repo/n09")],
+                imported_threads: vec![imported],
+                errors: Vec::new(),
+            }),
+        );
+        assert!(
+            !h.emitted_intents.borrow()[intents_before..]
+                .iter()
+                .any(|i| matches!(i, UiIntent::SelectThread { .. })),
+            "switching from remote_new_thread_draft to local blank must block auto-jump"
+        );
+
+        // 2. Reverse & cross-workspace remote_new_thread_draft comparison must also return false!
+        h.ui.model.borrow_mut().remote_new_thread_draft = Some(RemoteNewThreadDraft {
+            host_id: "peer-n09".to_owned(),
+            host_display_name: "Peer N09".to_owned(),
+            shared_workspace_id: "sw-beta".to_owned(),
+            workspace_name: "Beta".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: ThinkingLevel::Medium,
+        });
+        assert!(!local_blank_origin.matches_current(&h.ui.model.borrow()));
+        assert!(!remote_draft_origin.matches_current(&h.ui.model.borrow()));
     });
 }

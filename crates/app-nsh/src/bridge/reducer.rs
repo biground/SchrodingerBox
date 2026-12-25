@@ -12,9 +12,12 @@ use std::time::Instant;
 
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
-use workbench_core::model::{DEFAULT_TRANSCRIPT_PAGE_SIZE, StreamApplyResult, SubmitOrigin};
-use workbench_core::peer::RemoteThreadViewUpdate;
+use workbench_core::model::{
+    DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, StreamApplyResult, SubmitOrigin,
+};
+use workbench_core::peer::{RemoteResyncReason, RemoteThreadViewUpdate};
 
+use crate::contracts::ports::{PageOutcomeKind, PageOutcomeNotice};
 use crate::contracts::{PageConsumer, QUEUED_SUBMIT_ORIGIN_PREFIX, SearchConsumer};
 use crate::shell::layout::should_auto_open_right_on_cold_start;
 use crate::store::{
@@ -30,7 +33,7 @@ use crate::theme::{
     remote_thread_pref_key, retain_session_tabs_preference, set_thread_unread_preference,
 };
 
-use super::dispatch::build_page_command;
+use super::dispatch::{build_page_command, failed_page_outcome};
 use super::stream::{LocalStreamFlush, RemoteStreamFlush, StreamDeltaKind};
 
 /// Explicit result of applying one coalesced streaming flush (`P1-3`).
@@ -61,6 +64,7 @@ pub enum EffectRequest {
         thread_id: String,
     },
     ClearRemoteStreamScope,
+    EmitPageOutcome(PageOutcomeNotice),
     NotifyObservers {
         event: Box<CoreEvent>,
         transition: Option<ThreadTransitionRecord>,
@@ -248,6 +252,40 @@ pub fn reduce(
             // a non-destructive verification reminder only.
             if maybe_reconcile_expired_remote_create_from_model(ui) {
                 dirty.composer = true;
+                dirty.transient = true;
+            }
+
+            // B05: if an accepted local-session import was in flight across `SubscriberFrame::Lagged`,
+            // its completion/error reply may have been dropped in the lagged window; unlock the modal
+            // into `OutcomeUncertain` against this authoritative snapshot without replaying writes!
+            {
+                let uncertain_batch = {
+                    let mut tr = ui.transient.borrow_mut();
+                    if tr.import_lagged_while_in_flight {
+                        let seq = tr
+                            .accepted_in_flight_import_seq
+                            .take()
+                            .unwrap_or(tr.import_dispatch_seq);
+                        tr.import_lagged_while_in_flight = false;
+                        tr.last_import_dispatch_receipt = None;
+                        Some(seq)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(batch_seq) = uncertain_batch {
+                    ui.record_import_uncertain_outcome(
+                        batch_seq,
+                        "事件流重同步期间导入回执已跳过，已按最新会话快照刷新状态；请核对列表后再决定是否操作"
+                            .to_owned(),
+                    );
+                    dirty.overlay = true;
+                    dirty.transient = true;
+                }
+            }
+            // B03 / B05: reconcile accepted / uncertain approvals against authoritative pending list.
+            if ui.reconcile_accepted_interactions_from_model() > 0 {
+                dirty.workspace = true;
                 dirty.transient = true;
             }
 
@@ -460,6 +498,10 @@ pub fn reduce(
                     existing.updated_at_ms = thread.updated_at_ms;
                     existing.pending_interactions = thread.pending_interactions;
                 }
+                if ui.reconcile_accepted_interactions_from_model() > 0 {
+                    dirty.workspace = true;
+                    dirty.transient = true;
+                }
                 dirty.sidebar = true;
             } else {
                 {
@@ -468,6 +510,9 @@ pub fn reduce(
                     if let Some(usage_snap) = usage {
                         model.apply_thread_usage_updated(&tid, usage_snap);
                     }
+                }
+                if ui.reconcile_accepted_interactions_from_model() > 0 {
+                    dirty.transient = true;
                 }
                 // R2-04: invalidate/re-queue any in-flight Transcript pagination whose cursor no
                 // longer matches the newly landed transcript window boundaries.
@@ -697,8 +742,11 @@ pub fn reduce(
                     None
                 };
                 if let Some(req) = taken_req {
-                    let valid = req.generation
-                        == coord.current_generation(req.consumer, PageDirection::Older);
+                    let valid = coord.is_generation_valid(
+                        req.consumer,
+                        PageDirection::Older,
+                        req.generation,
+                    );
                     (Some(req), valid, false)
                 } else if coord.older_in_flight.is_none() && coord.older_pending_dispatch.is_none()
                 {
@@ -709,6 +757,10 @@ pub fn reduce(
                 }
             };
 
+            let items_count = page.items.len();
+            let has_more = page.has_more;
+            let earliest_seq = page.earliest_seq;
+            let latest_seq = page.latest_seq;
             let had_matched_req = matched_req.is_some();
             if let Some(req) = matched_req {
                 if is_valid_gen {
@@ -717,6 +769,22 @@ pub fn reduce(
                             ui.transient.borrow_mut().library_inspector_page = Some(page);
                             dirty.workspace = true;
                             dirty.transient = true;
+                            effects.push(EffectRequest::EmitPageOutcome(PageOutcomeNotice {
+                                consumer: req.consumer,
+                                host_id: req.host_id,
+                                shared_workspace_id: None,
+                                thread_id: req.thread_id,
+                                direction: req.direction,
+                                cursor_seq: req.cursor_seq,
+                                generation: req.generation,
+                                outcome: PageOutcomeKind::Landed {
+                                    items_count,
+                                    applied_count: items_count,
+                                    has_more,
+                                    earliest_seq,
+                                    latest_seq,
+                                },
+                            }));
                         }
                         PageConsumer::Transcript => {
                             if is_older_page_monotonic_for_thread(ui, &tid, &page, Some(&req)) {
@@ -726,9 +794,37 @@ pub fn reduce(
                                     dirty.mark_thread_list_rebuild(Origin::Local, tid);
                                     dirty.prompt_rail = true;
                                 }
+                                effects.push(EffectRequest::EmitPageOutcome(PageOutcomeNotice {
+                                    consumer: req.consumer,
+                                    host_id: req.host_id,
+                                    shared_workspace_id: None,
+                                    thread_id: req.thread_id,
+                                    direction: req.direction,
+                                    cursor_seq: req.cursor_seq,
+                                    generation: req.generation,
+                                    outcome: PageOutcomeKind::Landed {
+                                        items_count,
+                                        applied_count: prepended,
+                                        has_more,
+                                        earliest_seq,
+                                        latest_seq,
+                                    },
+                                }));
+                            } else {
+                                effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
+                                    &req,
+                                    None,
+                                    "分页回执与当前会话窗口不连续，已丢弃",
+                                )));
                             }
                         }
                     }
+                } else {
+                    effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
+                        &req,
+                        None,
+                        "分页回执已过期，已丢弃",
+                    )));
                 }
             } else if unsolicited_fallback
                 && is_older_page_monotonic_for_thread(ui, &tid, &page, None)
@@ -832,8 +928,11 @@ pub fn reduce(
                     None
                 };
                 if let Some(req) = taken_req {
-                    let valid = req.generation
-                        == coord.current_generation(req.consumer, PageDirection::Newer);
+                    let valid = coord.is_generation_valid(
+                        req.consumer,
+                        PageDirection::Newer,
+                        req.generation,
+                    );
                     (Some(req), valid, false)
                 } else if coord.newer_in_flight.is_none() && coord.newer_pending_dispatch.is_none()
                 {
@@ -844,6 +943,10 @@ pub fn reduce(
                 }
             };
 
+            let items_count = page.items.len();
+            let has_more = page.has_newer;
+            let earliest_seq = page.earliest_seq;
+            let latest_seq = page.latest_seq;
             let had_matched_req = matched_req.is_some();
             if let Some(req) = matched_req {
                 if is_valid_gen {
@@ -852,6 +955,22 @@ pub fn reduce(
                             ui.transient.borrow_mut().library_inspector_page = Some(page);
                             dirty.workspace = true;
                             dirty.transient = true;
+                            effects.push(EffectRequest::EmitPageOutcome(PageOutcomeNotice {
+                                consumer: req.consumer,
+                                host_id: req.host_id,
+                                shared_workspace_id: None,
+                                thread_id: req.thread_id,
+                                direction: req.direction,
+                                cursor_seq: req.cursor_seq,
+                                generation: req.generation,
+                                outcome: PageOutcomeKind::Landed {
+                                    items_count,
+                                    applied_count: items_count,
+                                    has_more,
+                                    earliest_seq,
+                                    latest_seq,
+                                },
+                            }));
                         }
                         PageConsumer::Transcript => {
                             if is_newer_page_monotonic_for_thread(ui, &tid, &page, Some(&req)) {
@@ -861,9 +980,37 @@ pub fn reduce(
                                     dirty.mark_thread_list_rebuild(Origin::Local, tid);
                                     dirty.prompt_rail = true;
                                 }
+                                effects.push(EffectRequest::EmitPageOutcome(PageOutcomeNotice {
+                                    consumer: req.consumer,
+                                    host_id: req.host_id,
+                                    shared_workspace_id: None,
+                                    thread_id: req.thread_id,
+                                    direction: req.direction,
+                                    cursor_seq: req.cursor_seq,
+                                    generation: req.generation,
+                                    outcome: PageOutcomeKind::Landed {
+                                        items_count,
+                                        applied_count: appended,
+                                        has_more,
+                                        earliest_seq,
+                                        latest_seq,
+                                    },
+                                }));
+                            } else {
+                                effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
+                                    &req,
+                                    None,
+                                    "分页回执与当前会话窗口不连续，已丢弃",
+                                )));
                             }
                         }
                     }
+                } else {
+                    effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
+                        &req,
+                        None,
+                        "分页回执已过期，已丢弃",
+                    )));
                 }
             } else if unsolicited_fallback
                 && is_newer_page_monotonic_for_thread(ui, &tid, &page, None)
@@ -2410,6 +2557,9 @@ pub fn reduce(
                                     }
                                 }
                             }
+                            if ui.reconcile_accepted_interactions_from_model() > 0 {
+                                dirty.transient = true;
+                            }
                             if matched_pending_create.is_some() {
                                 // R2-03: transition `latest_selection` from remote `NewThread` -> concrete remote `Thread`!
                                 let next_gen = ui.next_request_generation();
@@ -2569,7 +2719,27 @@ pub fn reduce(
             let origin = Origin::Remote {
                 host: host_id.clone(),
             };
-            if ui
+            let items_count = items.len();
+            let earliest_seq = items.first().map(|i| i.item_seq);
+            let latest_seq_in_page = items.last().map(|i| i.item_seq);
+            let remote_page_meta = match reason {
+                RemoteResyncReason::OlderHistoryPage { has_more } => {
+                    Some((PageDirection::Older, has_more))
+                }
+                RemoteResyncReason::NewerHistoryPage { has_more } => {
+                    Some((PageDirection::Newer, has_more))
+                }
+                _ => None,
+            };
+            let before_len = ui
+                .model
+                .borrow()
+                .active_remote_thread
+                .as_ref()
+                .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+                .map(|v| v.thread.transcript.len())
+                .unwrap_or(0);
+            let applied = ui
                 .model
                 .borrow_mut()
                 .apply_remote_thread_resynced_with_meta(
@@ -2579,15 +2749,71 @@ pub fn reduce(
                     thread,
                     Some(pending_interactions),
                     reason,
-                )
-            {
+                );
+            let after_len = ui
+                .model
+                .borrow()
+                .active_remote_thread
+                .as_ref()
+                .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+                .map(|v| v.thread.transcript.len())
+                .unwrap_or(0);
+            if applied {
                 let _ = ui.clear_thread_needs_page_reload(&origin, &thread_id);
                 dirty.mark_thread_list_rebuild(origin.clone(), thread_id.clone());
-                dirty.mark_refresh_mounted_thread(origin, thread_id);
+                dirty.mark_refresh_mounted_thread(origin, thread_id.clone());
                 dirty.sidebar = true;
                 dirty.workspace = true;
                 dirty.prompt_rail = true;
                 dirty.active_thread_changed = true;
+            }
+            if ui.reconcile_accepted_interactions_from_model() > 0 {
+                dirty.workspace = true;
+                dirty.transient = true;
+            }
+            if let Some((dir, has_more)) = remote_page_meta {
+                let matched_remote =
+                    {
+                        let mut coord = ui.page_coordinator.borrow_mut();
+                        coord
+                            .take_remote_in_flight(&host_id, &thread_id, dir)
+                            .or_else(|| {
+                                let pos = coord.remote_pending_dispatch_pages.iter().position(
+                                    |(r, _)| {
+                                        r.host_id.as_deref() == Some(host_id.as_str())
+                                            && r.thread_id == thread_id
+                                            && r.direction == dir
+                                    },
+                                );
+                                pos.and_then(|idx| coord.remote_pending_dispatch_pages.remove(idx))
+                            })
+                    };
+                if let Some((req, sw_id)) = matched_remote {
+                    if applied {
+                        effects.push(EffectRequest::EmitPageOutcome(PageOutcomeNotice {
+                            consumer: req.consumer,
+                            host_id: req.host_id,
+                            shared_workspace_id: sw_id,
+                            thread_id: req.thread_id,
+                            direction: req.direction,
+                            cursor_seq: req.cursor_seq,
+                            generation: req.generation,
+                            outcome: PageOutcomeKind::Landed {
+                                items_count,
+                                applied_count: after_len.saturating_sub(before_len),
+                                has_more,
+                                earliest_seq,
+                                latest_seq: latest_seq_in_page,
+                            },
+                        }));
+                    } else {
+                        effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
+                            &req,
+                            sw_id,
+                            "远端会话当前未处于活动视图，历史页未落地",
+                        )));
+                    }
+                }
             }
         }
         CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
@@ -2935,6 +3161,9 @@ pub fn reduce(
                 });
                 tr.import_terminal_failure = None;
                 tr.last_import_dispatch_receipt = None;
+                tr.accepted_in_flight_import_seq = None;
+                tr.import_lagged_while_in_flight = false;
+                tr.import_uncertain_outcome = None;
             }
             ui.model
                 .borrow_mut()
@@ -3044,7 +3273,10 @@ pub fn reduce(
             }
             if matches!(
                 base_op,
-                "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq" | "LoadNewerTranscriptPage"
+                "LoadOlderTranscriptPage"
+                    | "LoadTranscriptUntilSeq"
+                    | "LoadNewerTranscriptPage"
+                    | "LoadRemoteTranscriptPage"
             ) && ui.page_coordinator.borrow().is_read_isolated()
             {
                 return;
@@ -3181,22 +3413,72 @@ pub fn reduce(
                 dirty.composer = true;
                 dirty.transient = true;
             }
-            // P1-2: clear active import receipt on terminal Core error so subsequent unrelated
-            // disconnects never fabricate spurious import terminal failures.
+            // P1-2 / B05: clear active import receipt & accepted-in-flight marker on terminal error.
             if base_op == "ImportLocalSessions" {
                 let mut tr = ui.transient.borrow_mut();
                 tr.import_terminal_failure = None;
                 tr.last_import_dispatch_receipt = None;
+                tr.accepted_in_flight_import_seq = None;
+                tr.import_lagged_while_in_flight = false;
+                tr.import_uncertain_outcome = None;
                 dirty.transient = true;
             }
-            // P1-07: unlock uniquely matched in-flight shared approval submission on error.
+            // P1-07 / B03: SOLE attribution entry point for approval Core errors.
+            // Considers ONLY Core-accepted in-flight attempts (never queued-unaccepted items).
+            // When multiple accepted attempts share the same scope, marks them uncertain and
+            // triggers a read-only authoritative state refresh for exact reconciliation.
             if matches!(
                 base_op,
                 "ResolveApproval" | "ResolveApprovalForSession" | "ResolveRemoteInteraction"
-            ) && ui.fail_interaction_submissions_on_core_error(base_op, target_arg, &message) > 0
-            {
-                dirty.workspace = true;
-                dirty.transient = true;
+            ) {
+                let (unlocked, ambiguous) = ui
+                    .fail_or_mark_ambiguous_interaction_submissions_on_core_error(
+                        base_op, target_arg, &message,
+                    );
+                if unlocked > 0 {
+                    dirty.workspace = true;
+                    dirty.transient = true;
+                }
+                if ambiguous {
+                    dirty.transient = true;
+                    if base_op == "ResolveRemoteInteraction" {
+                        if let Some((err_host, err_tid)) = target_arg
+                            .and_then(|arg| arg.split_once('/'))
+                            .filter(|(h, t)| !h.trim().is_empty() && !t.trim().is_empty())
+                        {
+                            let shared_workspace_id = ui
+                                .model
+                                .borrow()
+                                .active_remote_thread
+                                .as_ref()
+                                .filter(|v| {
+                                    v.host_id == err_host
+                                        && v.summary.thread_id == err_tid
+                                        && !v.shared_workspace_id.is_empty()
+                                })
+                                .map(|v| v.shared_workspace_id.clone());
+                            ui.record_pending_effect_remote_open(
+                                err_host.to_owned(),
+                                err_tid.to_owned(),
+                            );
+                            effects.push(EffectRequest::DispatchCommand(Box::new(
+                                UiCommand::OpenRemoteThread {
+                                    host_id: err_host.to_owned(),
+                                    thread_id: err_tid.to_owned(),
+                                    shared_workspace_id,
+                                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                                    stream_queue_capacity: None,
+                                },
+                            )));
+                        }
+                    } else {
+                        effects.push(EffectRequest::DispatchCommand(Box::new(
+                            UiCommand::LoadInitialState {
+                                thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+                            },
+                        )));
+                    }
+                }
             }
             // R2-04 / P1-14: release failed single-flight search/page slot, attribute search errors
             // strictly to the failed consumer, and pump next valid queued item!
@@ -3284,9 +3566,25 @@ pub fn reduce(
                 base_op,
                 "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq"
             ) {
-                let next_page = {
+                let (failed_req, next_page) = {
                     let mut coord = ui.page_coordinator.borrow_mut();
-                    coord.older_in_flight = None;
+                    let failed_req = coord.older_in_flight.take().or_else(|| {
+                        let take_pending = coord.older_pending_dispatch.as_ref().is_some_and(|r| {
+                            !has_queued_read_backpressure(
+                                ui,
+                                &ReadTrackMeta::Page {
+                                    consumer: r.consumer,
+                                    direction: PageDirection::Older,
+                                    generation: r.generation,
+                                },
+                            )
+                        });
+                        if take_pending {
+                            coord.older_pending_dispatch.take()
+                        } else {
+                            None
+                        }
+                    });
                     coord.fence_notice_active = false;
                     coord.last_error = Some(format!("{operation}: {message}"));
                     let next = if coord.older_in_flight.is_none()
@@ -3307,8 +3605,15 @@ pub fn reduce(
                             .or_else(|| coord.newer_in_flight.clone())
                             .or_else(|| coord.newer_pending_dispatch.clone());
                     }
-                    next
+                    (failed_req, next)
                 };
+                if let Some(failed) = failed_req {
+                    effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
+                        &failed,
+                        None,
+                        message.clone(),
+                    )));
+                }
                 if let Some(next) = next_page {
                     let read_track = ReadTrackMeta::Page {
                         consumer: next.consumer,
@@ -3321,9 +3626,25 @@ pub fn reduce(
                     });
                 }
             } else if base_op == "LoadNewerTranscriptPage" {
-                let next_page = {
+                let (failed_req, next_page) = {
                     let mut coord = ui.page_coordinator.borrow_mut();
-                    coord.newer_in_flight = None;
+                    let failed_req = coord.newer_in_flight.take().or_else(|| {
+                        let take_pending = coord.newer_pending_dispatch.as_ref().is_some_and(|r| {
+                            !has_queued_read_backpressure(
+                                ui,
+                                &ReadTrackMeta::Page {
+                                    consumer: r.consumer,
+                                    direction: PageDirection::Newer,
+                                    generation: r.generation,
+                                },
+                            )
+                        });
+                        if take_pending {
+                            coord.newer_pending_dispatch.take()
+                        } else {
+                            None
+                        }
+                    });
                     coord.fence_notice_active = false;
                     coord.last_error = Some(format!("{operation}: {message}"));
                     let next = if coord.newer_in_flight.is_none()
@@ -3344,8 +3665,15 @@ pub fn reduce(
                             .or_else(|| coord.older_in_flight.clone())
                             .or_else(|| coord.older_pending_dispatch.clone());
                     }
-                    next
+                    (failed_req, next)
                 };
+                if let Some(failed) = failed_req {
+                    effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
+                        &failed,
+                        None,
+                        message.clone(),
+                    )));
+                }
                 if let Some(next) = next_page {
                     let read_track = ReadTrackMeta::Page {
                         consumer: next.consumer,
@@ -3356,6 +3684,31 @@ pub fn reduce(
                         command: Box::new(build_page_command(&next)),
                         read_track,
                     });
+                }
+            } else if base_op == "LoadRemoteTranscriptPage" {
+                let failed_remote = target_arg
+                    .and_then(|arg| arg.split_once('/'))
+                    .filter(|(h, t)| !h.trim().is_empty() && !t.trim().is_empty())
+                    .and_then(|(err_host, err_tid)| {
+                        let mut coord = ui.page_coordinator.borrow_mut();
+                        coord
+                            .take_remote_in_flight_any_dir(err_host, err_tid)
+                            .or_else(|| {
+                                let pos = coord.remote_pending_dispatch_pages.iter().position(
+                                    |(r, _)| {
+                                        r.host_id.as_deref() == Some(err_host)
+                                            && r.thread_id == err_tid
+                                    },
+                                );
+                                pos.and_then(|idx| coord.remote_pending_dispatch_pages.remove(idx))
+                            })
+                    });
+                if let Some((failed, sw_id)) = failed_remote {
+                    effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
+                        &failed,
+                        sw_id,
+                        message.clone(),
+                    )));
                 }
             }
             effects.push(EffectRequest::ShowToast {
@@ -3602,9 +3955,11 @@ fn reconcile_transcript_pagination_on_window_replace(
 
     let mut cancelled_bp: Vec<ReadTrackMeta> = Vec::new();
     let mut to_dispatch: Vec<(UiCommand, ReadTrackMeta)> = Vec::new();
+    let mut dropped_pages: Vec<crate::store::ActivePageRequest> = Vec::new();
 
     {
         let mut coord = ui.page_coordinator.borrow_mut();
+        let coord = &mut *coord;
 
         // 1. Older direction
         let older_inflight_mismatch = coord.older_in_flight.as_ref().is_some_and(|req| {
@@ -3625,7 +3980,11 @@ fn reconcile_transcript_pagination_on_window_replace(
         });
         if older_inflight_mismatch || older_pending_mismatch {
             let new_gen = coord.bump_generation(PageConsumer::Transcript, PageDirection::Older);
-            let old_req = if older_pending_mismatch {
+            coord.set_min_valid_generation(PageConsumer::Transcript, PageDirection::Older, new_gen);
+            for queued in coord.extra_queued_older_transcript.iter_mut() {
+                queued.generation = new_gen;
+            }
+            let (old_req, old_from_pending) = if older_pending_mismatch {
                 let taken = coord
                     .older_pending_dispatch
                     .take()
@@ -3635,31 +3994,44 @@ fn reconcile_transcript_pagination_on_window_replace(
                     direction: PageDirection::Older,
                     generation: taken.generation,
                 });
-                Some(taken)
+                (Some(taken), true)
             } else {
-                coord.older_in_flight.clone()
+                (coord.older_in_flight.clone(), false)
             };
-            if let Some(ref mut queued) = coord.queued_older_transcript
-                && queued.thread_id == tid
-            {
-                if let Some(e) = new_earliest
-                    && has_older
-                    && queued.until_seq.is_none_or(|target| e > target)
-                {
-                    queued.cursor_seq = e;
-                    queued.generation = new_gen;
+            let mut drop_older_head = false;
+            if let Some(ref mut queued) = coord.queued_older_transcript {
+                if queued.thread_id == tid {
+                    if let Some(e) = new_earliest
+                        && has_older
+                        && queued.until_seq.is_none_or(|target| e > target)
+                    {
+                        queued.cursor_seq = e;
+                        queued.generation = new_gen;
+                    } else {
+                        drop_older_head = true;
+                    }
                 } else {
-                    coord.queued_older_transcript = None;
+                    queued.generation = new_gen;
                 }
-            } else if coord.queued_older_transcript.is_none()
-                && let Some(mut req) = old_req
-                && let Some(e) = new_earliest
-                && has_older
-                && req.until_seq.is_none_or(|target| e > target)
-            {
-                req.cursor_seq = e;
-                req.generation = new_gen;
-                coord.queued_older_transcript = Some(req);
+            }
+            if drop_older_head {
+                if let Some(dropped) = coord.queued_older_transcript.take() {
+                    dropped_pages.push(dropped);
+                }
+                coord.queued_older_transcript = coord.extra_queued_older_transcript.pop_front();
+            }
+            if let Some(mut req) = old_req {
+                if coord.queued_older_transcript.is_none()
+                    && let Some(e) = new_earliest
+                    && has_older
+                    && req.until_seq.is_none_or(|target| e > target)
+                {
+                    req.cursor_seq = e;
+                    req.generation = new_gen;
+                    coord.queued_older_transcript = Some(req);
+                } else if old_from_pending {
+                    dropped_pages.push(req);
+                }
             }
             if !coord.is_read_isolated()
                 && coord.older_in_flight.is_none()
@@ -3680,7 +4052,10 @@ fn reconcile_transcript_pagination_on_window_replace(
             && let Some(e) = new_earliest
         {
             if queued.until_seq.is_some_and(|target| e <= target) {
-                coord.queued_older_transcript = None;
+                if let Some(dropped) = coord.queued_older_transcript.take() {
+                    dropped_pages.push(dropped);
+                }
+                coord.queued_older_transcript = coord.extra_queued_older_transcript.pop_front();
             } else {
                 queued.cursor_seq = e;
             }
@@ -3699,7 +4074,11 @@ fn reconcile_transcript_pagination_on_window_replace(
         });
         if newer_inflight_mismatch || newer_pending_mismatch {
             let new_gen = coord.bump_generation(PageConsumer::Transcript, PageDirection::Newer);
-            let old_req = if newer_pending_mismatch {
+            coord.set_min_valid_generation(PageConsumer::Transcript, PageDirection::Newer, new_gen);
+            for queued in coord.extra_queued_newer_transcript.iter_mut() {
+                queued.generation = new_gen;
+            }
+            let (old_req, old_from_pending) = if newer_pending_mismatch {
                 let taken = coord
                     .newer_pending_dispatch
                     .take()
@@ -3709,29 +4088,42 @@ fn reconcile_transcript_pagination_on_window_replace(
                     direction: PageDirection::Newer,
                     generation: taken.generation,
                 });
-                Some(taken)
+                (Some(taken), true)
             } else {
-                coord.newer_in_flight.clone()
+                (coord.newer_in_flight.clone(), false)
             };
-            if let Some(ref mut queued) = coord.queued_newer_transcript
-                && queued.thread_id == tid
-            {
-                if let Some(l) = new_latest
+            let mut drop_newer_head = false;
+            if let Some(ref mut queued) = coord.queued_newer_transcript {
+                if queued.thread_id == tid {
+                    if let Some(l) = new_latest
+                        && has_newer
+                    {
+                        queued.cursor_seq = l;
+                        queued.generation = new_gen;
+                    } else {
+                        drop_newer_head = true;
+                    }
+                } else {
+                    queued.generation = new_gen;
+                }
+            }
+            if drop_newer_head {
+                if let Some(dropped) = coord.queued_newer_transcript.take() {
+                    dropped_pages.push(dropped);
+                }
+                coord.queued_newer_transcript = coord.extra_queued_newer_transcript.pop_front();
+            }
+            if let Some(mut req) = old_req {
+                if coord.queued_newer_transcript.is_none()
+                    && let Some(l) = new_latest
                     && has_newer
                 {
-                    queued.cursor_seq = l;
-                    queued.generation = new_gen;
-                } else {
-                    coord.queued_newer_transcript = None;
+                    req.cursor_seq = l;
+                    req.generation = new_gen;
+                    coord.queued_newer_transcript = Some(req);
+                } else if old_from_pending {
+                    dropped_pages.push(req);
                 }
-            } else if coord.queued_newer_transcript.is_none()
-                && let Some(mut req) = old_req
-                && let Some(l) = new_latest
-                && has_newer
-            {
-                req.cursor_seq = l;
-                req.generation = new_gen;
-                coord.queued_newer_transcript = Some(req);
             }
             if !coord.is_read_isolated()
                 && coord.newer_in_flight.is_none()
@@ -3752,7 +4144,10 @@ fn reconcile_transcript_pagination_on_window_replace(
             && let Some(l) = new_latest
         {
             if !has_newer && l >= queued.cursor_seq {
-                coord.queued_newer_transcript = None;
+                if let Some(dropped) = coord.queued_newer_transcript.take() {
+                    dropped_pages.push(dropped);
+                }
+                coord.queued_newer_transcript = coord.extra_queued_newer_transcript.pop_front();
             } else {
                 queued.cursor_seq = l;
             }
@@ -3773,6 +4168,13 @@ fn reconcile_transcript_pagination_on_window_replace(
                 .as_ref()
                 .is_none_or(|meta| !cancelled_bp.contains(meta))
         });
+    }
+    for dropped in dropped_pages {
+        effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
+            &dropped,
+            None,
+            "会话窗口已刷新，待派发分页请求已结束",
+        )));
     }
     for (cmd, meta) in to_dispatch {
         effects.push(EffectRequest::DispatchTrackedRead {
@@ -4347,6 +4749,9 @@ pub fn apply_ui_effect_immediate(ui: &UiStore, effect: EffectRequest) {
             read_track,
         } => {
             let _ = super::dispatch::dispatch_tracked_read_command(ui, *command, read_track);
+        }
+        EffectRequest::EmitPageOutcome(notice) => {
+            ui.page_outcomes.notify(ui, &notice);
         }
         EffectRequest::NotifyObservers { event, transition } => {
             if let Some(rec) = transition {

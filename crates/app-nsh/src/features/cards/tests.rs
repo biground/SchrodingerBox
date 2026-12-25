@@ -31,13 +31,24 @@ use workbench_core::model::{
 };
 use workbench_core::theme::{ThemeMode, ToolCategory};
 
+use crate::bridge::{apply_ui_effect_immediate, reduce};
 use crate::contracts::{CardTargetContext, FeatureCtx, UiIntent, WindowScope};
 use crate::features::build_feature_ports;
-use crate::store::UiStore;
+use crate::store::{DirtyFlags, UiStore};
 use crate::theme::{FontConfig, NshTheme, ToastTone, UiPreferences};
 use crate::window::Backdrop;
 
 use super::*;
+
+fn deliver_core_event(ui: &UiStore, event: CoreEvent) {
+    let mut dirty = DirtyFlags::default();
+    let mut effects = Vec::new();
+    reduce(ui, event, &mut dirty, &mut effects);
+    ui.commit_dirty(&dirty);
+    for eff in effects {
+        apply_ui_effect_immediate(ui, eff);
+    }
+}
 
 fn make_test_theme(mode: ThemeMode) -> NshTheme {
     NshTheme::with_preferences_and_backdrop(
@@ -244,9 +255,9 @@ fn cross_host_identical_thread_id_isolation_and_error_recovery() {
     }
 
     // Error scoped to host-1/same-tid unlocks ONLY host-1 for retry and leaves host-2 in-flight!
-    cx.store.event_observers.notify(
+    deliver_core_event(
         &cx.store,
-        &CoreEvent::Error {
+        CoreEvent::Error {
             operation: "ResolveRemoteInteraction(host-1/same-tid)".to_owned(),
             message: "peer rpc timeout".to_owned(),
         },
@@ -949,9 +960,9 @@ fn p1_1_local_error_is_fail_closed_under_concurrent_submitting_and_unlocks_when_
 
     // Concurrent local approvals A & B both Submitting -> bare CoreEvent::Error("ResolveApproval")
     // MUST fail-closed and unlock NEITHER A nor B!
-    cx.store.event_observers.notify(
+    deliver_core_event(
         &cx.store,
-        &CoreEvent::Error {
+        CoreEvent::Error {
             operation: "ResolveApproval".to_owned(),
             message: "db busy".to_owned(),
         },
@@ -976,9 +987,9 @@ fn p1_1_local_error_is_fail_closed_under_concurrent_submitting_and_unlocks_when_
     assert!(domain.settle_interaction(None, None, "thr-B", "ia-B"));
     assert_eq!(domain.submission_status(&key_b), SubmissionStatus::Settled);
 
-    cx.store.event_observers.notify(
+    deliver_core_event(
         &cx.store,
-        &CoreEvent::Error {
+        CoreEvent::Error {
             operation: "ResolveApproval".to_owned(),
             message: "harness write failed".to_owned(),
         },
@@ -1017,9 +1028,9 @@ fn p1_1_remote_error_fail_closed_on_missing_target_multi_interaction_and_multi_w
     );
 
     // Missing target parameter -> fail-closed (unlocks 0 records).
-    cx.store.event_observers.notify(
+    deliver_core_event(
         &cx.store,
-        &CoreEvent::Error {
+        CoreEvent::Error {
             operation: "ResolveRemoteInteraction".to_owned(),
             message: "generic rpc error".to_owned(),
         },
@@ -1030,9 +1041,9 @@ fn p1_1_remote_error_fail_closed_on_missing_target_multi_interaction_and_multi_w
     assert_eq!(domain.submission_status(&k2), SubmissionStatus::Submitting);
 
     // Scoped to host-1/same-tid but 2 distinct interactions are in flight -> fail-closed!
-    cx.store.event_observers.notify(
+    deliver_core_event(
         &cx.store,
-        &CoreEvent::Error {
+        CoreEvent::Error {
             operation: "ResolveRemoteInteraction(host-1/same-tid)".to_owned(),
             message: "rpc timeout".to_owned(),
         },
@@ -1053,9 +1064,9 @@ fn p1_1_remote_error_fail_closed_on_missing_target_multi_interaction_and_multi_w
     );
 
     // Error on host-1/same-tid has 2 candidates across workspaces -> fail-closed!
-    cx.store.event_observers.notify(
+    deliver_core_event(
         &cx.store,
-        &CoreEvent::Error {
+        CoreEvent::Error {
             operation: "ResolveRemoteInteraction(host-1/same-tid)".to_owned(),
             message: "ambiguous workspace error".to_owned(),
         },
@@ -1704,4 +1715,515 @@ fn p1_1_approval_backpressure_disconnect_atomic_removal_exhausted_cancel_and_rem
         SubmitAttempt::Dispatched
     );
     assert_eq!(sent_cmds.borrow().len(), 3);
+}
+
+#[test]
+fn b03_accepted_approval_error_never_unlocks_queued_approval_and_verifies_token_before_send() {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use workbench_core::command::{CommandSendError, SendDisposition, UiCommand};
+    use workbench_core::model::{
+        InitialStoreSnapshot, PendingInteractionKind, PendingInteractionRef, ThreadSearchPage,
+    };
+
+    use crate::bridge::dispatch::{
+        handle_intent, retry_backpressured_commands, withdraw_queued_approval,
+    };
+    use crate::contracts::ApprovalDecision;
+    use crate::store::{SharedInteractionKey, SharedSubmissionState};
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model
+        .threads
+        .push(make_thread("thr-b03", HarnessKind::Codex));
+    let store = Rc::new(UiStore::new(
+        model,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1280.0,
+        800.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+
+    // Mode: 0 = Ok(Queued), 1 = Backpressure
+    let mode = Rc::new(Cell::new(0u8));
+    let sent_cmds = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+    {
+        let m_c = Rc::clone(&mode);
+        let s_c = Rc::clone(&sent_cmds);
+        *store.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            if m_c.get() == 0 {
+                s_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            } else {
+                Err(CommandSendError::Backpressure {
+                    command: Box::new(cmd),
+                    capacity: 1,
+                })
+            }
+        }));
+    }
+
+    let ports = Rc::new(build_feature_ports(
+        Rc::clone(&store.event_observers),
+        Rc::clone(&store.intent_handlers),
+        Rc::clone(&*store.preflight_review.borrow()),
+        Rc::clone(&store.settings_close_interceptors),
+        Rc::clone(&store.focus_consumers),
+    ));
+    let store_emit = Rc::clone(&store);
+    let cx = FeatureCtx {
+        store: Rc::clone(&store),
+        emit: Rc::new(move |intent| handle_intent(&store_emit, intent)),
+        ports,
+        window_scope: WindowScope::Workbench,
+    };
+    install(&cx);
+    let domain = card_domain_store(&store);
+
+    let target = CardTargetContext::local("thr-b03");
+    let card_a = sample_approval_card("ia-a", None);
+    let key_a = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-b03".to_owned(),
+        interaction_id: "ia-a".to_owned(),
+    };
+    let key_b = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-b03".to_owned(),
+        interaction_id: "ia-b".to_owned(),
+    };
+
+    // Direction 1: 209 card submits A (Accepted by Core), 211 Pending submits B (Backpressured).
+    mode.set(0);
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card_a, true, false),
+        SubmitAttempt::Dispatched
+    );
+    mode.set(1);
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-b03".to_owned(),
+            interaction_id: "ia-b".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    assert!(store.is_interaction_submitting(&key_a));
+    assert!(store.is_interaction_submitting(&key_b));
+    assert!(store.is_approval_queued_unaccepted(&key_b));
+    assert!(!store.is_approval_queued_unaccepted(&key_a));
+
+    // Bare CoreEvent::Error("ResolveApproval") MUST unlock ONLY accepted A and NEVER touch queued B!
+    deliver_core_event(
+        &store,
+        CoreEvent::Error {
+            operation: "ResolveApproval".to_owned(),
+            message: "approval A failed".to_owned(),
+        },
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_a),
+        Some(SharedSubmissionState::Failed(
+            "approval A failed".to_owned()
+        ))
+    );
+    assert_eq!(
+        domain.submission_status(&InteractionSubmissionKey::from_target(&target, "ia-a")),
+        SubmissionStatus::Failed("approval A failed".to_owned())
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_b),
+        Some(SharedSubmissionState::InFlight),
+        "queued unaccepted approval B must remain InFlight when accepted A errors"
+    );
+
+    // Withdraw B while queued, then submit opposite decision on healthy transport -> old decision
+    // sends 0 times and new decision sends strictly once!
+    assert!(withdraw_queued_approval(&store, &key_b));
+    assert!(matches!(
+        store.interaction_submission_state(&key_b),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+    mode.set(0);
+    // Simulate a stale queued entry for B with an already-invalidated attempt token sitting in
+    // pending_backpressure -> retry_backpressured_commands MUST drop it without calling try_send!
+    let stale_cmd = UiCommand::ResolveApproval {
+        thread_id: "thr-b03".to_owned(),
+        interaction_id: "ia-b".to_owned(),
+        approved: true,
+        note: None,
+    };
+    store
+        .pending_backpressure
+        .borrow_mut()
+        .push(crate::store::BackpressuredCommand::new(stale_cmd, false));
+    store.record_queued_approval_attempt(key_b.clone(), 999_999);
+    let before_sent = sent_cmds.borrow().len();
+    assert_eq!(
+        retry_backpressured_commands(&store),
+        0,
+        "stale queued approval whose attempt token is no longer active must NEVER be sent"
+    );
+    assert_eq!(sent_cmds.borrow().len(), before_sent);
+
+    // Submit fresh opposite decision (approved = false) for B -> sent strictly once.
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-b03".to_owned(),
+            interaction_id: "ia-b".to_owned(),
+            approved: false,
+            for_session: false,
+            note: None,
+        }),
+    );
+    assert_eq!(sent_cmds.borrow().len(), before_sent + 1);
+    assert!(matches!(
+        sent_cmds.borrow().last(),
+        Some(UiCommand::ResolveApproval {
+            interaction_id,
+            approved: false,
+            ..
+        }) if interaction_id == "ia-b"
+    ));
+
+    // Direction 2 (reverse): 211 Pending holds accepted B, 209 card submits A into backpressure ->
+    // bare ResolveApproval error unlocks ONLY B and keeps card A InFlight!
+    mode.set(1);
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card_a, true, false),
+        SubmitAttempt::Dispatched
+    );
+    deliver_core_event(
+        &store,
+        CoreEvent::Error {
+            operation: "ResolveApproval".to_owned(),
+            message: "approval B failed".to_owned(),
+        },
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_b),
+        Some(SharedSubmissionState::Failed(
+            "approval B failed".to_owned()
+        ))
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_a),
+        Some(SharedSubmissionState::InFlight),
+        "queued card A must remain InFlight when accepted 211 approval B errors"
+    );
+    assert!(withdraw_queued_approval(&store, &key_a));
+
+    // Ambiguous dual-accepted approvals -> bare error marks both uncertain & requests authoritative
+    // LoadInitialState refresh; landing snapshot clears resolved ia-b and fails still-pending ia-a!
+    mode.set(0);
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card_a, true, false),
+        SubmitAttempt::Dispatched
+    );
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-b03".to_owned(),
+            interaction_id: "ia-b".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    let sent_before_ambig = sent_cmds.borrow().len();
+    deliver_core_event(
+        &store,
+        CoreEvent::Error {
+            operation: "ResolveApproval".to_owned(),
+            message: "ambiguous err".to_owned(),
+        },
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_a),
+        Some(SharedSubmissionState::InFlight)
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_b),
+        Some(SharedSubmissionState::InFlight)
+    );
+    assert!(
+        sent_cmds.borrow()[sent_before_ambig..]
+            .iter()
+            .any(|c| matches!(c, UiCommand::LoadInitialState { .. })),
+        "ambiguous multi-accepted error must trigger read-only LoadInitialState reconciliation"
+    );
+
+    let mut thr_snap = make_thread("thr-b03", HarnessKind::Codex);
+    thr_snap.pending_interactions.push(PendingInteractionRef {
+        id: "ia-a".to_owned(),
+        kind: PendingInteractionKind::Approval,
+        summary: "still pending".to_owned(),
+    });
+    deliver_core_event(
+        &store,
+        CoreEvent::InitialStateLoaded(InitialStoreSnapshot {
+            projects: Vec::new(),
+            threads_page: ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                threads: vec![thr_snap],
+                results: Vec::new(),
+                total_matches: 1,
+                page: 0,
+                page_size: 20,
+                has_more: false,
+            },
+            drafts: BTreeMap::new(),
+            draft_payloads: BTreeMap::new(),
+            native_session_files: BTreeMap::new(),
+            thread_worktrees: BTreeMap::new(),
+            thread_forks: BTreeMap::new(),
+            background_host_mode: false,
+            long_session_policy: Default::default(),
+            long_session_enabled_threads: Vec::new(),
+            local_host_identity: None,
+            paired_peers: Vec::new(),
+            shared_workspaces: Vec::new(),
+            peer_relay_url: None,
+            mcp_bridge: Default::default(),
+            agy_workspace_commands: BTreeMap::new(),
+            slash_templates: Vec::new(),
+            harness_defaults: BTreeMap::new(),
+        }),
+    );
+    assert!(
+        matches!(
+            store.interaction_submission_state(&key_a),
+            Some(SharedSubmissionState::Failed(_))
+        ),
+        "still-pending ia-a must transition to Failed after authoritative snapshot reconciliation"
+    );
+    assert!(
+        store.interaction_submission_state(&key_b).is_none(),
+        "resolved ia-b absent from snapshot pending_interactions must clear its shared lock"
+    );
+}
+
+#[test]
+fn b04_and_b05_queued_approval_behind_manual_head_withdraw_and_lagged_channel_close_recovery() {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use workbench_core::command::{CommandSendError, SendDisposition, UiCommand};
+    use workbench_core::control::SubscriberFrame;
+    use workbench_core::model::{
+        DraftPayload, InitialStoreSnapshot, PendingInteractionKind, PendingInteractionRef,
+        ThreadSearchPage,
+    };
+
+    use crate::bridge::dispatch::{
+        MAX_MUTATING_BACKPRESSURE_RETRIES, dispatch_core_command, handle_intent,
+        retry_backpressured_commands, retry_exhausted_commands, withdraw_queued_approval,
+    };
+    use crate::bridge::pump::PumpDriver;
+    use crate::contracts::ApprovalDecision;
+    use crate::store::{SharedInteractionKey, SharedSubmissionState};
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model
+        .threads
+        .push(make_thread("thr-b045", HarnessKind::Codex));
+    let store = Rc::new(UiStore::new(
+        model,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1280.0,
+        800.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+
+    let mode = Rc::new(Cell::new(1u8)); // 1 = Backpressure, 0 = Ok
+    let sent_cmds = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+    {
+        let m_c = Rc::clone(&mode);
+        let s_c = Rc::clone(&sent_cmds);
+        *store.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            if m_c.get() == 0 {
+                s_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            } else {
+                Err(CommandSendError::Backpressure {
+                    command: Box::new(cmd),
+                    capacity: 1,
+                })
+            }
+        }));
+    }
+
+    // 1. B04: Preceding SaveDraft exhausts into exhausted_backpressure -> dismiss toast (5s elapsed)
+    //    -> submit approval behind it -> withdraw queued approval -> SaveDraft stays intact ->
+    //    retry exhausted SaveDraft -> withdrawn approval sends 0 times!
+    let _ = dispatch_core_command(
+        &store,
+        UiCommand::SaveDraft {
+            payload: DraftPayload {
+                draft_key: "thr-b045".to_owned(),
+                text: "keep-order".to_owned(),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                images: Vec::new(),
+                files: Vec::new(),
+                version: 1,
+            },
+        },
+    );
+    for _ in 0..=MAX_MUTATING_BACKPRESSURE_RETRIES {
+        let _ = retry_backpressured_commands(&store);
+    }
+    assert!(store.has_manual_blocked_write_head());
+    let _ = store.toast.borrow_mut().dismiss();
+
+    let key = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-b045".to_owned(),
+        interaction_id: "ia-queued".to_owned(),
+    };
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-b045".to_owned(),
+            interaction_id: "ia-queued".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    assert!(store.is_approval_queued_unaccepted(&key));
+    assert!(withdraw_queued_approval(&store, &key));
+    assert!(store.has_manual_blocked_write_head());
+    assert!(matches!(
+        store.interaction_submission_state(&key),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+
+    mode.set(0);
+    let _ = retry_exhausted_commands(&store);
+    assert_eq!(sent_cmds.borrow().len(), 1);
+    assert!(matches!(sent_cmds.borrow()[0], UiCommand::SaveDraft { .. }));
+
+    // 2. B05: Accepted approval across Lagged -> InitialStateLoaded (still pending => Failed)
+    //    and across handle_event_channel_closed (=> Failed, 0 replay).
+    let key_lag = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-b045".to_owned(),
+        interaction_id: "ia-lag".to_owned(),
+    };
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-b045".to_owned(),
+            interaction_id: "ia-lag".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    let mut drv = PumpDriver::new();
+    let _ = drv.process_frames(
+        &store,
+        vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+        1,
+    );
+    let mut thr_still = make_thread("thr-b045", HarnessKind::Codex);
+    thr_still.pending_interactions.push(PendingInteractionRef {
+        id: "ia-lag".to_owned(),
+        kind: PendingInteractionKind::Approval,
+        summary: "pending".to_owned(),
+    });
+    deliver_core_event(
+        &store,
+        CoreEvent::InitialStateLoaded(InitialStoreSnapshot {
+            projects: Vec::new(),
+            threads_page: ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                threads: vec![thr_still],
+                results: Vec::new(),
+                total_matches: 1,
+                page: 0,
+                page_size: 20,
+                has_more: false,
+            },
+            drafts: BTreeMap::new(),
+            draft_payloads: BTreeMap::new(),
+            native_session_files: BTreeMap::new(),
+            thread_worktrees: BTreeMap::new(),
+            thread_forks: BTreeMap::new(),
+            background_host_mode: false,
+            long_session_policy: Default::default(),
+            long_session_enabled_threads: Vec::new(),
+            local_host_identity: None,
+            paired_peers: Vec::new(),
+            shared_workspaces: Vec::new(),
+            peer_relay_url: None,
+            mcp_bridge: Default::default(),
+            agy_workspace_commands: BTreeMap::new(),
+            slash_templates: Vec::new(),
+            harness_defaults: BTreeMap::new(),
+        }),
+    );
+    assert!(matches!(
+        store.interaction_submission_state(&key_lag),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+
+    // Re-submit accepted approval and close event channel -> transitions to Failed, 0 replay.
+    let before_close_sends = sent_cmds.borrow().len();
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-b045".to_owned(),
+            interaction_id: "ia-lag".to_owned(),
+            approved: false,
+            for_session: false,
+            note: None,
+        }),
+    );
+    assert_eq!(sent_cmds.borrow().len(), before_close_sends + 1);
+    drv.handle_event_channel_closed(&store);
+    assert!(matches!(
+        store.interaction_submission_state(&key_lag),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+    assert_eq!(sent_cmds.borrow().len(), before_close_sends + 1);
 }

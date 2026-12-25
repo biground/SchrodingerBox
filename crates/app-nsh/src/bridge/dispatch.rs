@@ -13,6 +13,7 @@ use workbench_core::model::{
 use workbench_core::peer::RemoteInteractionAction;
 
 use crate::bridge::recovery::{RecoveryCommand, RecoveryCommandMeta, RecoveryTarget};
+use crate::contracts::ports::{PageOutcomeKind, PageOutcomeNotice};
 use crate::contracts::{
     ApprovalDecision, DraftMutation, DraftMutationResult, DraftSubmitSource, DraftTarget,
     FilesSubTab, OverlayDismissTarget, PageConsumer, PreflightReviewOutcome,
@@ -297,10 +298,55 @@ pub(crate) fn dispatch_tracked_read_command(
     dispatch_tracked_read_command_with(ui, cmd, read_track, |c| try_send_to_transport(ui, c))
 }
 
+/// Builds a `PageOutcomeNotice::Failed` for one tracked page request (`B01` / `B02`).
+pub(crate) fn failed_page_outcome(
+    req: &ActivePageRequest,
+    shared_workspace_id: Option<String>,
+    reason: impl Into<String>,
+) -> PageOutcomeNotice {
+    PageOutcomeNotice {
+        consumer: req.consumer,
+        host_id: req.host_id.clone(),
+        shared_workspace_id,
+        thread_id: req.thread_id.clone(),
+        direction: req.direction,
+        cursor_seq: req.cursor_seq,
+        generation: req.generation,
+        outcome: PageOutcomeKind::Failed {
+            reason: reason.into(),
+        },
+    }
+}
+
+pub(crate) fn notify_failed_pages(
+    ui: &UiStore,
+    pages: Vec<(ActivePageRequest, Option<String>)>,
+    reason: &str,
+) {
+    for (req, sw_id) in pages {
+        let notice = failed_page_outcome(&req, sw_id, reason);
+        ui.page_outcomes.notify(ui, &notice);
+    }
+}
+
+fn remote_page_direction_and_cursor(
+    before_seq: Option<i64>,
+    after_seq: Option<i64>,
+) -> (PageDirection, i64) {
+    if let Some(before) = before_seq {
+        (PageDirection::Older, before)
+    } else if let Some(after) = after_seq {
+        (PageDirection::Newer, after)
+    } else {
+        (PageDirection::Older, 0)
+    }
+}
+
 /// Explicitly fails and drains all in-flight, pending-dispatch, and queued Search/Page slots
 /// across both consumer domains when the Core command transport disconnects or a fenced recovery
-/// aborts without a confirmed snapshot (`R2-04`). Only records `last_error` on coordinators that
-/// actually had pending/in-flight/queued work.
+/// aborts without a confirmed snapshot (`R2-04`, `B02`). Only records `last_error` on coordinators
+/// that actually had pending/in-flight/queued work, and delivers one `PageOutcomeNotice::Failed`
+/// per drained page request.
 pub(crate) fn fail_all_reads_on_disconnect(ui: &UiStore, reason: &str) {
     let (search_had_work, sidebar_had_work, sidebar_gen, palette_had_work, palette_gen) = {
         let mut coord = ui.search_coordinator.borrow_mut();
@@ -321,15 +367,16 @@ pub(crate) fn fail_all_reads_on_disconnect(ui: &UiStore, reason: &str) {
             tr.palette_search_error = Some((palette_gen, reason.to_owned()));
         }
     }
-    let page_had_work = {
+    let (page_had_work, drained_pages) = {
         let mut coord = ui.page_coordinator.borrow_mut();
-        let had = coord.clear_all_with_error(reason);
+        let res = coord.drain_all_with_error(reason);
         *ui.active_page_request.borrow_mut() = None;
-        had
+        res
     };
-    ui.pending_backpressure
-        .borrow_mut()
-        .retain(|entry| entry.read_track.is_none());
+    ui.pending_backpressure.borrow_mut().retain(|entry| {
+        entry.read_track.is_none()
+            && !matches!(entry.command, UiCommand::LoadRemoteTranscriptPage { .. })
+    });
     if search_had_work || page_had_work {
         let mut dirty = DirtyFlags::default();
         dirty.sidebar = sidebar_had_work || search_had_work;
@@ -338,12 +385,15 @@ pub(crate) fn fail_all_reads_on_disconnect(ui: &UiStore, reason: &str) {
         dirty.transient = true;
         ui.commit_dirty(&dirty);
     }
+    if !drained_pages.is_empty() {
+        notify_failed_pages(ui, drained_pages, reason);
+    }
 }
 
 /// Explicitly fails and drains all in-flight, pending-dispatch, and queued Search/Page slots
 /// on a non-disconnect recovery abort (timeout / error / retry exhaustion) when no confirmed
-/// post-`Lagged` `InitialStateLoaded` arrived on the still-live channel (`R2-04`). Clears stale
-/// fence notices while preserving `unconfirmed_live_channel_lag = true` so late pre-`Lagged`
+/// post-`Lagged` `InitialStateLoaded` arrived on the still-live channel (`R2-04`, `B02`). Clears
+/// stale fence notices while preserving `unconfirmed_live_channel_lag = true` so late pre-`Lagged`
 /// replies still sitting in Core's queue cannot hijack freshly issued reads!
 pub(crate) fn fail_reads_on_unconfirmed_recovery_abort(ui: &UiStore, reason: &str) {
     let (search_had_work, sidebar_had_work, sidebar_gen, palette_had_work, palette_gen) = {
@@ -365,15 +415,16 @@ pub(crate) fn fail_reads_on_unconfirmed_recovery_abort(ui: &UiStore, reason: &st
             tr.palette_search_error = Some((palette_gen, reason.to_owned()));
         }
     }
-    let page_had_work = {
+    let (page_had_work, drained_pages) = {
         let mut coord = ui.page_coordinator.borrow_mut();
-        let had = coord.clear_work_on_unconfirmed_abort(reason);
+        let res = coord.drain_work_on_unconfirmed_abort(reason);
         *ui.active_page_request.borrow_mut() = None;
-        had
+        res
     };
-    ui.pending_backpressure
-        .borrow_mut()
-        .retain(|entry| entry.read_track.is_none());
+    ui.pending_backpressure.borrow_mut().retain(|entry| {
+        entry.read_track.is_none()
+            && !matches!(entry.command, UiCommand::LoadRemoteTranscriptPage { .. })
+    });
     if search_had_work || page_had_work {
         let mut dirty = DirtyFlags::default();
         dirty.sidebar = sidebar_had_work || search_had_work;
@@ -381,6 +432,9 @@ pub(crate) fn fail_reads_on_unconfirmed_recovery_abort(ui: &UiStore, reason: &st
         dirty.workspace = page_had_work;
         dirty.transient = true;
         ui.commit_dirty(&dirty);
+    }
+    if !drained_pages.is_empty() {
+        notify_failed_pages(ui, drained_pages, reason);
     }
 }
 
@@ -477,12 +531,10 @@ fn is_read_track_valid(ui: &UiStore, meta: &ReadTrackMeta) -> bool {
             consumer,
             direction,
             generation,
-        } => {
-            ui.page_coordinator
-                .borrow()
-                .current_generation(*consumer, *direction)
-                == *generation
-        }
+        } => ui
+            .page_coordinator
+            .borrow()
+            .is_generation_valid(*consumer, *direction, *generation),
     }
 }
 
@@ -606,76 +658,86 @@ fn on_read_track_released(
             direction,
             generation,
         } => {
-            let mut coord = ui.page_coordinator.borrow_mut();
-            match direction {
-                PageDirection::Older => {
-                    if coord
-                        .older_pending_dispatch
-                        .as_ref()
-                        .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
-                    {
-                        coord.older_pending_dispatch = None;
-                    } else if coord
-                        .older_in_flight
-                        .as_ref()
-                        .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
-                    {
-                        coord.older_in_flight = None;
+            let (released_req, promoted) = {
+                let mut coord = ui.page_coordinator.borrow_mut();
+                let released_req =
+                    match direction {
+                        PageDirection::Older => {
+                            if coord.older_pending_dispatch.as_ref().is_some_and(|r| {
+                                r.consumer == *consumer && r.generation == *generation
+                            }) {
+                                coord.older_pending_dispatch.take()
+                            } else if coord.older_in_flight.as_ref().is_some_and(|r| {
+                                r.consumer == *consumer && r.generation == *generation
+                            }) {
+                                coord.older_in_flight.take()
+                            } else {
+                                None
+                            }
+                        }
+                        PageDirection::Newer => {
+                            if coord.newer_pending_dispatch.as_ref().is_some_and(|r| {
+                                r.consumer == *consumer && r.generation == *generation
+                            }) {
+                                coord.newer_pending_dispatch.take()
+                            } else if coord.newer_in_flight.as_ref().is_some_and(|r| {
+                                r.consumer == *consumer && r.generation == *generation
+                            }) {
+                                coord.newer_in_flight.take()
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                if let Some(msg) = reason {
+                    coord.fence_notice_active = false;
+                    coord.last_error = Some(msg.to_owned());
+                }
+                let dir_busy = match direction {
+                    PageDirection::Older => {
+                        coord.older_in_flight.is_some() || coord.older_pending_dispatch.is_some()
                     }
-                }
-                PageDirection::Newer => {
-                    if coord
-                        .newer_pending_dispatch
-                        .as_ref()
-                        .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
-                    {
-                        coord.newer_pending_dispatch = None;
-                    } else if coord
-                        .newer_in_flight
-                        .as_ref()
-                        .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
-                    {
-                        coord.newer_in_flight = None;
+                    PageDirection::Newer => {
+                        coord.newer_in_flight.is_some() || coord.newer_pending_dispatch.is_some()
                     }
-                }
-            }
-            if let Some(msg) = reason {
-                coord.fence_notice_active = false;
-                coord.last_error = Some(msg.to_owned());
-            }
-            let dir_busy = match direction {
-                PageDirection::Older => {
-                    coord.older_in_flight.is_some() || coord.older_pending_dispatch.is_some()
-                }
-                PageDirection::Newer => {
-                    coord.newer_in_flight.is_some() || coord.newer_pending_dispatch.is_some()
-                }
-            };
-            if allow_promote_queued
-                && !coord.is_read_isolated()
-                && !dir_busy
-                && let Some(next) = coord.take_next_queued(*direction)
-            {
-                let next_meta = ReadTrackMeta::Page {
-                    consumer: next.consumer,
-                    direction: next.direction,
-                    generation: next.generation,
                 };
-                let cmd = build_page_command(&next);
-                match direction {
-                    PageDirection::Older => coord.older_pending_dispatch = Some(next.clone()),
-                    PageDirection::Newer => coord.newer_pending_dispatch = Some(next.clone()),
-                }
-                *ui.active_page_request.borrow_mut() = Some(next);
-                return Some((cmd, next_meta));
+                let promoted = if allow_promote_queued
+                    && !coord.is_read_isolated()
+                    && !dir_busy
+                    && let Some(next) = coord.take_next_queued(*direction)
+                {
+                    let next_meta = ReadTrackMeta::Page {
+                        consumer: next.consumer,
+                        direction: next.direction,
+                        generation: next.generation,
+                    };
+                    let cmd = build_page_command(&next);
+                    match direction {
+                        PageDirection::Older => coord.older_pending_dispatch = Some(next.clone()),
+                        PageDirection::Newer => coord.newer_pending_dispatch = Some(next.clone()),
+                    }
+                    *ui.active_page_request.borrow_mut() = Some(next);
+                    Some((cmd, next_meta))
+                } else {
+                    *ui.active_page_request.borrow_mut() = coord
+                        .older_in_flight
+                        .clone()
+                        .or_else(|| coord.older_pending_dispatch.clone())
+                        .or_else(|| coord.newer_in_flight.clone())
+                        .or_else(|| coord.newer_pending_dispatch.clone());
+                    None
+                };
+                (released_req, promoted)
+            };
+            if let Some(req) = released_req {
+                let notice = failed_page_outcome(
+                    &req,
+                    None,
+                    reason.unwrap_or("分页请求已被新请求或取消动作取代"),
+                );
+                ui.page_outcomes.notify(ui, &notice);
             }
-            *ui.active_page_request.borrow_mut() = coord
-                .older_in_flight
-                .clone()
-                .or_else(|| coord.older_pending_dispatch.clone())
-                .or_else(|| coord.newer_in_flight.clone())
-                .or_else(|| coord.newer_pending_dispatch.clone());
-            None
+            promoted
         }
     }
 }
@@ -734,9 +796,13 @@ fn invalidate_search_consumer_and_pump(ui: &UiStore, consumer: SearchConsumer) {
 }
 
 fn invalidate_page_consumer_and_pump(ui: &UiStore, consumer: PageConsumer) {
-    let (cancelled, promoted) = {
+    let (cancelled, cancelled_pages, promoted) = {
         let mut coord = ui.page_coordinator.borrow_mut();
-        coord.invalidate_consumer(consumer);
+        let mut cancelled_pages: Vec<(ActivePageRequest, Option<String>)> = coord
+            .drain_and_invalidate_consumer(consumer)
+            .into_iter()
+            .map(|r| (r, None))
+            .collect();
         let mut cancelled = Vec::new();
         if coord
             .older_pending_dispatch
@@ -745,6 +811,7 @@ fn invalidate_page_consumer_and_pump(ui: &UiStore, consumer: PageConsumer) {
             && let Some(req) = coord.older_pending_dispatch.take()
         {
             cancelled.push((PageDirection::Older, req.generation));
+            cancelled_pages.push((req, None));
         }
         if coord
             .newer_pending_dispatch
@@ -753,6 +820,7 @@ fn invalidate_page_consumer_and_pump(ui: &UiStore, consumer: PageConsumer) {
             && let Some(req) = coord.newer_pending_dispatch.take()
         {
             cancelled.push((PageDirection::Newer, req.generation));
+            cancelled_pages.push((req, None));
         }
         let mut promoted = Vec::new();
         if !coord.is_read_isolated()
@@ -789,7 +857,7 @@ fn invalidate_page_consumer_and_pump(ui: &UiStore, consumer: PageConsumer) {
             .or_else(|| coord.older_pending_dispatch.clone())
             .or_else(|| coord.newer_in_flight.clone())
             .or_else(|| coord.newer_pending_dispatch.clone());
-        (cancelled, promoted)
+        (cancelled, cancelled_pages, promoted)
     };
     if !cancelled.is_empty() {
         ui.pending_backpressure.borrow_mut().retain(|entry| {
@@ -802,6 +870,9 @@ fn invalidate_page_consumer_and_pump(ui: &UiStore, consumer: PageConsumer) {
                 }) if c == consumer && cancelled.iter().any(|(cd, cg)| *cd == d && *cg == g)
             )
         });
+    }
+    if !cancelled_pages.is_empty() {
+        notify_failed_pages(ui, cancelled_pages, "分页请求已取消");
     }
     for (cmd, meta) in promoted {
         let _ = dispatch_tracked_read_command(ui, cmd, meta);
@@ -947,6 +1018,152 @@ fn release_terminal_command_locks(
     if !dirty.is_empty() {
         ui.commit_dirty(&dirty);
     }
+}
+
+/// Atomically removes ONLY queued unaccepted approval & import commands (leaving Core-accepted
+/// in-flight writes intact for `OutcomeUncertain` handling) when the event channel closes (`B05`).
+pub(crate) fn fail_only_queued_import_and_approvals_on_channel_closed(ui: &UiStore, reason: &str) {
+    let mut dirty = DirtyFlags::default();
+    let mut removed_approval_keys: Vec<SharedInteractionKey> = Vec::new();
+    {
+        let mut pending = ui.pending_backpressure.borrow_mut();
+        let mut kept = Vec::with_capacity(pending.len());
+        for entry in pending.drain(..) {
+            if let Some(key) = shared_interaction_key_for_command(&entry.command) {
+                removed_approval_keys.push(key);
+            } else if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
+                // dropped below via `drain_all_queued_import_batches`
+            } else {
+                kept.push(entry);
+            }
+        }
+        *pending = kept;
+    }
+    let removed_exhausted = {
+        let mut exhausted = ui.exhausted_backpressure.borrow_mut();
+        let before = exhausted.len();
+        let mut kept = Vec::with_capacity(before);
+        for entry in exhausted.drain(..) {
+            if let Some(key) = shared_interaction_key_for_command(&entry.command) {
+                removed_approval_keys.push(key);
+            } else if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
+                // dropped below
+            } else {
+                kept.push(entry);
+            }
+        }
+        let changed = kept.len() != before;
+        *exhausted = kept;
+        changed
+    };
+    if removed_exhausted {
+        dirty.exhausted_commands = true;
+    }
+    for key in removed_approval_keys {
+        let unlocked = if let Some(attempt_seq) = ui.take_queued_approval_attempt(&key) {
+            ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason.to_owned())
+        } else {
+            ui.fail_interaction_submission(&key, reason.to_owned())
+        };
+        if unlocked {
+            dirty.workspace = true;
+            dirty.transient = true;
+        }
+    }
+    let removed_import_seqs = ui.drain_all_queued_import_batches();
+    if let Some(&batch_seq) = removed_import_seqs.last() {
+        ui.clear_import_dispatch_receipt_if_seq(batch_seq);
+        ui.record_import_terminal_failure(batch_seq, reason.to_owned());
+        dirty.overlay = true;
+        dirty.transient = true;
+    }
+    if !dirty.is_empty() {
+        ui.commit_dirty(&dirty);
+    }
+}
+
+/// Atomically withdraws an unaccepted `ImportLocalSessions` batch from `pending_backpressure`
+/// without disturbing earlier waiting-manual writes (`exhausted_backpressure`) or other queued
+/// commands' FIFO order (`B04`).
+pub fn withdraw_queued_import_batch(ui: &UiStore, batch_seq: u64) -> bool {
+    if !ui.is_import_batch_queued_unaccepted(batch_seq) {
+        return false;
+    }
+    let batch_ordinal = {
+        let mut tr = ui.transient.borrow_mut();
+        let Some(pos) = tr
+            .pending_import_batches
+            .iter()
+            .position(|&seq| seq == batch_seq)
+        else {
+            return false;
+        };
+        tr.pending_import_batches.remove(pos);
+        pos
+    };
+    let removed_cmd = {
+        let mut pending = ui.pending_backpressure.borrow_mut();
+        let mut seen = 0usize;
+        let mut target_idx = None;
+        for (idx, entry) in pending.iter().enumerate() {
+            if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
+                if seen == batch_ordinal {
+                    target_idx = Some(idx);
+                    break;
+                }
+                seen += 1;
+            }
+        }
+        if let Some(idx) = target_idx {
+            pending.remove(idx);
+            true
+        } else {
+            false
+        }
+    };
+    if !removed_cmd {
+        return false;
+    }
+    ui.clear_import_dispatch_receipt_if_seq(batch_seq);
+    ui.record_import_terminal_failure(batch_seq, "已撤回排队等待中的导入请求".to_owned());
+    let mut dirty = DirtyFlags::default();
+    dirty.overlay = true;
+    dirty.transient = true;
+    ui.commit_dirty(&dirty);
+    true
+}
+
+/// Atomically withdraws an unaccepted queued approval command from `pending_backpressure`
+/// without disturbing earlier waiting-manual writes or other queued commands' FIFO order (`B04`).
+pub fn withdraw_queued_approval(ui: &UiStore, key: &SharedInteractionKey) -> bool {
+    if !ui.is_approval_queued_unaccepted(key) {
+        return false;
+    }
+    let removed_cmd = {
+        let mut pending = ui.pending_backpressure.borrow_mut();
+        if let Some(pos) = pending.iter().position(|entry| {
+            shared_interaction_key_for_command(&entry.command).as_ref() == Some(key)
+        }) {
+            pending.remove(pos);
+            true
+        } else {
+            false
+        }
+    };
+    if !removed_cmd {
+        return false;
+    }
+    let reason = "已撤回排队等待中的审批决定，可重新选择".to_owned();
+    let _ = if let Some(token) = ui.take_queued_approval_attempt(key) {
+        ui.fail_interaction_submission_if_attempt(key, token, reason)
+    } else {
+        ui.fail_interaction_submission(key, reason)
+    };
+    let mut dirty = DirtyFlags::default();
+    dirty.workspace = true;
+    dirty.transient = true;
+    ui.commit_dirty(&dirty);
+    true
 }
 
 fn fail_queued_import_and_approvals_on_disconnect(ui: &UiStore, reason: &str) {
@@ -1352,8 +1569,27 @@ where
     let mut stale_reads_dropped: Vec<ReadTrackMeta> = Vec::new();
     let mut exhausted_reads: Vec<ReadTrackMeta> = Vec::new();
     let mut disconnected_reads: Vec<ReadTrackMeta> = Vec::new();
+    let mut exhausted_remote_pages: Vec<(ActivePageRequest, Option<String>)> = Vec::new();
+    let mut isolated_remote_pages: Vec<(ActivePageRequest, Option<String>)> = Vec::new();
+    let mut accepted_approval_or_import = false;
 
     for mut entry in queued {
+        // B03: before attempting to deliver any queued approval command, verify that its original
+        // `attempt_seq` token is STILL the active `InFlight` lock; stale/withdrawn/unlocked
+        // entries are dropped immediately so old decisions can NEVER be sent!
+        if let Some(key) = shared_interaction_key_for_command(&entry.command) {
+            let queued_token = ui.peek_queued_approval_attempt(&key);
+            let still_active = match queued_token {
+                Some(token) => ui.is_interaction_attempt_active(&key, token),
+                None => ui.is_interaction_submitting(&key),
+            };
+            if !still_active {
+                if queued_token.is_some() {
+                    let _ = ui.take_queued_approval_attempt(&key);
+                }
+                continue;
+            }
+        }
         // R2-05: drop stale recovery commands immediately before attempting retry.
         if let Some(ref meta) = entry.recovery
             && !is_recovery_meta_valid(ui, meta)
@@ -1375,6 +1611,27 @@ where
                 stale_reads_dropped.push(rmeta.clone());
                 continue;
             }
+        }
+        // B01/B02/P1-1: atomically remove and fail fenced remote page retries while read-isolated
+        // so `remote_pending_dispatch_pages` never leaks orphans or poisons same-cursor dedup!
+        if let UiCommand::LoadRemoteTranscriptPage {
+            host_id,
+            thread_id,
+            before_seq,
+            after_seq,
+            ..
+        } = &entry.command
+            && ui.page_coordinator.borrow().is_read_isolated()
+        {
+            let (dir, cursor) = remote_page_direction_and_cursor(*before_seq, *after_seq);
+            if let Some(pair) = ui
+                .page_coordinator
+                .borrow_mut()
+                .take_remote_pending(host_id, thread_id, dir, cursor)
+            {
+                isolated_remote_pages.push(pair);
+            }
+            continue;
         }
         // R2-06: drop invalidated ordinary navigation commands before retrying so revoked,
         // removed, archived, or superseded targets are NEVER sent at batch tail or timer retry.
@@ -1418,6 +1675,23 @@ where
                 {
                     ui.release_backpressured_remote_open(host_id, thread_id);
                 }
+                if let UiCommand::LoadRemoteTranscriptPage {
+                    host_id,
+                    thread_id,
+                    before_seq,
+                    after_seq,
+                    ..
+                } = &entry.command
+                {
+                    let (dir, cursor) = remote_page_direction_and_cursor(*before_seq, *after_seq);
+                    if let Some(pair) = ui
+                        .page_coordinator
+                        .borrow_mut()
+                        .take_remote_pending(host_id, thread_id, dir, cursor)
+                    {
+                        exhausted_remote_pages.push(pair);
+                    }
+                }
                 if entry.recovery.is_some() {
                     recovery_exhausted = true;
                 }
@@ -1432,11 +1706,31 @@ where
             Ok(_) => {
                 *ui.transport_disconnected.borrow_mut() = false;
                 sent += 1;
-                if let Some(key) = shared_interaction_key_for_command(&entry.command) {
-                    let _ = ui.take_queued_approval_attempt(&key);
+                if let Some(key) = shared_interaction_key_for_command(&entry.command)
+                    && let Some(token) = ui.take_queued_approval_attempt(&key)
+                {
+                    ui.mark_interaction_attempt_accepted(key, token);
+                    accepted_approval_or_import = true;
                 }
-                if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
-                    let _ = ui.pop_pending_import_batch();
+                if matches!(entry.command, UiCommand::ImportLocalSessions { .. })
+                    && let Some(batch_seq) = ui.pop_pending_import_batch()
+                {
+                    ui.mark_import_batch_accepted(batch_seq);
+                    accepted_approval_or_import = true;
+                }
+                if let UiCommand::LoadRemoteTranscriptPage {
+                    host_id,
+                    thread_id,
+                    before_seq,
+                    after_seq,
+                    ..
+                } = &entry.command
+                {
+                    let (dir, cursor) = remote_page_direction_and_cursor(*before_seq, *after_seq);
+                    let _ = ui
+                        .page_coordinator
+                        .borrow_mut()
+                        .promote_remote_pending_to_in_flight(host_id, thread_id, dir, cursor);
                 }
                 if let UiCommand::OpenRemoteThread {
                     host_id, thread_id, ..
@@ -1474,6 +1768,24 @@ where
                         } = &entry.command
                         {
                             ui.release_backpressured_remote_open(host_id, thread_id);
+                        }
+                        if let UiCommand::LoadRemoteTranscriptPage {
+                            host_id,
+                            thread_id,
+                            before_seq,
+                            after_seq,
+                            ..
+                        } = &entry.command
+                        {
+                            let (dir, cursor) =
+                                remote_page_direction_and_cursor(*before_seq, *after_seq);
+                            if let Some(pair) = ui
+                                .page_coordinator
+                                .borrow_mut()
+                                .take_remote_pending(host_id, thread_id, dir, cursor)
+                            {
+                                exhausted_remote_pages.push(pair);
+                            }
                         }
                         if entry.recovery.is_some() {
                             recovery_exhausted = true;
@@ -1561,6 +1873,27 @@ where
         ) {
             promoted_reads.push(next);
         }
+    }
+    if !isolated_remote_pages.is_empty() {
+        notify_failed_pages(
+            ui,
+            isolated_remote_pages,
+            "事件流恢复隔离中，远端分页请求已取消",
+        );
+    }
+    if !exhausted_remote_pages.is_empty() {
+        notify_failed_pages(
+            ui,
+            exhausted_remote_pages,
+            "远端分页请求重试次数耗尽，未送达",
+        );
+    }
+    if accepted_approval_or_import {
+        let mut dirty = DirtyFlags::default();
+        dirty.workspace = true;
+        dirty.overlay = true;
+        dirty.transient = true;
+        ui.commit_dirty(&dirty);
     }
     if !promoted_reads.is_empty() {
         let mut slot = ui.pending_backpressure.borrow_mut();
@@ -2474,6 +2807,37 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             if let Some((host_id, shared_workspace_id)) = target {
                 let _ = acknowledge_unresolved_remote_creates(ui, &host_id, &shared_workspace_id);
             }
+        } else if *domain == "commands" && action == "withdraw_queued_import" {
+            let batch_seq = payload
+                .as_deref()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .or_else(|| ui.transient.borrow().pending_import_batches.back().copied());
+            if let Some(seq) = batch_seq {
+                let _ = withdraw_queued_import_batch(ui, seq);
+            }
+        } else if *domain == "cards" && action == "withdraw_queued_approval" {
+            if let Some(raw) = payload.as_deref()
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
+                && let Some(obj) = val.as_object()
+                && let (Some(thread_id), Some(interaction_id)) = (
+                    obj.get("thread_id").and_then(|v| v.as_str()),
+                    obj.get("interaction_id").and_then(|v| v.as_str()),
+                )
+            {
+                let key = SharedInteractionKey {
+                    host_id: obj
+                        .get("host_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    shared_workspace_id: obj
+                        .get("shared_workspace_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    thread_id: thread_id.to_owned(),
+                    interaction_id: interaction_id.to_owned(),
+                };
+                let _ = withdraw_queued_approval(ui, &key);
+            }
         }
         let _ = ui.intent_handlers.dispatch(ui, &intent);
         return;
@@ -3188,6 +3552,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             let cmd = build_approval_command(decision.clone());
             match dispatch_core_command_with_attempt(ui, cmd, Some(attempt_seq), None) {
                 Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+                    ui.mark_interaction_attempt_accepted(key.clone(), attempt_seq);
                     let _ =
                         ui.record_approval_dispatch_receipt(key, ApprovalDispatchOutcome::Accepted);
                 }
@@ -3518,6 +3883,24 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     None,
                 );
             }
+            UiCommand::LoadRemoteTranscriptPage {
+                host_id,
+                shared_workspace_id,
+                thread_id,
+                before_seq,
+                after_seq,
+                limit,
+            } => {
+                enqueue_or_dispatch_remote_page(
+                    ui,
+                    host_id.clone(),
+                    shared_workspace_id.clone(),
+                    thread_id.clone(),
+                    *before_seq,
+                    *after_seq,
+                    *limit,
+                );
+            }
             UiCommand::SelectThread { .. } | UiCommand::SelectThreadAtSeq { .. } => {
                 let _ = ui.invalidate_local_new_draft_permission();
                 let _ = dispatch_navigation_command(ui, (**cmd).clone());
@@ -3553,6 +3936,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 match dispatch_core_command_with_attempt(ui, (**cmd).clone(), None, Some(batch_seq))
                 {
                     Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+                        ui.mark_import_batch_accepted(batch_seq);
                         let _ = ui.record_import_dispatch_receipt_with_seq(
                             batch_seq,
                             ImportDispatchOutcome::Accepted,
@@ -4411,83 +4795,95 @@ fn enqueue_or_dispatch_page(
     limit: usize,
     until_seq: Option<i64>,
 ) {
-    let (cancelled_gen, to_send, trigger_resync) = {
+    let (deduplicated, cancelled_gen, replaced_pages, to_send, trigger_resync) = {
         let mut coord = ui.page_coordinator.borrow_mut();
         let coord = &mut *coord;
-        // R2-04: if this same (consumer, direction) already has an unaccepted request waiting for
-        // capacity, cancel it immediately so the newer page request can dispatch right away.
-        let cancelled = match direction {
-            PageDirection::Older => {
-                if coord
-                    .older_pending_dispatch
-                    .as_ref()
-                    .is_some_and(|r| r.consumer == consumer)
-                {
-                    coord.older_pending_dispatch.take().map(|r| r.generation)
-                } else {
-                    None
-                }
-            }
-            PageDirection::Newer => {
-                if coord
-                    .newer_pending_dispatch
-                    .as_ref()
-                    .is_some_and(|r| r.consumer == consumer)
-                {
-                    coord.newer_pending_dispatch.take().map(|r| r.generation)
-                } else {
-                    None
-                }
-            }
-        };
-        let generation = coord.bump_generation(consumer, direction);
-        let req = ActivePageRequest {
+        // B01: deduplicate identical active `(consumer, host_id, thread_id, direction, cursor_seq,
+        // until_seq)` requests across in-flight, pending-dispatch, and FIFO queues so shared page
+        // requests are dispatched strictly once.
+        if coord.is_exact_page_active(
             consumer,
-            host_id,
-            thread_id,
+            host_id.as_deref(),
+            &thread_id,
             direction,
             cursor_seq,
-            limit,
             until_seq,
-            generation,
-        };
-        let isolated = coord.is_read_isolated();
-        let deferred =
-            consumer == PageConsumer::Transcript && coord.is_transcript_deferred(&req.thread_id);
-        let needs_resync =
-            coord.unconfirmed_live_channel_lag && !coord.lagged_fence_until_initial_snapshot;
-        let (in_flight_slot, pending_slot) = match direction {
-            PageDirection::Older => (
-                &mut coord.older_in_flight,
-                &mut coord.older_pending_dispatch,
-            ),
-            PageDirection::Newer => (
-                &mut coord.newer_in_flight,
-                &mut coord.newer_pending_dispatch,
-            ),
-        };
-        if !isolated && !deferred && in_flight_slot.is_none() && pending_slot.is_none() {
-            *pending_slot = Some(req.clone());
-            *ui.active_page_request.borrow_mut() = Some(req.clone());
-            (cancelled, Some(req), false)
+        ) {
+            (true, None, Vec::new(), None, false)
         } else {
-            match (direction, consumer) {
-                (PageDirection::Older, PageConsumer::Transcript) => {
-                    coord.queued_older_transcript = Some(req);
+            let mut replaced_pages: Vec<(ActivePageRequest, Option<String>)> = Vec::new();
+            // Only replace an unaccepted `pending_dispatch` request when it belongs to the EXACT
+            // same `(consumer, host_id, thread_id)` (never drop another thread's queued page!).
+            let cancelled = match direction {
+                PageDirection::Older => {
+                    if coord.older_pending_dispatch.as_ref().is_some_and(|r| {
+                        r.consumer == consumer && r.host_id == host_id && r.thread_id == thread_id
+                    }) && let Some(prev) = coord.older_pending_dispatch.take()
+                    {
+                        let gen_id = prev.generation;
+                        replaced_pages.push((prev, None));
+                        Some(gen_id)
+                    } else {
+                        None
+                    }
                 }
-                (PageDirection::Older, PageConsumer::LibraryInspector) => {
-                    coord.queued_older_inspector = Some(req);
+                PageDirection::Newer => {
+                    if coord.newer_pending_dispatch.as_ref().is_some_and(|r| {
+                        r.consumer == consumer && r.host_id == host_id && r.thread_id == thread_id
+                    }) && let Some(prev) = coord.newer_pending_dispatch.take()
+                    {
+                        let gen_id = prev.generation;
+                        replaced_pages.push((prev, None));
+                        Some(gen_id)
+                    } else {
+                        None
+                    }
                 }
-                (PageDirection::Newer, PageConsumer::Transcript) => {
-                    coord.queued_newer_transcript = Some(req);
+            };
+            // B01: bump monotonic generation WITHOUT advancing `min_valid_gen`, so an already
+            // in-flight request for another thread (e.g. thread A at gen 1) remains valid when B
+            // (gen 2) or C (gen 3) is enqueued behind it!
+            let generation = coord.bump_generation(consumer, direction);
+            let req = ActivePageRequest {
+                consumer,
+                host_id,
+                thread_id,
+                direction,
+                cursor_seq,
+                limit,
+                until_seq,
+                generation,
+            };
+            let isolated = coord.is_read_isolated();
+            let deferred = consumer == PageConsumer::Transcript
+                && coord.is_transcript_deferred(&req.thread_id);
+            let needs_resync =
+                coord.unconfirmed_live_channel_lag && !coord.lagged_fence_until_initial_snapshot;
+            let (in_flight_slot, pending_slot) = match direction {
+                PageDirection::Older => (
+                    &mut coord.older_in_flight,
+                    &mut coord.older_pending_dispatch,
+                ),
+                PageDirection::Newer => (
+                    &mut coord.newer_in_flight,
+                    &mut coord.newer_pending_dispatch,
+                ),
+            };
+            if !isolated && !deferred && in_flight_slot.is_none() && pending_slot.is_none() {
+                *pending_slot = Some(req.clone());
+                *ui.active_page_request.borrow_mut() = Some(req.clone());
+                (false, cancelled, replaced_pages, Some(req), false)
+            } else {
+                if let Some(replaced) = coord.push_queued_request(req) {
+                    replaced_pages.push((replaced, None));
                 }
-                (PageDirection::Newer, PageConsumer::LibraryInspector) => {
-                    coord.queued_newer_inspector = Some(req);
-                }
+                (false, cancelled, replaced_pages, None, needs_resync)
             }
-            (cancelled, None, needs_resync)
         }
     };
+    if deduplicated {
+        return;
+    }
     if let Some(gen_id) = cancelled_gen {
         ui.pending_backpressure.borrow_mut().retain(|entry| {
             !matches!(
@@ -4500,6 +4896,9 @@ fn enqueue_or_dispatch_page(
             )
         });
     }
+    if !replaced_pages.is_empty() {
+        notify_failed_pages(ui, replaced_pages, "被更新的同会话分页请求取代");
+    }
     if trigger_resync && let Some(hook) = ui.read_resync_hook.borrow().clone() {
         hook(ui);
     }
@@ -4511,6 +4910,110 @@ fn enqueue_or_dispatch_page(
         };
         let cmd = build_page_command(&req);
         let _ = dispatch_tracked_read_command(ui, cmd, meta);
+    }
+}
+
+/// Tracks and dispatches `UiCommand::LoadRemoteTranscriptPage` with same-cursor deduplication,
+/// backpressure tracking, and guaranteed terminal `PageOutcomeNotice` delivery (`B01` / `B02`).
+#[allow(clippy::too_many_arguments)]
+fn enqueue_or_dispatch_remote_page(
+    ui: &UiStore,
+    host_id: String,
+    shared_workspace_id: Option<String>,
+    thread_id: String,
+    before_seq: Option<i64>,
+    after_seq: Option<i64>,
+    limit: usize,
+) {
+    let (direction, cursor_seq) = remote_page_direction_and_cursor(before_seq, after_seq);
+    let (already_active, immediate_fail_req, should_send) = {
+        let mut coord = ui.page_coordinator.borrow_mut();
+        if coord.is_exact_page_active(
+            PageConsumer::Transcript,
+            Some(host_id.as_str()),
+            &thread_id,
+            direction,
+            cursor_seq,
+            None,
+        ) {
+            (true, None, false)
+        } else {
+            let generation = coord.bump_generation(PageConsumer::Transcript, direction);
+            let req = ActivePageRequest {
+                consumer: PageConsumer::Transcript,
+                host_id: Some(host_id.clone()),
+                thread_id: thread_id.clone(),
+                direction,
+                cursor_seq,
+                limit,
+                until_seq: None,
+                generation,
+            };
+            if *ui.shutdown_closing.borrow() {
+                (
+                    false,
+                    Some((req, "应用正在退出，已取消远端分页请求")),
+                    false,
+                )
+            } else if coord.is_read_isolated() {
+                (
+                    false,
+                    Some((req, "事件流恢复隔离中，远端分页请求已拒绝，请稍后重试")),
+                    false,
+                )
+            } else if !has_live_command_transport(ui) {
+                (false, Some((req, "后台核心命令通道不可用")), false)
+            } else {
+                coord
+                    .remote_pending_dispatch_pages
+                    .push_back((req, shared_workspace_id.clone()));
+                (false, None, true)
+            }
+        }
+    };
+    if already_active {
+        return;
+    }
+    if let Some((req, reason)) = immediate_fail_req {
+        let notice = failed_page_outcome(&req, shared_workspace_id, reason);
+        ui.page_outcomes.notify(ui, &notice);
+        return;
+    }
+    if !should_send {
+        return;
+    }
+    let cmd = UiCommand::LoadRemoteTranscriptPage {
+        host_id: host_id.clone(),
+        shared_workspace_id: shared_workspace_id.clone(),
+        thread_id: thread_id.clone(),
+        before_seq,
+        after_seq,
+        limit,
+    };
+    match dispatch_core_command_with_tracking(ui, cmd, None, None, None, |c| {
+        try_send_to_transport(ui, c)
+    }) {
+        Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+            let _ = ui
+                .page_coordinator
+                .borrow_mut()
+                .promote_remote_pending_to_in_flight(&host_id, &thread_id, direction, cursor_seq);
+        }
+        Err(CommandSendError::Backpressure { .. }) => {
+            // Kept in `remote_pending_dispatch_pages`; `retry_backpressured_with` promotes or fails it.
+        }
+        Err(CommandSendError::Disconnected) => {
+            // `dispatch_core_command_with_tracking` normally already drained & notified via
+            // `fail_all_reads_on_disconnect`; only emit if the entry still remained unnotified.
+            let leftover = ui
+                .page_coordinator
+                .borrow_mut()
+                .take_remote_pending(&host_id, &thread_id, direction, cursor_seq);
+            if let Some((left_req, left_sw)) = leftover {
+                let notice = failed_page_outcome(&left_req, left_sw, "后台核心命令通道已断开");
+                ui.page_outcomes.notify(ui, &notice);
+            }
+        }
     }
 }
 

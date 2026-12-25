@@ -28,7 +28,9 @@ use workbench_core::theme::ThemeMode;
 use workbench_core::watch::WatchdogAlertEntry;
 
 use crate::bridge::recovery::{PumpMetrics, RecoveryCommandMeta};
-use crate::contracts::ports::{ComposerDraftBridgePort, ComposerExtraSnapshot};
+use crate::contracts::ports::{
+    ComposerDraftBridgePort, ComposerExtraSnapshot, PageOutcomeBus, PreflightCancelBus,
+};
 use crate::contracts::{
     CompositePreflightReviewPort, DraftMutationResult, EventObserverRegistry, FilesSubTab,
     FocusRegionConsumerRegistry, IntentHandlerRegistry, NarrowSidebarOverlayPort, PageConsumer,
@@ -318,6 +320,13 @@ pub struct PageCoordinatorState {
     pub transcript_newer_generation: u64,
     pub inspector_older_generation: u64,
     pub inspector_newer_generation: u64,
+    /// Minimum still-valid generation per `(consumer, direction)` (`B01`): advanced ONLY on
+    /// explicit invalidation (`invalidate_consumer`, `Lagged` drop, disconnect, recovery abort)
+    /// so enqueueing another thread's page request never invalidates an already in-flight request!
+    pub transcript_older_min_valid_gen: u64,
+    pub transcript_newer_min_valid_gen: u64,
+    pub inspector_older_min_valid_gen: u64,
+    pub inspector_newer_min_valid_gen: u64,
     /// Confirmed accepted by Core and currently awaiting `OlderTranscriptPageLoaded`.
     pub older_in_flight: Option<ActivePageRequest>,
     /// Currently waiting in `pending_backpressure` for Core channel capacity (NOT yet accepted).
@@ -330,6 +339,17 @@ pub struct PageCoordinatorState {
     pub queued_older_inspector: Option<ActivePageRequest>,
     pub queued_newer_transcript: Option<ActivePageRequest>,
     pub queued_newer_inspector: Option<ActivePageRequest>,
+    /// FIFO overflow queues preserving multi-thread concurrent page requests without overwriting
+    /// queued head slots (`B01`).
+    pub extra_queued_older_transcript: VecDeque<ActivePageRequest>,
+    pub extra_queued_older_inspector: VecDeque<ActivePageRequest>,
+    pub extra_queued_newer_transcript: VecDeque<ActivePageRequest>,
+    pub extra_queued_newer_inspector: VecDeque<ActivePageRequest>,
+    /// Remote `LoadRemoteTranscriptPage` requests confirmed accepted by Core, paired with their
+    /// `shared_workspace_id` (`B01` / `B02`).
+    pub remote_in_flight_pages: VecDeque<(ActivePageRequest, Option<String>)>,
+    /// Remote `LoadRemoteTranscriptPage` requests awaiting Core channel capacity (`B01` / `B02`).
+    pub remote_pending_dispatch_pages: VecDeque<(ActivePageRequest, Option<String>)>,
     /// FIFO snapshot fence armed on `SubscriberFrame::Lagged` until the confirmed post-Lagged
     /// `InitialStateLoaded` arrives (drops pre-Lagged overlapping/empty/reverse pages and errors
     /// and holds queued successors, `R2-04`).
@@ -369,20 +389,138 @@ impl PageCoordinatorState {
             || self.queued_older_inspector.is_some()
             || self.queued_newer_transcript.is_some()
             || self.queued_newer_inspector.is_some()
+            || !self.extra_queued_older_transcript.is_empty()
+            || !self.extra_queued_older_inspector.is_empty()
+            || !self.extra_queued_newer_transcript.is_empty()
+            || !self.extra_queued_newer_inspector.is_empty()
+            || !self.remote_in_flight_pages.is_empty()
+            || !self.remote_pending_dispatch_pages.is_empty()
     }
 
-    pub fn clear_all_with_error(&mut self, reason: impl Into<String>) -> bool {
+    pub fn min_valid_generation(&self, consumer: PageConsumer, direction: PageDirection) -> u64 {
+        match (consumer, direction) {
+            (PageConsumer::Transcript, PageDirection::Older) => self.transcript_older_min_valid_gen,
+            (PageConsumer::Transcript, PageDirection::Newer) => self.transcript_newer_min_valid_gen,
+            (PageConsumer::LibraryInspector, PageDirection::Older) => {
+                self.inspector_older_min_valid_gen
+            }
+            (PageConsumer::LibraryInspector, PageDirection::Newer) => {
+                self.inspector_newer_min_valid_gen
+            }
+        }
+    }
+
+    pub fn set_min_valid_generation(
+        &mut self,
+        consumer: PageConsumer,
+        direction: PageDirection,
+        min_gen: u64,
+    ) {
+        let slot = match (consumer, direction) {
+            (PageConsumer::Transcript, PageDirection::Older) => {
+                &mut self.transcript_older_min_valid_gen
+            }
+            (PageConsumer::Transcript, PageDirection::Newer) => {
+                &mut self.transcript_newer_min_valid_gen
+            }
+            (PageConsumer::LibraryInspector, PageDirection::Older) => {
+                &mut self.inspector_older_min_valid_gen
+            }
+            (PageConsumer::LibraryInspector, PageDirection::Newer) => {
+                &mut self.inspector_newer_min_valid_gen
+            }
+        };
+        if min_gen > *slot {
+            *slot = min_gen;
+        }
+    }
+
+    /// Returns `true` when `generation` belongs to the still-valid range `[min_valid_gen, current]`
+    /// for `(consumer, direction)` (`B01`).
+    pub fn is_generation_valid(
+        &self,
+        consumer: PageConsumer,
+        direction: PageDirection,
+        generation: u64,
+    ) -> bool {
+        let current = self.current_generation(consumer, direction);
+        let min_valid = self.min_valid_generation(consumer, direction);
+        generation > 0 && generation >= min_valid && generation <= current
+    }
+
+    fn advance_all_min_valid_generations(&mut self) {
+        for consumer in [PageConsumer::Transcript, PageConsumer::LibraryInspector] {
+            for direction in [PageDirection::Older, PageDirection::Newer] {
+                let next = self.bump_generation(consumer, direction);
+                self.set_min_valid_generation(consumer, direction, next);
+            }
+        }
+    }
+
+    fn drain_all_tracked_requests(&mut self) -> Vec<(ActivePageRequest, Option<String>)> {
+        let mut drained = Vec::new();
+        if let Some(req) = self.older_in_flight.take() {
+            drained.push((req, None));
+        }
+        if let Some(req) = self.older_pending_dispatch.take() {
+            drained.push((req, None));
+        }
+        if let Some(req) = self.newer_in_flight.take() {
+            drained.push((req, None));
+        }
+        if let Some(req) = self.newer_pending_dispatch.take() {
+            drained.push((req, None));
+        }
+        if let Some(req) = self.queued_older_transcript.take() {
+            drained.push((req, None));
+        }
+        drained.extend(
+            self.extra_queued_older_transcript
+                .drain(..)
+                .map(|req| (req, None)),
+        );
+        if let Some(req) = self.queued_older_inspector.take() {
+            drained.push((req, None));
+        }
+        drained.extend(
+            self.extra_queued_older_inspector
+                .drain(..)
+                .map(|req| (req, None)),
+        );
+        if let Some(req) = self.queued_newer_transcript.take() {
+            drained.push((req, None));
+        }
+        drained.extend(
+            self.extra_queued_newer_transcript
+                .drain(..)
+                .map(|req| (req, None)),
+        );
+        if let Some(req) = self.queued_newer_inspector.take() {
+            drained.push((req, None));
+        }
+        drained.extend(
+            self.extra_queued_newer_inspector
+                .drain(..)
+                .map(|req| (req, None)),
+        );
+        drained.extend(self.remote_in_flight_pages.drain(..));
+        drained.extend(self.remote_pending_dispatch_pages.drain(..));
+        drained
+    }
+
+    /// Drains all in-flight, pending-dispatch, queued, and remote page requests, advances all
+    /// `min_valid_gen` floors, and returns `(had_work_or_cleared_fence, drained_requests)` (`B02`).
+    pub fn drain_all_with_error(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> (bool, Vec<(ActivePageRequest, Option<String>)>) {
         let had_work = self.has_pending_work();
         let was_fenced = self.lagged_fence_until_initial_snapshot;
         let had_fence_notice = self.fence_notice_active;
-        self.older_in_flight = None;
-        self.older_pending_dispatch = None;
-        self.newer_in_flight = None;
-        self.newer_pending_dispatch = None;
-        self.queued_older_transcript = None;
-        self.queued_older_inspector = None;
-        self.queued_newer_transcript = None;
-        self.queued_newer_inspector = None;
+        let drained = self.drain_all_tracked_requests();
+        if had_work {
+            self.advance_all_min_valid_generations();
+        }
         self.lagged_fence_until_initial_snapshot = false;
         self.unconfirmed_live_channel_lag = false;
         self.deferred_until_active_reload_thread = None;
@@ -394,24 +532,27 @@ impl PageCoordinatorState {
             self.last_error = None;
             cleared_fence_notice = true;
         }
-        had_work || cleared_fence_notice
+        (had_work || cleared_fence_notice, drained)
     }
 
-    /// Fails and clears all pending/queued work on a non-disconnect recovery abort (such as
+    pub fn clear_all_with_error(&mut self, reason: impl Into<String>) -> bool {
+        self.drain_all_with_error(reason).0
+    }
+
+    /// Fails and drains all pending/queued work on a non-disconnect recovery abort (such as
     /// timeout) while preserving [`Self::unconfirmed_live_channel_lag`] if no confirmed
-    /// `InitialStateLoaded` was received on this live channel (`R2-04`).
-    pub fn clear_work_on_unconfirmed_abort(&mut self, reason: impl Into<String>) -> bool {
+    /// `InitialStateLoaded` was received on this live channel (`R2-04`, `B02`).
+    pub fn drain_work_on_unconfirmed_abort(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> (bool, Vec<(ActivePageRequest, Option<String>)>) {
         let had_work = self.has_pending_work();
         let was_fenced = self.lagged_fence_until_initial_snapshot;
         let had_fence_notice = self.fence_notice_active;
-        self.older_in_flight = None;
-        self.older_pending_dispatch = None;
-        self.newer_in_flight = None;
-        self.newer_pending_dispatch = None;
-        self.queued_older_transcript = None;
-        self.queued_older_inspector = None;
-        self.queued_newer_transcript = None;
-        self.queued_newer_inspector = None;
+        let drained = self.drain_all_tracked_requests();
+        if had_work {
+            self.advance_all_min_valid_generations();
+        }
         self.lagged_fence_until_initial_snapshot = false;
         if was_fenced {
             self.unconfirmed_live_channel_lag = true;
@@ -425,7 +566,11 @@ impl PageCoordinatorState {
             self.last_error = None;
             cleared_fence_notice = true;
         }
-        had_work || cleared_fence_notice
+        (had_work || cleared_fence_notice, drained)
+    }
+
+    pub fn clear_work_on_unconfirmed_abort(&mut self, reason: impl Into<String>) -> bool {
+        self.drain_work_on_unconfirmed_abort(reason).0
     }
 
     pub fn has_any_request(&self) -> bool {
@@ -433,6 +578,246 @@ impl PageCoordinatorState {
             || self.transcript_newer_generation > 0
             || self.inspector_older_generation > 0
             || self.inspector_newer_generation > 0
+    }
+
+    /// Returns `true` if any active (in-flight, pending-dispatch, queued, extra-queued, or remote)
+    /// page request matches `(consumer, host_id, thread_id, direction, cursor_seq)` (`B01`).
+    pub fn is_page_active_for(
+        &self,
+        consumer: PageConsumer,
+        host_id: Option<&str>,
+        thread_id: &str,
+        direction: PageDirection,
+        cursor_seq: i64,
+    ) -> bool {
+        let matches = |req: &ActivePageRequest| {
+            req.consumer == consumer
+                && req.host_id.as_deref() == host_id
+                && req.thread_id == thread_id
+                && req.direction == direction
+                && req.cursor_seq == cursor_seq
+        };
+        if host_id.is_some() {
+            return self
+                .remote_in_flight_pages
+                .iter()
+                .any(|(req, _)| matches(req))
+                || self
+                    .remote_pending_dispatch_pages
+                    .iter()
+                    .any(|(req, _)| matches(req));
+        }
+        match direction {
+            PageDirection::Older => {
+                self.older_in_flight.as_ref().is_some_and(matches)
+                    || self.older_pending_dispatch.as_ref().is_some_and(matches)
+                    || match consumer {
+                        PageConsumer::Transcript => {
+                            self.queued_older_transcript.as_ref().is_some_and(matches)
+                                || self.extra_queued_older_transcript.iter().any(matches)
+                        }
+                        PageConsumer::LibraryInspector => {
+                            self.queued_older_inspector.as_ref().is_some_and(matches)
+                                || self.extra_queued_older_inspector.iter().any(matches)
+                        }
+                    }
+            }
+            PageDirection::Newer => {
+                self.newer_in_flight.as_ref().is_some_and(matches)
+                    || self.newer_pending_dispatch.as_ref().is_some_and(matches)
+                    || match consumer {
+                        PageConsumer::Transcript => {
+                            self.queued_newer_transcript.as_ref().is_some_and(matches)
+                                || self.extra_queued_newer_transcript.iter().any(matches)
+                        }
+                        PageConsumer::LibraryInspector => {
+                            self.queued_newer_inspector.as_ref().is_some_and(matches)
+                                || self.extra_queued_newer_inspector.iter().any(matches)
+                        }
+                    }
+            }
+        }
+    }
+
+    /// Returns `true` when an identical `(consumer, host_id, thread_id, direction, cursor_seq,
+    /// until_seq)` request is already active in flight, pending dispatch, or queued (`B01`).
+    pub fn is_exact_page_active(
+        &self,
+        consumer: PageConsumer,
+        host_id: Option<&str>,
+        thread_id: &str,
+        direction: PageDirection,
+        cursor_seq: i64,
+        until_seq: Option<i64>,
+    ) -> bool {
+        let matches = |req: &ActivePageRequest| {
+            req.consumer == consumer
+                && req.host_id.as_deref() == host_id
+                && req.thread_id == thread_id
+                && req.direction == direction
+                && req.cursor_seq == cursor_seq
+                && req.until_seq == until_seq
+        };
+        if host_id.is_some() {
+            return self
+                .remote_in_flight_pages
+                .iter()
+                .any(|(req, _)| matches(req))
+                || self
+                    .remote_pending_dispatch_pages
+                    .iter()
+                    .any(|(req, _)| matches(req));
+        }
+        match direction {
+            PageDirection::Older => {
+                self.older_in_flight.as_ref().is_some_and(matches)
+                    || self.older_pending_dispatch.as_ref().is_some_and(matches)
+                    || match consumer {
+                        PageConsumer::Transcript => {
+                            self.queued_older_transcript.as_ref().is_some_and(matches)
+                                || self.extra_queued_older_transcript.iter().any(matches)
+                        }
+                        PageConsumer::LibraryInspector => {
+                            self.queued_older_inspector.as_ref().is_some_and(matches)
+                                || self.extra_queued_older_inspector.iter().any(matches)
+                        }
+                    }
+            }
+            PageDirection::Newer => {
+                self.newer_in_flight.as_ref().is_some_and(matches)
+                    || self.newer_pending_dispatch.as_ref().is_some_and(matches)
+                    || match consumer {
+                        PageConsumer::Transcript => {
+                            self.queued_newer_transcript.as_ref().is_some_and(matches)
+                                || self.extra_queued_newer_transcript.iter().any(matches)
+                        }
+                        PageConsumer::LibraryInspector => {
+                            self.queued_newer_inspector.as_ref().is_some_and(matches)
+                                || self.extra_queued_newer_inspector.iter().any(matches)
+                        }
+                    }
+            }
+        }
+    }
+
+    /// Promotes a remote page request from `remote_pending_dispatch_pages` to `remote_in_flight_pages`.
+    pub fn promote_remote_pending_to_in_flight(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        direction: PageDirection,
+        cursor_seq: i64,
+    ) -> bool {
+        let pos = self
+            .remote_pending_dispatch_pages
+            .iter()
+            .position(|(req, _)| {
+                req.host_id.as_deref() == Some(host_id)
+                    && req.thread_id == thread_id
+                    && req.direction == direction
+                    && req.cursor_seq == cursor_seq
+            });
+        if let Some(idx) = pos
+            && let Some(entry) = self.remote_pending_dispatch_pages.remove(idx)
+        {
+            self.remote_in_flight_pages.push_back(entry);
+            return true;
+        }
+        false
+    }
+
+    /// Removes a remote page request from `remote_pending_dispatch_pages` (e.g. exhaustion / disconnect).
+    pub fn take_remote_pending(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        direction: PageDirection,
+        cursor_seq: i64,
+    ) -> Option<(ActivePageRequest, Option<String>)> {
+        let pos = self
+            .remote_pending_dispatch_pages
+            .iter()
+            .position(|(req, _)| {
+                req.host_id.as_deref() == Some(host_id)
+                    && req.thread_id == thread_id
+                    && req.direction == direction
+                    && req.cursor_seq == cursor_seq
+            })?;
+        self.remote_pending_dispatch_pages.remove(pos)
+    }
+
+    /// Pops the oldest matching in-flight remote page request for `(host_id, thread_id, direction)`.
+    pub fn take_remote_in_flight(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        direction: PageDirection,
+    ) -> Option<(ActivePageRequest, Option<String>)> {
+        let pos = self.remote_in_flight_pages.iter().position(|(req, _)| {
+            req.host_id.as_deref() == Some(host_id)
+                && req.thread_id == thread_id
+                && req.direction == direction
+        })?;
+        self.remote_in_flight_pages.remove(pos)
+    }
+
+    /// Pops the oldest matching in-flight remote page request for `(host_id, thread_id)` regardless
+    /// of direction (used for `CoreEvent::Error("LoadRemoteTranscriptPage(h/t)")`).
+    pub fn take_remote_in_flight_any_dir(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+    ) -> Option<(ActivePageRequest, Option<String>)> {
+        let pos = self.remote_in_flight_pages.iter().position(|(req, _)| {
+            req.host_id.as_deref() == Some(host_id) && req.thread_id == thread_id
+        })?;
+        self.remote_in_flight_pages.remove(pos)
+    }
+
+    /// Enqueues `req` into the head slot or FIFO overflow queue without overwriting other threads'
+    /// queued requests (`B01`). Returns `Some(replaced)` only when an existing queued request for
+    /// the SAME `(host_id, thread_id)` with a DIFFERENT cursor/until_seq was replaced in place.
+    pub fn push_queued_request(&mut self, req: ActivePageRequest) -> Option<ActivePageRequest> {
+        let (head, extra) = match (req.direction, req.consumer) {
+            (PageDirection::Older, PageConsumer::Transcript) => (
+                &mut self.queued_older_transcript,
+                &mut self.extra_queued_older_transcript,
+            ),
+            (PageDirection::Older, PageConsumer::LibraryInspector) => (
+                &mut self.queued_older_inspector,
+                &mut self.extra_queued_older_inspector,
+            ),
+            (PageDirection::Newer, PageConsumer::Transcript) => (
+                &mut self.queued_newer_transcript,
+                &mut self.extra_queued_newer_transcript,
+            ),
+            (PageDirection::Newer, PageConsumer::LibraryInspector) => (
+                &mut self.queued_newer_inspector,
+                &mut self.extra_queued_newer_inspector,
+            ),
+        };
+        if let Some(existing) = head.as_mut() {
+            if existing.host_id == req.host_id && existing.thread_id == req.thread_id {
+                let prev = std::mem::replace(existing, req);
+                return (prev.cursor_seq != existing.cursor_seq
+                    || prev.until_seq != existing.until_seq)
+                    .then_some(prev);
+            }
+        } else {
+            *head = Some(req);
+            return None;
+        }
+        if let Some(existing) = extra
+            .iter_mut()
+            .find(|e| e.host_id == req.host_id && e.thread_id == req.thread_id)
+        {
+            let prev = std::mem::replace(existing, req);
+            return (prev.cursor_seq != existing.cursor_seq
+                || prev.until_seq != existing.until_seq)
+                .then_some(prev);
+        }
+        extra.push_back(req);
+        None
     }
 
     pub fn current_generation(&self, consumer: PageConsumer, direction: PageDirection) -> u64 {
@@ -467,56 +852,158 @@ impl PageCoordinatorState {
         *slot
     }
 
-    pub fn invalidate_consumer(&mut self, consumer: PageConsumer) {
-        let _ = self.bump_generation(consumer, PageDirection::Older);
-        let _ = self.bump_generation(consumer, PageDirection::Newer);
+    /// Invalidates `consumer` (advancing both `current_generation` and `min_valid_generation`
+    /// floors) and returns all cancelled queued requests for terminal notification (`B01` / `B02`).
+    pub fn drain_and_invalidate_consumer(
+        &mut self,
+        consumer: PageConsumer,
+    ) -> Vec<ActivePageRequest> {
+        let older_gen = self.bump_generation(consumer, PageDirection::Older);
+        let newer_gen = self.bump_generation(consumer, PageDirection::Newer);
+        self.set_min_valid_generation(consumer, PageDirection::Older, older_gen);
+        self.set_min_valid_generation(consumer, PageDirection::Newer, newer_gen);
+        let mut cancelled = Vec::new();
         match consumer {
             PageConsumer::Transcript => {
-                self.queued_older_transcript = None;
-                self.queued_newer_transcript = None;
+                if let Some(req) = self.queued_older_transcript.take() {
+                    cancelled.push(req);
+                }
+                cancelled.extend(self.extra_queued_older_transcript.drain(..));
+                if let Some(req) = self.queued_newer_transcript.take() {
+                    cancelled.push(req);
+                }
+                cancelled.extend(self.extra_queued_newer_transcript.drain(..));
             }
             PageConsumer::LibraryInspector => {
-                self.queued_older_inspector = None;
-                self.queued_newer_inspector = None;
+                if let Some(req) = self.queued_older_inspector.take() {
+                    cancelled.push(req);
+                }
+                cancelled.extend(self.extra_queued_older_inspector.drain(..));
+                if let Some(req) = self.queued_newer_inspector.take() {
+                    cancelled.push(req);
+                }
+                cancelled.extend(self.extra_queued_newer_inspector.drain(..));
             }
         }
+        cancelled
+    }
+
+    pub fn invalidate_consumer(&mut self, consumer: PageConsumer) {
+        let _ = self.drain_and_invalidate_consumer(consumer);
     }
 
     pub fn take_next_queued(&mut self, direction: PageDirection) -> Option<ActivePageRequest> {
         match direction {
             PageDirection::Older => {
-                let transcript_deferred = self
-                    .queued_older_transcript
-                    .as_ref()
-                    .is_some_and(|req| self.is_transcript_deferred(&req.thread_id));
-                if !transcript_deferred
-                    && let Some(req) = self.queued_older_transcript.take()
-                    && req.generation == self.transcript_older_generation
-                {
-                    return Some(req);
+                // 1. Transcript queue (head + extra FIFO, skipping deferred thread if needed).
+                loop {
+                    let head_deferred = self
+                        .queued_older_transcript
+                        .as_ref()
+                        .is_some_and(|req| self.is_transcript_deferred(&req.thread_id));
+                    if head_deferred {
+                        // Look for the first non-deferred valid entry in `extra_queued_older_transcript`.
+                        let mut chosen = None;
+                        let mut idx = 0usize;
+                        while idx < self.extra_queued_older_transcript.len() {
+                            let req = &self.extra_queued_older_transcript[idx];
+                            if !self.is_generation_valid(
+                                PageConsumer::Transcript,
+                                PageDirection::Older,
+                                req.generation,
+                            ) {
+                                self.extra_queued_older_transcript.remove(idx);
+                                continue;
+                            }
+                            if !self.is_transcript_deferred(&req.thread_id) {
+                                chosen = self.extra_queued_older_transcript.remove(idx);
+                                break;
+                            }
+                            idx += 1;
+                        }
+                        if chosen.is_some() {
+                            return chosen;
+                        }
+                        break;
+                    }
+                    let Some(req) = self.queued_older_transcript.take() else {
+                        break;
+                    };
+                    self.queued_older_transcript = self.extra_queued_older_transcript.pop_front();
+                    if self.is_generation_valid(
+                        PageConsumer::Transcript,
+                        PageDirection::Older,
+                        req.generation,
+                    ) {
+                        return Some(req);
+                    }
                 }
-                if let Some(req) = self.queued_older_inspector.take()
-                    && req.generation == self.inspector_older_generation
-                {
-                    return Some(req);
+                // 2. LibraryInspector queue (head + extra FIFO).
+                while let Some(req) = self.queued_older_inspector.take() {
+                    self.queued_older_inspector = self.extra_queued_older_inspector.pop_front();
+                    if self.is_generation_valid(
+                        PageConsumer::LibraryInspector,
+                        PageDirection::Older,
+                        req.generation,
+                    ) {
+                        return Some(req);
+                    }
                 }
                 None
             }
             PageDirection::Newer => {
-                let transcript_deferred = self
-                    .queued_newer_transcript
-                    .as_ref()
-                    .is_some_and(|req| self.is_transcript_deferred(&req.thread_id));
-                if !transcript_deferred
-                    && let Some(req) = self.queued_newer_transcript.take()
-                    && req.generation == self.transcript_newer_generation
-                {
-                    return Some(req);
+                // 1. Transcript queue (head + extra FIFO, skipping deferred thread if needed).
+                loop {
+                    let head_deferred = self
+                        .queued_newer_transcript
+                        .as_ref()
+                        .is_some_and(|req| self.is_transcript_deferred(&req.thread_id));
+                    if head_deferred {
+                        let mut chosen = None;
+                        let mut idx = 0usize;
+                        while idx < self.extra_queued_newer_transcript.len() {
+                            let req = &self.extra_queued_newer_transcript[idx];
+                            if !self.is_generation_valid(
+                                PageConsumer::Transcript,
+                                PageDirection::Newer,
+                                req.generation,
+                            ) {
+                                self.extra_queued_newer_transcript.remove(idx);
+                                continue;
+                            }
+                            if !self.is_transcript_deferred(&req.thread_id) {
+                                chosen = self.extra_queued_newer_transcript.remove(idx);
+                                break;
+                            }
+                            idx += 1;
+                        }
+                        if chosen.is_some() {
+                            return chosen;
+                        }
+                        break;
+                    }
+                    let Some(req) = self.queued_newer_transcript.take() else {
+                        break;
+                    };
+                    self.queued_newer_transcript = self.extra_queued_newer_transcript.pop_front();
+                    if self.is_generation_valid(
+                        PageConsumer::Transcript,
+                        PageDirection::Newer,
+                        req.generation,
+                    ) {
+                        return Some(req);
+                    }
                 }
-                if let Some(req) = self.queued_newer_inspector.take()
-                    && req.generation == self.inspector_newer_generation
-                {
-                    return Some(req);
+                // 2. LibraryInspector queue (head + extra FIFO).
+                while let Some(req) = self.queued_newer_inspector.take() {
+                    self.queued_newer_inspector = self.extra_queued_newer_inspector.pop_front();
+                    if self.is_generation_valid(
+                        PageConsumer::LibraryInspector,
+                        PageDirection::Newer,
+                        req.generation,
+                    ) {
+                        return Some(req);
+                    }
                 }
                 None
             }
@@ -1153,6 +1640,12 @@ pub struct TransientPayloads {
     pub approval_attempt_seq: u64,
     /// Active attempt token for each `InFlight` [`SharedInteractionKey`] (`P1-1`).
     pub shared_interaction_attempt_tokens: HashMap<SharedInteractionKey, u64>,
+    /// Strictly Core-accepted (`Ok(Queued | Coalesced)`) in-flight approval attempts (`B03`).
+    /// Backpressured unaccepted commands remain in `queued_approval_attempts` only.
+    pub accepted_interaction_attempts: HashMap<SharedInteractionKey, u64>,
+    /// Accepted approval attempts whose outcome became ambiguous after a multi-candidate Core error
+    /// or `SubscriberFrame::Lagged`, awaiting authoritative snapshot reconciliation (`B03` / `B05`).
+    pub uncertain_accepted_interactions: HashSet<SharedInteractionKey>,
     /// Parallel FIFO tracking of `(key, attempt_seq)` for backpressured/exhausted approval commands (`P1-1`).
     pub queued_approval_attempts: VecDeque<(SharedInteractionKey, u64)>,
     /// Monotonic sequence counter for `UiIntent::ResolveApproval` dispatch receipts (`P1-07`).
@@ -1167,6 +1660,14 @@ pub struct TransientPayloads {
     pub pending_import_batches: VecDeque<u64>,
     /// Parallel FIFO batch_seq list 1:1 with `ImportLocalSessions` in `exhausted_backpressure` (`P1-2`).
     pub exhausted_import_batches: VecDeque<u64>,
+    /// Batch sequence of an `ImportLocalSessions` command confirmed accepted by Core and awaiting
+    /// `CoreEvent::LocalSessionsImported` or `CoreEvent::Error` (`B05`).
+    pub accepted_in_flight_import_seq: Option<u64>,
+    /// True when `SubscriberFrame::Lagged` occurred while `accepted_in_flight_import_seq` was set (`B05`).
+    pub import_lagged_while_in_flight: bool,
+    /// Uncertain-outcome notice `(batch_seq, reason)` emitted when an accepted import's reply may
+    /// have been lost across `Lagged` or event-channel closure (`B05`).
+    pub import_uncertain_outcome: Option<(u64, String)>,
     /// Terminal disconnect/backpressure-cancel failure for an in-flight import batch `(seq, reason)` (`P1-13`).
     pub import_terminal_failure: Option<(u64, String)>,
     /// Last typed draft mutation outcome (`F2`).
@@ -1466,6 +1967,10 @@ pub struct UiStore {
     pub composite_preflight_review: Rc<CompositePreflightReviewPort>,
     /// Revalidation callback registry notifying `208` when `210`/`211` finish async review (`Prep-B`).
     pub preflight_revalidate: Rc<PreflightRevalidateRegistry>,
+    /// Shared terminal outcome bus for all tracked local and remote page requests (`B01` / `B02`).
+    pub page_outcomes: PageOutcomeBus,
+    /// Shared cancellation/eviction bus for preflight request contexts (`N01`).
+    pub preflight_cancelled: PreflightCancelBus,
     pub preflight_review: RefCell<Rc<dyn PreflightReviewPort>>,
     /// Unclipped full-window narrow-screen (`640–759 DIP`) sidebar overlay port (`Prep-C`, `206`).
     pub narrow_sidebar_overlay: RefCell<Option<Rc<dyn NarrowSidebarOverlayPort>>>,
@@ -1711,6 +2216,8 @@ impl UiStore {
             intent_handlers: Rc::new(IntentHandlerRegistry::new()),
             composite_preflight_review,
             preflight_revalidate: Rc::new(PreflightRevalidateRegistry::new()),
+            page_outcomes: PageOutcomeBus::new(),
+            preflight_cancelled: PreflightCancelBus::new(),
             preflight_review: RefCell::new(preflight_port),
             narrow_sidebar_overlay: RefCell::new(None),
             composer_draft_bridge: RefCell::new(None),
@@ -1930,15 +2437,26 @@ impl UiStore {
         }
     }
 
-    /// Registers an immutable [`PreflightRequestContext`] keyed by `ctx.request_id` (`P1-01`).
+    /// Registers an immutable [`PreflightRequestContext`] keyed by `ctx.request_id` (`P1-01`, `N01`).
+    /// Capacity is bounded at 512 entries; evicting the oldest entry notifies [`Self::preflight_cancelled`].
     pub fn register_preflight_context(&self, ctx: PreflightRequestContext) {
-        let mut tr = self.transient.borrow_mut();
-        if tr.preflight_request_contexts.len() >= 128
-            && let Some(&oldest_id) = tr.preflight_request_contexts.keys().min()
-        {
-            tr.preflight_request_contexts.remove(&oldest_id);
+        let evicted_id = {
+            let mut tr = self.transient.borrow_mut();
+            let evicted = if !tr.preflight_request_contexts.contains_key(&ctx.request_id)
+                && tr.preflight_request_contexts.len() >= 512
+                && let Some(&oldest_id) = tr.preflight_request_contexts.keys().min()
+            {
+                tr.preflight_request_contexts.remove(&oldest_id);
+                Some(oldest_id)
+            } else {
+                None
+            };
+            tr.preflight_request_contexts.insert(ctx.request_id, ctx);
+            evicted
+        };
+        if let Some(evicted_id) = evicted_id {
+            self.preflight_cancelled.notify(self, evicted_id);
         }
-        tr.preflight_request_contexts.insert(ctx.request_id, ctx);
     }
 
     /// Looks up the registered [`PreflightRequestContext`] for `request_id` (`P1-01`).
@@ -1950,12 +2468,30 @@ impl UiStore {
             .cloned()
     }
 
-    /// Removes and returns the [`PreflightRequestContext`] for `request_id` (`P1-01`).
+    /// Removes and returns the [`PreflightRequestContext`] for `request_id` (`P1-01`, `N01`),
+    /// broadcasting cancellation via [`Self::preflight_cancelled`] once the borrow is released.
     pub fn remove_preflight_context(&self, request_id: u64) -> Option<PreflightRequestContext> {
-        self.transient
+        let removed = self
+            .transient
             .borrow_mut()
             .preflight_request_contexts
-            .remove(&request_id)
+            .remove(&request_id);
+        if removed.is_some() {
+            self.preflight_cancelled.notify(self, request_id);
+        }
+        removed
+    }
+
+    /// Returns `true` when either a live `CoreHandle` or a test command sink is installed.
+    pub fn has_live_transport(&self) -> bool {
+        if self.core.is_some() {
+            return true;
+        }
+        #[cfg(test)]
+        if self.command_sink.borrow().is_some() {
+            return true;
+        }
+        false
     }
 
     /// Atomically acquires the shared interaction submission lock for `key` (`P1-07`).
@@ -1979,10 +2515,58 @@ impl UiStore {
         }
         tr.approval_attempt_seq = tr.approval_attempt_seq.saturating_add(1);
         let token = tr.approval_attempt_seq;
+        tr.accepted_interaction_attempts.remove(&key);
+        tr.uncertain_accepted_interactions.remove(&key);
         tr.shared_interaction_submissions
             .insert(key.clone(), SharedSubmissionState::InFlight);
         tr.shared_interaction_attempt_tokens.insert(key, token);
         Some(token)
+    }
+
+    /// Marks `(key, attempt_seq)` as confirmed accepted by Core (`Ok(Queued | Coalesced)`) (`B03`).
+    pub fn mark_interaction_attempt_accepted(&self, key: SharedInteractionKey, attempt_seq: u64) {
+        let mut tr = self.transient.borrow_mut();
+        if matches!(
+            tr.shared_interaction_submissions.get(&key),
+            Some(SharedSubmissionState::InFlight)
+        ) && tr.shared_interaction_attempt_tokens.get(&key).copied() == Some(attempt_seq)
+        {
+            tr.accepted_interaction_attempts.insert(key, attempt_seq);
+        }
+    }
+
+    /// Returns `true` strictly when `key` is currently `InFlight` with the exact `attempt_seq` (`B03`).
+    pub fn is_interaction_attempt_active(
+        &self,
+        key: &SharedInteractionKey,
+        attempt_seq: u64,
+    ) -> bool {
+        let tr = self.transient.borrow();
+        matches!(
+            tr.shared_interaction_submissions.get(key),
+            Some(SharedSubmissionState::InFlight)
+        ) && tr.shared_interaction_attempt_tokens.get(key).copied() == Some(attempt_seq)
+    }
+
+    /// Returns `true` when `key` is `InFlight` and still queued in `queued_approval_attempts`
+    /// without yet having been accepted by Core (`B03` / `B04`).
+    pub fn is_approval_queued_unaccepted(&self, key: &SharedInteractionKey) -> bool {
+        let tr = self.transient.borrow();
+        matches!(
+            tr.shared_interaction_submissions.get(key),
+            Some(SharedSubmissionState::InFlight)
+        ) && !tr.accepted_interaction_attempts.contains_key(key)
+            && tr.queued_approval_attempts.iter().any(|(k, _)| k == key)
+    }
+
+    /// Peeks the oldest queued `attempt_seq` recorded for `key` without removing it (`B03`).
+    pub fn peek_queued_approval_attempt(&self, key: &SharedInteractionKey) -> Option<u64> {
+        self.transient
+            .borrow()
+            .queued_approval_attempts
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, token)| *token)
     }
 
     /// Returns the active `attempt_seq` token for `key` if currently `InFlight` (`P1-1`).
@@ -2009,6 +2593,10 @@ impl UiStore {
         ) && tr.shared_interaction_attempt_tokens.get(key).copied() == Some(expected_attempt)
         {
             tr.shared_interaction_attempt_tokens.remove(key);
+            tr.accepted_interaction_attempts.remove(key);
+            tr.uncertain_accepted_interactions.remove(key);
+            tr.queued_approval_attempts
+                .retain(|(k, tok)| !(k == key && *tok == expected_attempt));
             tr.shared_interaction_submissions
                 .insert(key.clone(), SharedSubmissionState::Failed(reason));
             true
@@ -2045,6 +2633,9 @@ impl UiStore {
             Some(SharedSubmissionState::InFlight)
         ) {
             tr.shared_interaction_attempt_tokens.remove(key);
+            tr.accepted_interaction_attempts.remove(key);
+            tr.uncertain_accepted_interactions.remove(key);
+            tr.queued_approval_attempts.retain(|(k, _)| k != key);
             tr.shared_interaction_submissions
                 .insert(key.clone(), SharedSubmissionState::Failed(reason));
             true
@@ -2057,7 +2648,168 @@ impl UiStore {
     pub fn clear_interaction_submission(&self, key: &SharedInteractionKey) -> bool {
         let mut tr = self.transient.borrow_mut();
         tr.shared_interaction_attempt_tokens.remove(key);
+        tr.accepted_interaction_attempts.remove(key);
+        tr.uncertain_accepted_interactions.remove(key);
+        tr.queued_approval_attempts.retain(|(k, _)| k != key);
         tr.shared_interaction_submissions.remove(key).is_some()
+    }
+
+    /// Marks all currently Core-accepted approval attempts as outcome-uncertain (e.g. on `Lagged`)
+    /// so the next authoritative snapshot reconciles whether each interaction is resolved or still
+    /// pending (`B05`).
+    pub fn mark_accepted_interactions_uncertain(&self) {
+        let mut tr = self.transient.borrow_mut();
+        let keys: Vec<SharedInteractionKey> =
+            tr.accepted_interaction_attempts.keys().cloned().collect();
+        for key in keys {
+            tr.uncertain_accepted_interactions.insert(key);
+        }
+    }
+
+    /// Fails all Core-accepted in-flight approvals when the event subscription channel closes (`B05`).
+    pub fn fail_all_accepted_interactions_on_channel_closed(&self, reason: &str) -> usize {
+        let mut tr = self.transient.borrow_mut();
+        let keys: Vec<SharedInteractionKey> =
+            tr.accepted_interaction_attempts.keys().cloned().collect();
+        let mut changed = 0usize;
+        for key in keys {
+            tr.accepted_interaction_attempts.remove(&key);
+            tr.uncertain_accepted_interactions.remove(&key);
+            tr.shared_interaction_attempt_tokens.remove(&key);
+            if matches!(
+                tr.shared_interaction_submissions.get(&key),
+                Some(SharedSubmissionState::InFlight)
+            ) {
+                tr.shared_interaction_submissions
+                    .insert(key, SharedSubmissionState::Failed(reason.to_owned()));
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    /// Reconciles Core-accepted / uncertain approval submissions against the latest authoritative
+    /// `pending_interactions` in `self.model` (`B03` / `B05`):
+    /// - If the target thread is loaded and `interaction_id` is no longer pending -> clears lock.
+    /// - If the key is marked uncertain and `interaction_id` is STILL pending -> transitions to
+    ///   `Failed("状态重同步后确认该审批仍待处理，请手动重新提交")` without replaying writes.
+    pub fn reconcile_accepted_interactions_from_model(&self) -> usize {
+        let tracked: Vec<(SharedInteractionKey, bool)> = {
+            let tr = self.transient.borrow();
+            tr.accepted_interaction_attempts
+                .keys()
+                .map(|k| (k.clone(), tr.uncertain_accepted_interactions.contains(k)))
+                .collect()
+        };
+        if tracked.is_empty() {
+            return 0;
+        }
+        let mut to_clear = Vec::new();
+        let mut to_fail = Vec::new();
+        {
+            let model = self.model.borrow();
+            for (key, is_uncertain) in tracked {
+                if let Some(ref host_id) = key.host_id {
+                    // Remote authoritative visibility check.
+                    let active_matches = model.active_remote_thread.as_ref().filter(|v| {
+                        v.host_id == *host_id
+                            && v.summary.thread_id == key.thread_id
+                            && key
+                                .shared_workspace_id
+                                .as_deref()
+                                .is_none_or(|sw| v.shared_workspace_id == sw)
+                    });
+                    if let Some(view) = active_matches {
+                        let still_pending = view
+                            .thread
+                            .pending_interactions
+                            .iter()
+                            .any(|p| p.id == key.interaction_id);
+                        if !still_pending {
+                            to_clear.push(key);
+                        } else if is_uncertain {
+                            to_fail.push(key);
+                        }
+                    } else if let Some(host_state) = model.remote_host_states.get(host_id) {
+                        let thread_known = host_state.threads.iter().any(|t| {
+                            t.thread_id == key.thread_id
+                                && key
+                                    .shared_workspace_id
+                                    .as_deref()
+                                    .is_none_or(|sw| t.shared_workspace_id == sw)
+                        });
+                        if thread_known {
+                            let still_pending = host_state.pending_interactions.iter().any(|p| {
+                                p.thread_id == key.thread_id
+                                    && p.interaction_id == key.interaction_id
+                                    && key
+                                        .shared_workspace_id
+                                        .as_deref()
+                                        .is_none_or(|sw| p.shared_workspace_id == sw)
+                            });
+                            if !still_pending {
+                                to_clear.push(key);
+                            } else if is_uncertain {
+                                to_fail.push(key);
+                            }
+                        }
+                    }
+                } else {
+                    // Local authoritative visibility check.
+                    let local_thread = model
+                        .threads
+                        .iter()
+                        .find(|t| t.id == key.thread_id)
+                        .or_else(|| {
+                            model
+                                .viewing_archived_thread
+                                .as_ref()
+                                .filter(|t| t.id == key.thread_id)
+                        });
+                    if let Some(thread) = local_thread {
+                        let still_pending = thread
+                            .pending_interactions
+                            .iter()
+                            .any(|p| p.id == key.interaction_id);
+                        if !still_pending {
+                            to_clear.push(key);
+                        } else if is_uncertain {
+                            to_fail.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        let mut changed = 0usize;
+        if !to_clear.is_empty() || !to_fail.is_empty() {
+            let mut tr = self.transient.borrow_mut();
+            for key in to_clear {
+                tr.accepted_interaction_attempts.remove(&key);
+                tr.uncertain_accepted_interactions.remove(&key);
+                tr.shared_interaction_attempt_tokens.remove(&key);
+                if tr.shared_interaction_submissions.remove(&key).is_some() {
+                    changed += 1;
+                }
+            }
+            for key in to_fail {
+                tr.accepted_interaction_attempts.remove(&key);
+                tr.uncertain_accepted_interactions.remove(&key);
+                tr.shared_interaction_attempt_tokens.remove(&key);
+                if matches!(
+                    tr.shared_interaction_submissions.get(&key),
+                    Some(SharedSubmissionState::InFlight)
+                ) {
+                    tr.shared_interaction_submissions.insert(
+                        key,
+                        SharedSubmissionState::Failed(
+                            "状态重同步后确认该审批仍待处理，请手动重新提交".to_owned(),
+                        ),
+                    );
+                    changed += 1;
+                }
+            }
+        }
+        changed
     }
 
     /// Returns `true` when `key` currently has an in-flight submission (`P1-07`).
@@ -2146,6 +2898,9 @@ impl UiStore {
         let mut removed = 0usize;
         for key in target_keys {
             tr.shared_interaction_attempt_tokens.remove(&key);
+            tr.accepted_interaction_attempts.remove(&key);
+            tr.uncertain_accepted_interactions.remove(&key);
+            tr.queued_approval_attempts.retain(|(k, _)| k != &key);
             if tr.shared_interaction_submissions.remove(&key).is_some() {
                 removed += 1;
             }
@@ -2153,52 +2908,152 @@ impl UiStore {
         removed
     }
 
-    /// Unlocks a uniquely-identifiable in-flight shared submission upon `CoreEvent::Error` (`P1-07`).
-    pub fn fail_interaction_submissions_on_core_error(
+    /// Unlocks a uniquely-identifiable Core-accepted in-flight shared submission upon
+    /// `CoreEvent::Error`, or marks ambiguous multi-candidate accepted submissions uncertain for
+    /// authoritative snapshot reconciliation (`B03`).
+    ///
+    /// Returns `(unlocked_count, ambiguous_needs_reconcile)`. Backpressured unaccepted submissions
+    /// are NEVER included as candidates!
+    pub fn fail_or_mark_ambiguous_interaction_submissions_on_core_error(
         &self,
         base_op: &str,
         target_arg: Option<&str>,
         message: &str,
-    ) -> usize {
+    ) -> (usize, bool) {
         let mut tr = self.transient.borrow_mut();
         let candidates: Vec<SharedInteractionKey> = match base_op {
             "ResolveApproval" | "ResolveApprovalForSession" => tr
-                .shared_interaction_submissions
-                .iter()
-                .filter(|(k, st)| {
-                    k.host_id.is_none() && matches!(st, SharedSubmissionState::InFlight)
+                .accepted_interaction_attempts
+                .keys()
+                .filter(|k| {
+                    k.host_id.is_none()
+                        && matches!(
+                            tr.shared_interaction_submissions.get(*k),
+                            Some(SharedSubmissionState::InFlight)
+                        )
                 })
-                .map(|(k, _)| k.clone())
+                .cloned()
                 .collect(),
             "ResolveRemoteInteraction" => {
                 let Some((err_host, err_tid)) = target_arg
                     .and_then(|arg| arg.split_once('/'))
                     .filter(|(h, t)| !h.trim().is_empty() && !t.trim().is_empty())
                 else {
-                    return 0;
+                    return (0, false);
                 };
-                tr.shared_interaction_submissions
-                    .iter()
-                    .filter(|(k, st)| {
-                        matches!(st, SharedSubmissionState::InFlight)
-                            && k.host_id.as_deref() == Some(err_host)
+                tr.accepted_interaction_attempts
+                    .keys()
+                    .filter(|k| {
+                        k.host_id.as_deref() == Some(err_host)
                             && k.thread_id == err_tid
+                            && matches!(
+                                tr.shared_interaction_submissions.get(*k),
+                                Some(SharedSubmissionState::InFlight)
+                            )
                     })
-                    .map(|(k, _)| k.clone())
+                    .cloned()
                     .collect()
             }
             _ => Vec::new(),
         };
         if candidates.len() == 1 {
-            tr.shared_interaction_attempt_tokens.remove(&candidates[0]);
+            let key = &candidates[0];
+            tr.shared_interaction_attempt_tokens.remove(key);
+            tr.accepted_interaction_attempts.remove(key);
+            tr.uncertain_accepted_interactions.remove(key);
             tr.shared_interaction_submissions.insert(
-                candidates[0].clone(),
+                key.clone(),
                 SharedSubmissionState::Failed(message.to_owned()),
             );
-            1
+            (1, false)
+        } else if candidates.len() > 1 {
+            for key in candidates {
+                tr.uncertain_accepted_interactions.insert(key);
+            }
+            (0, true)
         } else {
-            0
+            (0, false)
         }
+    }
+
+    /// Unlocks a uniquely-identifiable Core-accepted in-flight shared submission upon
+    /// `CoreEvent::Error` (`P1-07`, `B03`).
+    pub fn fail_interaction_submissions_on_core_error(
+        &self,
+        base_op: &str,
+        target_arg: Option<&str>,
+        message: &str,
+    ) -> usize {
+        self.fail_or_mark_ambiguous_interaction_submissions_on_core_error(
+            base_op, target_arg, message,
+        )
+        .0
+    }
+
+    /// Returns `true` when `batch_seq` is still waiting unaccepted in `pending_backpressure` (`B04`, `P2-5`).
+    pub fn is_import_batch_queued_unaccepted(&self, batch_seq: u64) -> bool {
+        let Some(ordinal) = self
+            .transient
+            .borrow()
+            .pending_import_batches
+            .iter()
+            .position(|&s| s == batch_seq)
+        else {
+            return false;
+        };
+        let bp_import_count = self
+            .pending_backpressure
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }))
+            .count();
+        ordinal < bp_import_count
+    }
+
+    /// Returns `true` when any earlier mutating write command is waiting for manual retry/cancel (`B04`).
+    pub fn has_manual_blocked_write_head(&self) -> bool {
+        !self.exhausted_backpressure.borrow().is_empty()
+    }
+
+    /// Records that `batch_seq` has been confirmed accepted by Core and awaits its reply (`B05`).
+    pub fn mark_import_batch_accepted(&self, batch_seq: u64) {
+        let mut tr = self.transient.borrow_mut();
+        tr.accepted_in_flight_import_seq = Some(batch_seq);
+        tr.import_lagged_while_in_flight = false;
+    }
+
+    /// Clears any accepted-in-flight import tracking once a terminal event arrives (`B05`).
+    pub fn clear_accepted_in_flight_import(&self) {
+        let mut tr = self.transient.borrow_mut();
+        tr.accepted_in_flight_import_seq = None;
+        tr.import_lagged_while_in_flight = false;
+    }
+
+    /// Marks an accepted in-flight import as lagged so the next `InitialStateLoaded` snapshot
+    /// unlocks the modal into `OutcomeUncertain` rather than stranding it (`B05`).
+    pub fn mark_import_lagged_if_in_flight(&self) -> bool {
+        let mut tr = self.transient.borrow_mut();
+        if tr.accepted_in_flight_import_seq.is_some() {
+            tr.import_lagged_while_in_flight = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records an outcome-uncertain unlock notice for an accepted import batch (`B05`).
+    pub fn record_import_uncertain_outcome(&self, batch_seq: u64, reason: String) {
+        let mut tr = self.transient.borrow_mut();
+        let effective_seq = if batch_seq > 0 {
+            batch_seq
+        } else {
+            tr.import_dispatch_seq = tr.import_dispatch_seq.saturating_add(1);
+            tr.import_dispatch_seq
+        };
+        tr.accepted_in_flight_import_seq = None;
+        tr.import_lagged_while_in_flight = false;
+        tr.last_import_dispatch_receipt = None;
+        tr.import_uncertain_outcome = Some((effective_seq, reason));
     }
 
     /// Allocates the next monotonic `import_dispatch_seq` before dispatching an import batch (`P1-2`).

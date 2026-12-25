@@ -32,13 +32,15 @@ use super::{
     ui_primary_font_px,
 };
 
-/// Complete target identity snapshot captured when submitting an import batch (`P2-04`).
+/// Complete target identity snapshot captured when submitting an import batch (`P2-04`, `N09`).
 ///
-/// Accurately distinguishes blank local new-thread drafts, specific local threads, and remote
-/// threads across hosts/shared workspaces so late outcomes never hijack a switched target.
+/// Accurately distinguishes blank local new-thread drafts, remote new-thread drafts
+/// (`remote_new_thread_draft`), specific local threads, and remote threads across hosts/shared
+/// workspaces so late outcomes never hijack a switched target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportOriginTarget {
     pub is_remote: bool,
+    pub is_remote_new_draft: bool,
     pub host_id: Option<String>,
     pub shared_workspace_id: Option<String>,
     pub local_thread_id: Option<String>,
@@ -51,14 +53,25 @@ impl ImportOriginTarget {
         if let Some(remote) = model.active_remote_thread.as_ref() {
             Self {
                 is_remote: true,
+                is_remote_new_draft: false,
                 host_id: Some(remote.host_id.clone()),
                 shared_workspace_id: Some(remote.shared_workspace_id.clone()),
                 local_thread_id: Some(remote.summary.thread_id.clone()),
                 batch_seq,
             }
+        } else if let Some(draft) = model.remote_new_thread_draft.as_ref() {
+            Self {
+                is_remote: true,
+                is_remote_new_draft: true,
+                host_id: Some(draft.host_id.clone()),
+                shared_workspace_id: Some(draft.shared_workspace_id.clone()),
+                local_thread_id: None,
+                batch_seq,
+            }
         } else {
             Self {
                 is_remote: false,
+                is_remote_new_draft: false,
                 host_id: None,
                 shared_workspace_id: None,
                 local_thread_id: model.active_thread_id.clone(),
@@ -96,6 +109,8 @@ pub struct ImportSessionsModalState {
     pub import_origin_target: Option<ImportOriginTarget>,
     /// Last terminal import failure sequence already consumed by this modal (`P1-13`).
     pub last_consumed_terminal_failure_seq: u64,
+    /// Last uncertain-outcome import sequence already consumed by this modal (`B05`).
+    pub last_consumed_uncertain_outcome_seq: u64,
 }
 
 /// Normalizes a workspace path for equality comparison with platform semantics.
@@ -230,6 +245,26 @@ impl ImportSessionsModalState {
         self.import_origin_thread_id = None;
         self.import_origin_target = None;
         self.error_message = Some(reason);
+    }
+
+    /// Reconciles `already_imported` flags on discovered candidates against the authoritative
+    /// `model.threads` list (used on `OutcomeUncertain` unlock after `Lagged` / channel close, `B05`).
+    pub fn sync_already_imported_from_model(&mut self, model: &WorkbenchStore) {
+        for thread in &model.threads {
+            let Some(native_sid) = thread.native_session_id.as_deref() else {
+                continue;
+            };
+            for session in &mut self.sessions {
+                if session.harness == thread.harness && session.external_session_id == native_sid {
+                    session.already_imported = true;
+                    session.existing_thread_id = Some(thread.id.clone());
+                    session.existing_thread_archived = false;
+                    session.unimportable_reason = None;
+                }
+            }
+            self.selected_keys
+                .remove(&(thread.harness, native_sid.to_string()));
+        }
     }
 
     /// Applies a read-only scan summary while preserving selections only for still-importable items.
@@ -501,6 +536,43 @@ pub fn submit_import_selected_sessions(cx: &FeatureCtx, state: &CommandsFeatureS
         }
     }
     state.bump_ui();
+}
+
+/// Atomically withdraws the currently queued (unaccepted) import batch from `pending_backpressure`
+/// and immediately unlocks the import modal (`B04`).
+pub fn withdraw_queued_import_from_modal(cx: &FeatureCtx, state: &CommandsFeatureState) -> bool {
+    let batch_seq = {
+        let imp = state.import_sessions.borrow();
+        if !imp.importing {
+            return false;
+        }
+        imp.import_origin_target
+            .as_ref()
+            .map(|o| o.batch_seq)
+            .or_else(|| {
+                cx.store
+                    .transient
+                    .borrow()
+                    .pending_import_batches
+                    .back()
+                    .copied()
+            })
+    };
+    let Some(seq) = batch_seq else {
+        return false;
+    };
+    if !crate::bridge::dispatch::withdraw_queued_import_batch(&cx.store, seq) {
+        return false;
+    }
+    let _ = super::consume_import_terminal_failure(&cx.store, state);
+    if state.import_sessions.borrow().importing {
+        let mut imp = state.import_sessions.borrow_mut();
+        imp.last_consumed_terminal_failure_seq = imp.last_consumed_terminal_failure_seq.max(seq);
+        imp.fail_import_batch("已撤回排队等待中的导入请求".to_owned());
+        drop(imp);
+        state.bump_ui();
+    }
+    true
 }
 
 /// Opens an already-imported local thread from the import modal, guarding archived sessions.
@@ -1162,6 +1234,130 @@ pub fn render_import_sessions_overlay(
         })
     };
 
+    let queued_barrier_host = {
+        let cx_qb = cx.clone();
+        let state_qb = Rc::clone(&state);
+        dynamic(move || {
+            let _ = state_qb.ui_rev.get();
+            let _ = cx_qb.store.signals.transient_rev.get();
+            let _ = cx_qb.store.signals.exhausted_commands_rev.get();
+            let theme = current_theme();
+            let active_batch_seq = {
+                let imp = state_qb.import_sessions.borrow();
+                if !imp.importing {
+                    None
+                } else {
+                    imp.import_origin_target
+                        .as_ref()
+                        .map(|o| o.batch_seq)
+                        .or_else(|| {
+                            cx_qb
+                                .store
+                                .transient
+                                .borrow()
+                                .pending_import_batches
+                                .back()
+                                .copied()
+                        })
+                }
+            };
+            let is_queued = active_batch_seq
+                .is_some_and(|seq| cx_qb.store.is_import_batch_queued_unaccepted(seq));
+            if !is_queued {
+                return view().into_element();
+            }
+            let manual_blocked = cx_qb.store.has_manual_blocked_write_head();
+            let cx_withdraw = cx_qb.clone();
+            let state_withdraw = Rc::clone(&state_qb);
+            let cx_retry = cx_qb.clone();
+            let hover_bg = theme.hover;
+
+            view()
+                .test_id("import-sessions-queued-barrier")
+                .px(px(16.))
+                .py(px(10.))
+                .bg(theme.inset)
+                .border_t_1()
+                .border_color(theme.line_strong)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    text(if manual_blocked {
+                        "前序写命令正在等待人工处理，本次导入仍在排队未送达，可随时撤回或重试阻塞队列"
+                    } else {
+                        "核心命令队列繁忙，本次导入正在排队尚未送达，可随时撤回"
+                    })
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(ui_font_px(&theme))
+                    .text_color(theme.caution_ink),
+                )
+                .child(
+                    view()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_shrink_0()
+                        .when(manual_blocked, |row| {
+                            row.child(
+                                view()
+                                    .test_id("btn-import-retry-blocked-queue")
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.brand)
+                                    .border_1()
+                                    .border_color(theme.brand)
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        cx_retry.dispatch(UiIntent::RetryExhaustedCommands);
+                                    })
+                                    .child(
+                                        text("重试阻塞队列")
+                                            .text_size(ui_font_px(&theme))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.brand_fg),
+                                    ),
+                            )
+                        })
+                        .child(
+                            view()
+                                .test_id("btn-import-withdraw-queued")
+                                .h(px(32.))
+                                .px(px(12.))
+                                .rounded(theme.r_control)
+                                .bg(theme.raised)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_press(move || {
+                                    let _ = withdraw_queued_import_from_modal(
+                                        &cx_withdraw,
+                                        &state_withdraw,
+                                    );
+                                })
+                                .child(
+                                    text("撤回本次导入")
+                                        .text_size(ui_font_px(&theme))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.bad_ink),
+                                ),
+                        ),
+                )
+                .into_element()
+        })
+    };
+
     let card = view()
         .test_id("import-sessions-modal-card")
         .relative()
@@ -1266,6 +1462,7 @@ pub fn render_import_sessions_overlay(
                 ),
         )
         .child(body_host)
+        .child(queued_barrier_host)
         .child(footer_host);
 
     // Strictly two sibling children: full-window scrim backdrop + centered foreground card.
