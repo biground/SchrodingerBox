@@ -61,9 +61,10 @@ use crate::shell::esc_stack::{
 };
 use crate::store::{
     DirtyFlags, PendingCreateLifecycle, PendingCreateOrigin, PendingThreadCreate,
-    SubmitDispatchOutcome, ThreadTransitionRecord, UiStore, UnresolvedExpiredRemoteCreate,
+    PreflightRequestContext, SubmitDispatchOutcome, ThreadTransitionRecord, UiStore,
+    UnresolvedExpiredRemoteCreate, diff_annotations_fingerprint,
 };
-use crate::theme::UiPreferences;
+use crate::theme::{ToastTone, UiPreferences};
 
 use super::attachments::{
     format_acknowledge_remote_create_payload, handle_dropped_thread_ref, handle_external_file_uris,
@@ -101,7 +102,7 @@ use super::slash::{
     open_slash_template_modal, request_delete_slash_template, save_current_slash_template,
     update_slash_trigger_from_draft,
 };
-use super::state::runtime_for_store;
+use super::state::{PendingPreflightKey, runtime_for_store};
 use super::usage_bar::{
     QuotaModelFamily, QuotaWindowUsageSample, estimate_quota, estimate_quota_backcalc,
     format_local_reset_with_today, format_quota_countdown, parse_iso8601_utc_secs,
@@ -1097,7 +1098,7 @@ fn preflight_dual_stubs_need_page_and_loading_never_send_and_revalidate_once_on_
         });
         let sent = h.take_commands();
         assert_eq!(sent.len(), 1);
-        assert!(rt.state.borrow().pending_preflight_submit.is_none());
+        assert!(rt.state.borrow().pending_preflight_submits.is_empty());
 
         // Duplicate late notice after dispatch does nothing.
         h.cx.notify_preflight_revalidate(PreflightRevalidateNotice {
@@ -1990,7 +1991,7 @@ fn queued_item_deleted_or_edited_during_async_preflight_never_sends_on_ready() {
 
             // Delete queued item A while preflight is in-flight.
             assert!(remove_queued_item_for_composer(&h.cx.store, &rt, "thr-q", qid_a).is_some());
-            assert!(rt.state.borrow().pending_preflight_submit.is_none());
+            assert!(rt.state.borrow().pending_preflight_submits.is_empty());
 
             // Now reviewer resolves Ready and fires notice -> MUST NOT send!
             *msg_outcome.borrow_mut() = PreflightReviewOutcome::Ready;
@@ -2033,7 +2034,7 @@ fn queued_item_deleted_or_edited_during_async_preflight_never_sends_on_ready() {
                 "thr-q",
                 qid_b
             ));
-            assert!(rt.state.borrow().pending_preflight_submit.is_none());
+            assert!(rt.state.borrow().pending_preflight_submits.is_empty());
             // Editing restores draft text/annotations via `MutateDraft` (which emits SaveDraft,
             // never SubmitPrompt); drain those draft-save commands before testing late Ready notice.
             let edit_cmds = h.take_commands();
@@ -2099,7 +2100,7 @@ fn queued_item_deleted_or_edited_during_async_preflight_never_sends_on_ready() {
                 h.take_commands().is_empty(),
                 "mutated queued payload must NEVER send on late Ready notice"
             );
-            assert!(rt.state.borrow().pending_preflight_submit.is_none());
+            assert!(rt.state.borrow().pending_preflight_submits.is_empty());
         },
     );
 }
@@ -4603,8 +4604,9 @@ fn r2_p1_02_stop_click_pauses_immediately_blocks_pre_ack_completed_and_async_pre
         let pending_req_id = rt
             .state
             .borrow()
-            .pending_preflight_submit
-            .as_ref()
+            .pending_preflight_submits
+            .values()
+            .next()
             .expect("auto-dequeue entered async Loading preflight")
             .request_id;
 
@@ -4627,7 +4629,7 @@ fn r2_p1_02_stop_click_pauses_immediately_blocks_pre_ack_completed_and_async_pre
             orig_async_items,
             "refused async preflight auto-send must preserve queue head intact"
         );
-        assert!(rt.state.borrow().pending_preflight_submit.is_none());
+        assert!(rt.state.borrow().pending_preflight_submits.is_empty());
     });
 }
 
@@ -4940,4 +4942,411 @@ fn r3_p1_01_stop_error_followed_by_running_plus_enqueue_preserves_pause_until_ex
             "only intended item X1 should be removed; [X2, Y] must remain intact in exact order"
         );
     });
+}
+
+// =========================================================================
+// Wave 2B (`213e`) Closure Tests: P1-01, P2-01, P1-11 (208), P1-12 (208)
+// =========================================================================
+
+#[test]
+fn wo213e_p1_01_concurrent_multi_owner_and_live_plus_queued_preflight_slots_and_context_lifecycle()
+{
+    let mut model = store_with_threads(
+        vec![
+            make_thread("thr-a", ThreadRunState::Idle),
+            make_thread("thr-b", ThreadRunState::Idle),
+        ],
+        Some("thr-a"),
+    );
+    let diff_ann_qa = DraftAnnotation::new(
+        "ann-qa-diff",
+        format!("{DIFF_ANNOTATION_TARGET_PREFIX}src/a.rs:10"),
+        0..6,
+        "code a",
+        "check a",
+    );
+    let diff_ann_qb = DraftAnnotation::new(
+        "ann-qb-diff",
+        format!("{DIFF_ANNOTATION_TARGET_PREFIX}src/b.rs:20"),
+        0..6,
+        "code b",
+        "check b",
+    );
+    let diff_ann_live = DraftAnnotation::new(
+        "ann-live-diff",
+        format!("{DIFF_ANNOTATION_TARGET_PREFIX}src/live.rs:30"),
+        0..8,
+        "live buf",
+        "check live",
+    );
+    model.set_draft(Some("thr-a"), "live draft on A".to_owned());
+    model.upsert_draft_annotation(Some("thr-a"), diff_ann_live.clone());
+    let live_ver = model.draft_version_for(Some("thr-a"));
+
+    TestHarness::run(model, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        let (diff_stub, diff_outcome, _) =
+            StubReviewer::new(PreflightReviewOutcome::Loading { request_id: 0 });
+        h.cx.register_preflight_reviewer(PREFLIGHT_SLOT_DIFF_ANNOTATIONS, diff_stub);
+
+        // Enqueue item on thr-a and item on thr-b (live draft on thr-a stays intact at live_ver
+        // because queued item uses an older version 1 != live_ver).
+        h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+            Some("thr-a"),
+            "thr-a",
+            1,
+            "queued on A",
+            vec![diff_ann_qa.clone()],
+        )));
+        h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+            Some("thr-b"),
+            "thr-b",
+            1,
+            "queued on B",
+            vec![diff_ann_qb.clone()],
+        )));
+        let _ = h.take_commands();
+
+        let qid_a = rt.state.borrow().queue.items_for("thr-a")[0].queue_id;
+        let qid_b = rt.state.borrow().queue.items_for("thr-b")[0].queue_id;
+
+        // Launch 3 concurrent preflight waits: queued A, live A, and queued B.
+        let req_qa = match dispatch_queued_item_now(&h.cx.store, &rt, "thr-a", qid_a) {
+            Some(ComposerSubmitDecision::AwaitingLoading { request_id }) => request_id,
+            other => panic!("expected AwaitingLoading for queued A, got {other:?}"),
+        };
+        let live_payload = make_payload(
+            Some("thr-a"),
+            "thr-a",
+            live_ver,
+            "live draft on A",
+            vec![diff_ann_live.clone()],
+        );
+        let req_live = match submit_with_preflight(&h.cx.store, &rt, live_payload, None) {
+            ComposerSubmitDecision::AwaitingLoading { request_id } => request_id,
+            other => panic!("expected AwaitingLoading for live A, got {other:?}"),
+        };
+        let req_qb = match dispatch_queued_item_now(&h.cx.store, &rt, "thr-b", qid_b) {
+            Some(ComposerSubmitDecision::AwaitingLoading { request_id }) => request_id,
+            other => panic!("expected AwaitingLoading for queued B, got {other:?}"),
+        };
+
+        // All 3 slots coexist without overwriting each other, AND all 3 registered their
+        // `PreflightRequestContext` with exact `queue_item_id` & `annotations_fingerprint`!
+        {
+            let st = rt.state.borrow();
+            assert_eq!(st.pending_preflight_submits.len(), 3);
+            assert!(
+                st.pending_preflight_for_key(&PendingPreflightKey::new("thr-a", Some(qid_a)))
+                    .is_some()
+            );
+            assert!(
+                st.pending_preflight_for_key(&PendingPreflightKey::new("thr-a", None))
+                    .is_some()
+            );
+            assert!(
+                st.pending_preflight_for_key(&PendingPreflightKey::new("thr-b", Some(qid_b)))
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            h.cx.store.preflight_context(req_qa),
+            Some(PreflightRequestContext {
+                request_id: req_qa,
+                draft_key: "thr-a".to_owned(),
+                draft_version: 1,
+                queue_item_id: Some(format!("q-{qid_a}")),
+                annotations_fingerprint: diff_annotations_fingerprint(&[diff_ann_qa]),
+            })
+        );
+        assert_eq!(
+            h.cx.store.preflight_context(req_live),
+            Some(PreflightRequestContext {
+                request_id: req_live,
+                draft_key: "thr-a".to_owned(),
+                draft_version: live_ver,
+                queue_item_id: None,
+                annotations_fingerprint: diff_annotations_fingerprint(&[diff_ann_live]),
+            })
+        );
+        assert_eq!(
+            h.cx.store.preflight_context(req_qb),
+            Some(PreflightRequestContext {
+                request_id: req_qb,
+                draft_key: "thr-b".to_owned(),
+                draft_version: 1,
+                queue_item_id: Some(format!("q-{qid_b}")),
+                annotations_fingerprint: diff_annotations_fingerprint(&[diff_ann_qb]),
+            })
+        );
+
+        // Stop/pause thr-b -> req_qb slot & context immediately cleaned without disturbing A's slots!
+        dispatch_stop_active_turn(&h.cx, &rt, None, Some("thr-b".to_owned()));
+        let _ = h.take_commands();
+        assert!(h.cx.store.preflight_context(req_qb).is_none());
+        assert_eq!(rt.state.borrow().pending_preflight_submits.len(), 2);
+
+        // Flip reviewer to Ready -> notify req_qb (must NOT send!), then req_qa, then req_live.
+        *diff_outcome.borrow_mut() = PreflightReviewOutcome::Ready;
+        h.cx.notify_preflight_revalidate(PreflightRevalidateNotice {
+            request_id: req_qb,
+            draft_key: "thr-b".to_owned(),
+            draft_version: 1,
+            source_slot: PREFLIGHT_SLOT_DIFF_ANNOTATIONS,
+        });
+        assert!(
+            h.take_commands().is_empty(),
+            "stopped queue owner B must never send on late revalidate notice"
+        );
+
+        // Notice for queued A -> sends queued A ONCE and cleans ONLY req_qa while req_live survives!
+        h.cx.notify_preflight_revalidate(PreflightRevalidateNotice {
+            request_id: req_qa,
+            draft_key: "thr-a".to_owned(),
+            draft_version: 1,
+            source_slot: PREFLIGHT_SLOT_DIFF_ANNOTATIONS,
+        });
+        let cmds_qa = h.take_commands();
+        assert_eq!(cmds_qa.len(), 1);
+        assert!(h.cx.store.preflight_context(req_qa).is_none());
+        assert!(h.cx.store.preflight_context(req_live).is_some());
+        assert_eq!(rt.state.borrow().pending_preflight_submits.len(), 1);
+
+        // Notice for live A -> sends live A ONCE and cleans req_live!
+        h.cx.notify_preflight_revalidate(PreflightRevalidateNotice {
+            request_id: req_live,
+            draft_key: "thr-a".to_owned(),
+            draft_version: live_ver,
+            source_slot: PREFLIGHT_SLOT_DIFF_ANNOTATIONS,
+        });
+        let cmds_live = h.take_commands();
+        assert_eq!(cmds_live.len(), 1);
+        assert!(h.cx.store.preflight_context(req_live).is_none());
+        assert!(rt.state.borrow().pending_preflight_submits.is_empty());
+    });
+}
+
+#[test]
+fn wo213e_p2_01_need_page_never_dispatches_duplicate_load_older_and_terminal_outcomes_clean_context()
+ {
+    let mut model = store_with_threads(
+        vec![make_thread("thr-p2", ThreadRunState::Idle)],
+        Some("thr-p2"),
+    );
+    let msg_ann = DraftAnnotation::new("ann-m", "msg-old", 0..4, "old!", "note");
+    let diff_ann = DraftAnnotation::new(
+        "ann-d",
+        format!("{DIFF_ANNOTATION_TARGET_PREFIX}src/main.rs:5"),
+        0..4,
+        "line",
+        "diff note",
+    );
+    model.set_draft(Some("thr-p2"), "dual preflight".to_owned());
+    model.upsert_draft_annotation(Some("thr-p2"), msg_ann.clone());
+    model.upsert_draft_annotation(Some("thr-p2"), diff_ann.clone());
+    let ver = model.draft_version_for(Some("thr-p2"));
+
+    TestHarness::run(model, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        let (msg_stub, msg_outcome, _) = StubReviewer::new(PreflightReviewOutcome::NeedPage {
+            request_id: 0,
+            thread_id: "thr-p2".to_owned(),
+            item_id: Some("msg-old".to_owned()),
+        });
+        let (diff_stub, diff_outcome, _) =
+            StubReviewer::new(PreflightReviewOutcome::Loading { request_id: 0 });
+        h.cx.register_preflight_reviewer(PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, msg_stub);
+        h.cx.register_preflight_reviewer(PREFLIGHT_SLOT_DIFF_ANNOTATIONS, diff_stub);
+
+        let payload = make_payload(
+            Some("thr-p2"),
+            "thr-p2",
+            ver,
+            "dual preflight",
+            vec![msg_ann.clone(), diff_ann.clone()],
+        );
+        let req_id = match submit_with_preflight(&h.cx.store, &rt, payload, None) {
+            ComposerSubmitDecision::AwaitingPage { request_id, .. } => request_id,
+            other => panic!("expected AwaitingPage, got {other:?}"),
+        };
+
+        // P2-01: `208` MUST NOT dispatch a duplicate `LoadOlderTranscript` command (`210` owns pagination).
+        let cmds = h.take_commands();
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::LoadOlderTranscript { .. })),
+            "208 composer/preflight must NOT fire duplicate LoadOlderTranscript on NeedPage"
+        );
+        assert!(h.cx.store.preflight_context(req_id).is_some());
+
+        // First slot (message) resolves Ready while diff is still Loading -> keeps waiting & context alive!
+        *msg_outcome.borrow_mut() = PreflightReviewOutcome::Ready;
+        h.cx.notify_preflight_revalidate(PreflightRevalidateNotice {
+            request_id: req_id,
+            draft_key: "thr-p2".to_owned(),
+            draft_version: ver,
+            source_slot: PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+        });
+        assert!(h.take_commands().is_empty());
+        assert!(h.cx.store.preflight_context(req_id).is_some());
+        assert_eq!(rt.state.borrow().pending_preflight_submits.len(), 1);
+
+        // Second slot (diff) finishes with terminal `Blocked` -> clears slot & context, 0 sends!
+        *diff_outcome.borrow_mut() = PreflightReviewOutcome::Blocked {
+            reason: "工作区文件已删除".to_owned(),
+        };
+        h.cx.notify_preflight_revalidate(PreflightRevalidateNotice {
+            request_id: req_id,
+            draft_key: "thr-p2".to_owned(),
+            draft_version: ver,
+            source_slot: PREFLIGHT_SLOT_DIFF_ANNOTATIONS,
+        });
+        assert!(h.take_commands().is_empty());
+        assert!(h.cx.store.preflight_context(req_id).is_none());
+        assert!(rt.state.borrow().pending_preflight_submits.is_empty());
+    });
+}
+
+#[test]
+fn wo213e_p1_11_composer_draft_bridge_snapshots_and_clears_confirmed_slash_and_overrides() {
+    TestHarness::run(
+        store_with_threads(
+            vec![
+                make_thread("thr-1", ThreadRunState::Idle),
+                make_thread("thr-2", ThreadRunState::Idle),
+            ],
+            Some("thr-1"),
+        ),
+        |h| {
+            let rt = runtime_for_store(&h.cx.store);
+            {
+                let mut st = rt.state.borrow_mut();
+                st.confirmed_slash_by_draft.insert(
+                    "thr-1".to_owned(),
+                    ConfirmedSlashCommand {
+                        name: "review".to_owned(),
+                        kind: ConfirmedSlashKind::HarnessCommand {
+                            harness: HarnessKind::Codex,
+                        },
+                    },
+                );
+                st.draft_model_overrides
+                    .insert("thr-1".to_owned(), "gpt-6.1-sol".to_owned());
+                st.draft_thinking_overrides
+                    .insert("thr-1".to_owned(), ThinkingLevel::XHigh);
+                st.confirmed_slash_by_draft.insert(
+                    "thr-2".to_owned(),
+                    ConfirmedSlashCommand {
+                        name: "plan".to_owned(),
+                        kind: ConfirmedSlashKind::AgyCommand,
+                    },
+                );
+            }
+
+            let snap1 = h.cx.composer_extra_snapshot("thr-1");
+            assert!(snap1.has_confirmed_slash);
+            assert_eq!(snap1.confirmed_slash_label.as_deref(), Some("/review"));
+            assert!(snap1.has_config_override);
+
+            let snap2 = h.cx.composer_extra_snapshot("thr-2");
+            assert!(snap2.has_confirmed_slash);
+            assert_eq!(snap2.confirmed_slash_label.as_deref(), Some("/plan"));
+            assert!(!snap2.has_config_override);
+
+            // Clearing thr-1 removes ONLY thr-1 extras and leaves thr-2 untouched.
+            let prev_ver = rt.state.borrow().local_version;
+            h.cx.clear_composer_extras("thr-1");
+            assert!(rt.state.borrow().local_version > prev_ver);
+            let cleared1 = h.cx.composer_extra_snapshot("thr-1");
+            assert!(!cleared1.has_confirmed_slash);
+            assert!(cleared1.confirmed_slash_label.is_none());
+            assert!(!cleared1.has_config_override);
+
+            let still2 = h.cx.composer_extra_snapshot("thr-2");
+            assert!(still2.has_confirmed_slash);
+            assert_eq!(still2.confirmed_slash_label.as_deref(), Some("/plan"));
+        },
+    );
+}
+
+#[test]
+fn wo213e_p1_12_composer_custom_actions_open_pickers_and_focus_input() {
+    let mut agy_thread = make_thread("thr-agy", ThreadRunState::Idle);
+    agy_thread.harness = HarnessKind::Agy;
+    let codex_thread = make_thread("thr-codex", ThreadRunState::Idle);
+
+    TestHarness::run(
+        store_with_threads(vec![codex_thread, agy_thread], Some("thr-codex")),
+        |h| {
+            let rt = runtime_for_store(&h.cx.store);
+
+            // 1. open_model_picker -> opens Model popover.
+            h.cx.dispatch(UiIntent::Custom {
+                domain: "composer",
+                action: "open_model_picker".to_owned(),
+                payload: None,
+            });
+            assert_eq!(
+                rt.state.borrow().open_popover,
+                Some(ComposerPopoverKind::Model)
+            );
+            assert!(h.cx.store.overlays.borrow().composer_menu_open);
+
+            // 2. open_thinking_picker -> opens Thinking popover.
+            h.cx.dispatch(UiIntent::Custom {
+                domain: "composer",
+                action: "open_thinking_picker".to_owned(),
+                payload: None,
+            });
+            assert_eq!(
+                rt.state.borrow().open_popover,
+                Some(ComposerPopoverKind::Thinking)
+            );
+
+            // 3. open_agy_mode_picker on Codex thread -> refuses Permission popover & shows clear Toast.
+            h.cx.dispatch(UiIntent::Custom {
+                domain: "composer",
+                action: "open_agy_mode_picker".to_owned(),
+                payload: None,
+            });
+            assert_ne!(
+                rt.state.borrow().open_popover,
+                Some(ComposerPopoverKind::Permission)
+            );
+            let toast =
+                h.cx.store
+                    .toast
+                    .borrow()
+                    .current()
+                    .cloned()
+                    .expect("info toast for non-agy thread");
+            assert_eq!(toast.tone, ToastTone::Info);
+            assert!(toast.message.contains("非本地 agy"));
+
+            // 4. Switch to local agy thread -> open_agy_mode_picker opens Permission popover.
+            h.cx.store.model.borrow_mut().active_thread_id = Some("thr-agy".to_owned());
+            h.cx.dispatch(UiIntent::Custom {
+                domain: "composer",
+                action: "open_agy_mode_picker".to_owned(),
+                payload: None,
+            });
+            assert_eq!(
+                rt.state.borrow().open_popover,
+                Some(ComposerPopoverKind::Permission)
+            );
+
+            // 5. focus_input -> focuses composer input state and syncs overlay flag.
+            rt.state.borrow_mut().focused = false;
+            h.cx.dispatch(UiIntent::Custom {
+                domain: "composer",
+                action: "focus_input".to_owned(),
+                payload: None,
+            });
+            assert!(rt.state.borrow().focused);
+            assert!(h.cx.store.overlays.borrow().composer_focused);
+        },
+    );
 }

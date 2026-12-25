@@ -451,30 +451,21 @@ pub fn dispatch_queued_item_now(
     Some(decision)
 }
 
-/// Removes a queued item and cancels any in-flight async preflight snapshot bound to it (`P1-3`).
+/// Removes a queued item and cancels any in-flight async preflight snapshot & context bound to it (`P1-3`, `P1-01`).
 pub fn remove_queued_item_for_composer(
     ui: &UiStore,
     runtime: &ComposerRuntime,
     owner_key: &str,
     queue_id: u64,
 ) -> Option<QueuedDraftItem> {
-    let (removed, cleared_pending) = {
+    let (removed, removed_reqs) = {
         let mut st = runtime.state.borrow_mut();
         let removed = st.queue.remove_item(owner_key, queue_id);
-        let cleared_pending = if st
-            .pending_preflight_submit
-            .as_ref()
-            .is_some_and(|p| p.source_queue_id == Some(queue_id))
-        {
-            st.pending_preflight_submit = None;
-            true
-        } else {
-            false
-        };
-        (removed, cleared_pending)
+        let removed_reqs = st.remove_pending_preflight_for_queue_item(queue_id);
+        (removed, removed_reqs)
     };
-    if cleared_pending {
-        let _ = ui.clear_pending_preflight_review();
+    if !removed_reqs.is_empty() {
+        super::preflight::cleanup_removed_preflight_contexts(ui, runtime, &removed_reqs);
     }
     if removed.is_some() {
         runtime.bump_queue();
@@ -766,6 +757,7 @@ pub fn process_pending_thread_transitions(
     //    earlier `Completed` transition for the same target!
     let mut owner_order: Vec<String> = Vec::new();
     let mut settlements: HashMap<String, OwnerBatchSettlement> = HashMap::new();
+    let mut stopped_preflight_ids: Vec<u64> = Vec::new();
     {
         let mut st = runtime.state.borrow_mut();
         for rec in &transitions {
@@ -776,6 +768,8 @@ pub fn process_pending_thread_transitions(
             let entry = settlements.entry(owner_key.clone()).or_default();
             if rec.was_user_stop {
                 st.queue.pause_owner(&owner_key);
+                stopped_preflight_ids
+                    .extend(st.remove_pending_preflight_for_queue_owner(&owner_key));
                 entry.saw_user_stop = true;
                 entry.settled_completed = false;
             } else {
@@ -793,6 +787,10 @@ pub fn process_pending_thread_transitions(
                 }
             }
         }
+    }
+
+    if !stopped_preflight_ids.is_empty() {
+        super::preflight::cleanup_removed_preflight_contexts(ui, runtime, &stopped_preflight_ids);
     }
 
     let eligible_owners: Vec<String> = owner_order

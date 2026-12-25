@@ -29,6 +29,7 @@ use workbench_core::model::{
 use workbench_core::store::{GlobalScratchpadDraft, WorkbenchDb};
 
 use crate::config::default_sqlite_db_path;
+use crate::contracts::ports::SYNTHETIC_QUOTE_SCRATCHPAD_NOTE;
 use crate::contracts::{DraftMutation, DraftTarget, FeatureCtx, UiIntent};
 use crate::runtime::bootstrap_snapshot;
 use crate::store::UiStore;
@@ -39,8 +40,8 @@ use super::btw::{BtwOwnerScope, show_aux_toast};
 /// Default debounce delay (milliseconds) before flushing real-time Scratchpad edits to disk.
 pub const SCRATCHPAD_SAVE_DEBOUNCE_MS: u64 = 450;
 
-/// Synthetic `DraftAnnotation::target_item_id` when citing a scratchpad note into a thread draft.
-pub const SCRATCHPAD_QUOTE_TARGET_ID: &str = "scratchpad-note";
+/// Synthetic `DraftAnnotation::target_item_id` when citing a scratchpad note into a thread draft (`P1-02`).
+pub const SCRATCHPAD_QUOTE_TARGET_ID: &str = SYNTHETIC_QUOTE_SCRATCHPAD_NOTE;
 
 /// Hard minimum UI font size floor (`>= 15px`) enforced across all Scratchpad UI controls.
 pub const SCRATCHPAD_MIN_UI_FONT_PX: f32 = 15.0;
@@ -539,8 +540,21 @@ pub enum ScratchpadFlushOutcome {
     Error(String),
 }
 
+/// Resolves the canonical `draft_key` string for `target` matching `208`'s `ComposerState` maps (`P1-11`).
+pub fn draft_key_for_target(ui: &UiStore, target: &DraftTarget) -> String {
+    match target {
+        DraftTarget::Current => ui
+            .model
+            .borrow()
+            .active_composer_draft_key()
+            .unwrap_or_default(),
+        DraftTarget::LocalNewThread => String::new(),
+        DraftTarget::Thread(owner) => owner.clone(),
+    }
+}
+
 /// Snapshot of a main composer target's pending content used for conflict detection and safe
-/// replacement (`WO-138`, `R-212` P1-1 / P2-3).
+/// replacement (`WO-138`, `R-212` P1-1 / P2-3, `P1-11`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ComposerContentSnapshot {
     pub text: String,
@@ -551,6 +565,8 @@ pub struct ComposerContentSnapshot {
     pub annotation_count: usize,
     pub reference_count: usize,
     pub has_confirmed_slash: bool,
+    pub confirmed_slash_label: Option<String>,
+    pub has_config_override: bool,
 }
 
 impl ComposerContentSnapshot {
@@ -571,6 +587,12 @@ impl ComposerContentSnapshot {
         !self.text.trim().is_empty() || !self.images.is_empty() || !self.files.is_empty()
     }
 
+    /// Returns `true` when the composer contains confirmed slash commands, annotations, or
+    /// references that cannot be persisted into Scratchpad's note schema (`P1-11`).
+    pub fn has_non_persistable_items(&self) -> bool {
+        self.has_confirmed_slash || self.annotation_count > 0 || self.reference_count > 0
+    }
+
     pub fn text_preview(&self) -> String {
         let trimmed = self.text.trim();
         if trimmed.is_empty() {
@@ -580,36 +602,50 @@ impl ComposerContentSnapshot {
         }
     }
 
-    /// Captures pending composer content for an explicit [`DraftTarget`] (`P2-3`).
+    /// Captures pending composer content for an explicit [`DraftTarget`] including live confirmed
+    /// slash commands & config overrides via `208`'s `ComposerDraftBridgePort` (`P2-3`, `P1-11`).
     pub fn capture_for_target(ui: &UiStore, target: &DraftTarget) -> Self {
-        let model = ui.model.borrow();
-        let resolved_owner: Option<String> = match target {
-            DraftTarget::Current => model.active_composer_draft_key(),
-            DraftTarget::LocalNewThread => None,
-            DraftTarget::Thread(owner) => Some(owner.clone()),
+        let (draft_key, text, images, files, annotation_ids, reference_uris) = {
+            let model = ui.model.borrow();
+            let resolved_owner: Option<String> = match target {
+                DraftTarget::Current => model.active_composer_draft_key(),
+                DraftTarget::LocalNewThread => None,
+                DraftTarget::Thread(owner) => Some(owner.clone()),
+            };
+            let owner = resolved_owner.as_deref();
+            let draft_key = owner.unwrap_or_default().to_owned();
+            let payload = model.draft_payload_for(owner);
+            let annotation_ids: Vec<String> = model
+                .draft_annotations_for(owner)
+                .iter()
+                .map(|a| a.id.clone())
+                .collect();
+            let reference_uris: Vec<String> = model
+                .draft_references_for(owner)
+                .iter()
+                .map(|r| r.uri.clone())
+                .collect();
+            (
+                draft_key,
+                payload.text,
+                model.draft_images_for(owner).to_vec(),
+                model.draft_files_for(owner).to_vec(),
+                annotation_ids,
+                reference_uris,
+            )
         };
-        let owner = resolved_owner.as_deref();
-        let payload = model.draft_payload_for(owner);
-        let annotation_ids: Vec<String> = model
-            .draft_annotations_for(owner)
-            .iter()
-            .map(|a| a.id.clone())
-            .collect();
-        let reference_uris: Vec<String> = model
-            .draft_references_for(owner)
-            .iter()
-            .map(|r| r.uri.clone())
-            .collect();
-        // Cross-domain note: frozen NSH contracts do not yet expose confirmed-slash state from 208.
+        let extras = ui.composer_extra_snapshot(&draft_key);
         Self {
-            text: payload.text,
-            images: model.draft_images_for(owner).to_vec(),
-            files: model.draft_files_for(owner).to_vec(),
+            text,
+            images,
+            files,
             annotation_count: annotation_ids.len(),
             reference_count: reference_uris.len(),
             annotation_ids,
             reference_uris,
-            has_confirmed_slash: false,
+            has_confirmed_slash: extras.has_confirmed_slash,
+            confirmed_slash_label: extras.confirmed_slash_label,
+            has_config_override: extras.has_config_override,
         }
     }
 
@@ -619,7 +655,7 @@ impl ComposerContentSnapshot {
     }
 }
 
-/// Modal state shown when sending a global draft to a non-empty main composer (`WO-138`).
+/// Modal state shown when sending a global draft to a non-empty main composer (`WO-138`, `P1-11`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScratchpadSendConflictState {
     pub draft_id: String,
@@ -631,6 +667,35 @@ pub struct ScratchpadSendConflictState {
     pub composer_annotation_count: usize,
     pub composer_reference_count: usize,
     pub composer_has_confirmed_slash: bool,
+    pub composer_confirmed_slash_label: Option<String>,
+    pub composer_has_savable_content: bool,
+}
+
+impl ScratchpadSendConflictState {
+    pub fn has_non_persistable_items(&self) -> bool {
+        self.composer_has_confirmed_slash
+            || self.composer_annotation_count > 0
+            || self.composer_reference_count > 0
+    }
+
+    /// Returns an explicit user-facing notice whenever the current composer contains confirmed
+    /// slash commands, annotations, or references that cannot be persisted into Scratchpad (`P1-11`).
+    pub fn non_persistable_warning(&self) -> Option<String> {
+        if !self.has_non_persistable_items() {
+            return None;
+        }
+        if self.composer_has_savable_content {
+            Some(
+                "注意：已确认命令、批注与引用无法转存到草稿纸，替换后将被移除（仅正文与图片/文件会保存为草稿）。"
+                    .to_owned(),
+            )
+        } else {
+            Some(
+                "注意：当前主输入框仅包含已确认命令、批注或引用，无法转存到草稿纸，替换后将被移除。"
+                    .to_owned(),
+            )
+        }
+    }
 }
 
 /// User decision in the 3-way scratchpad send conflict dialog (`WO-138`).
@@ -682,6 +747,8 @@ pub fn evaluate_send_draft_to_composer(
         composer_annotation_count: composer.annotation_count,
         composer_reference_count: composer.reference_count,
         composer_has_confirmed_slash: composer.has_confirmed_slash,
+        composer_confirmed_slash_label: composer.confirmed_slash_label.clone(),
+        composer_has_savable_content: composer.has_savable_draft_content(),
     })
 }
 
@@ -1556,57 +1623,99 @@ pub(crate) fn sync_conflict_overlay_flag(ui: &UiStore, open: bool) {
     }
 }
 
-/// Schedules a debounced flush on the NSH timer loop when running inside a live NSH engine.
+/// Resolves the stable long-lived Owner anchoring debounced Scratchpad save timers (`P1-08`).
+///
+/// Strictly prefers `ctrl.save_owner` when live, falling back to `ui.app_owner`, and NEVER binds
+/// to an inner `dynamic` input callback's ephemeral Owner.
+pub fn resolve_scratchpad_save_owner(ui: &UiStore, ctrl: &super::AuxController) -> Owner {
+    ctrl.save_owner
+        .filter(Owner::is_live)
+        .unwrap_or(ui.app_owner)
+}
+
+/// Executes a debounced Scratchpad flush callback if `expected_rev` is still the latest dirty
+/// edit revision (`P1-08`). Older superseded timers become strict no-ops.
+pub fn run_debounced_scratchpad_flush_callback(
+    ui: &UiStore,
+    ctrl: &Rc<std::cell::RefCell<super::AuxController>>,
+    expected_rev: u64,
+) -> Option<ScratchpadFlushOutcome> {
+    let (outcome, conflict_open) = {
+        let mut guard = ctrl.borrow_mut();
+        if guard.scratchpad.edit_revision != expected_rev || !guard.scratchpad.dirty {
+            return None;
+        }
+        let out = guard.scratchpad.flush_now(now_epoch_ms());
+        let open = guard.scratchpad.has_any_conflict_open();
+        guard.bump_scratchpad();
+        (out, open)
+    };
+    sync_conflict_overlay_flag(ui, conflict_open);
+    if matches!(outcome, ScratchpadFlushOutcome::ExternalConflictDetected) {
+        let _ = show_aux_toast(
+            ui,
+            ToastTone::Warning,
+            "草稿纸文件在外部被修改，请选择保留本地或重新加载磁盘",
+        );
+    } else if let ScratchpadFlushOutcome::Error(ref err) = outcome {
+        let _ = show_aux_toast(ui, ToastTone::Error, err.clone());
+    }
+    Some(outcome)
+}
+
+/// Schedules a debounced flush on the NSH timer loop under the controller's stable long-lived
+/// `save_owner` (`ui.app_owner`) so inner `dynamic` redraws NEVER cancel pending saves (`P1-08`).
 pub(crate) fn schedule_debounced_scratchpad_flush(
     ui: Rc<UiStore>,
     ctrl: Rc<std::cell::RefCell<super::AuxController>>,
     expected_rev: u64,
 ) {
+    let (delay_ms, stable_owner) = {
+        let mut guard = ctrl.borrow_mut();
+        let owner = resolve_scratchpad_save_owner(&ui, &guard);
+        guard.save_owner = Some(owner);
+        (guard.scratchpad.debounce_ms, owner)
+    };
     if try_os().is_none() {
         return;
     }
-    let delay_ms = ctrl.borrow().scratchpad.debounce_ms;
-    let _ = set_timeout(Duration::from_millis(delay_ms), move || {
-        let (outcome, conflict_open) = {
-            let mut guard = ctrl.borrow_mut();
-            if guard.scratchpad.edit_revision != expected_rev || !guard.scratchpad.dirty {
+    if let Some(prev) = ctrl.borrow_mut().pending_scratchpad_flush.take() {
+        prev.cancel();
+    }
+    let ui_weak = Rc::downgrade(&ui);
+    let ctrl_weak = Rc::downgrade(&ctrl);
+    let spawned = stable_owner.run(move || {
+        set_timeout(Duration::from_millis(delay_ms), move || {
+            let Some(ui_rc) = ui_weak.upgrade() else {
                 return;
-            }
-            let out = guard.scratchpad.flush_now(now_epoch_ms());
-            let open = guard.scratchpad.has_any_conflict_open();
-            guard.bump_local();
-            (out, open)
-        };
-        sync_conflict_overlay_flag(&ui, conflict_open);
-        if matches!(outcome, ScratchpadFlushOutcome::ExternalConflictDetected) {
-            show_aux_toast(
-                &ui,
-                ToastTone::Warning,
-                "草稿纸文件在外部被修改，请选择保留本地或重新加载磁盘",
-            );
-        } else if let ScratchpadFlushOutcome::Error(err) = outcome {
-            show_aux_toast(&ui, ToastTone::Error, err);
-        }
+            };
+            let Some(ctrl_rc) = ctrl_weak.upgrade() else {
+                return;
+            };
+            ctrl_rc.borrow_mut().pending_scratchpad_flush = None;
+            let _ = run_debounced_scratchpad_flush_callback(&ui_rc, &ctrl_rc, expected_rev);
+        })
     });
+    ctrl.borrow_mut().pending_scratchpad_flush = Some(spawned);
 }
 
 fn ui_font_size(theme: &NshTheme) -> Points {
     px(theme.typo.ui_size.max(SCRATCHPAD_MIN_UI_FONT_PX))
 }
 
-/// Renders the global Scratchpad tab (`WO-212`) with zero `< 15px` UI text and no model/thinking
-/// controls.
+/// Renders the global Scratchpad tab (`WO-212`) with zero `< 15px` UI text, no model/thinking
+/// controls, and strict signal isolation (`scratchpad_rev`, `theme_mode`, `overlay_rev` only —
+/// NEVER subscribing to `btw_stream_rev`, `btw_structure_rev`, or `aux_rev`, `P1-15`).
 pub fn render_scratchpad_view(
     cx: &FeatureCtx,
     ctrl: Rc<std::cell::RefCell<super::AuxController>>,
 ) -> AnyElement {
     let cx_dyn = cx.clone();
     dynamic(move || {
-        let _ = cx_dyn.store.signals.aux_rev.get();
+        let scratchpad_rev = ctrl.borrow().scratchpad_rev;
+        let _ = scratchpad_rev.get();
         let _ = cx_dyn.store.signals.theme_mode.get();
         let _ = cx_dyn.store.signals.overlay_rev.get();
-        let local_rev = ctrl.borrow().local_rev;
-        let _ = local_rev.get();
 
         let theme = current_theme();
         let font_px = ui_font_size(&theme);
@@ -1725,7 +1834,7 @@ pub fn render_scratchpad_view(
                                         now_epoch_ms(),
                                     );
                                     let r = guard.scratchpad.edit_revision;
-                                    guard.bump_local();
+                                    guard.bump_scratchpad();
                                     r
                                 };
                                 schedule_debounced_scratchpad_flush(
@@ -1800,7 +1909,7 @@ pub fn render_scratchpad_view(
                                         let r = guard.scratchpad.resolve_external_conflict(
                                             ScratchpadExternalConflictAction::KeepLocal,
                                         );
-                                        guard.bump_local();
+                                        guard.bump_scratchpad();
                                         r
                                     };
                                     let open = ctrl_keep.borrow().scratchpad.has_any_conflict_open();
@@ -1842,7 +1951,7 @@ pub fn render_scratchpad_view(
                                         let r = guard.scratchpad.resolve_external_conflict(
                                             ScratchpadExternalConflictAction::ReloadFromDisk,
                                         );
-                                        guard.bump_local();
+                                        guard.bump_scratchpad();
                                         r
                                     };
                                     let open =
@@ -1938,7 +2047,7 @@ pub fn render_scratchpad_view(
                         .on_change(move |val: &str| {
                             let mut guard = ctrl_rn_chg.borrow_mut();
                             guard.scratchpad.rename_draft_title = val.to_owned();
-                            guard.bump_local();
+                            guard.bump_scratchpad();
                         })
                         .on_submit(move |_: &str| {
                             let rev = {
@@ -1947,7 +2056,7 @@ pub fn render_scratchpad_view(
                                     None
                                 } else {
                                     let ok = guard.scratchpad.commit_rename(now_epoch_ms());
-                                    guard.bump_local();
+                                    guard.bump_scratchpad();
                                     ok.then_some(guard.scratchpad.edit_revision)
                                 }
                             };
@@ -1974,7 +2083,7 @@ pub fn render_scratchpad_view(
                             let rev = {
                                 let mut guard = ctrl_rn_ok.borrow_mut();
                                 let ok = guard.scratchpad.commit_rename(now_epoch_ms());
-                                guard.bump_local();
+                                guard.bump_scratchpad();
                                 ok.then_some(guard.scratchpad.edit_revision)
                             };
                             if let Some(rev) = rev {
@@ -2027,7 +2136,7 @@ pub fn render_scratchpad_view(
                             if let Some(ref id) = rn_id {
                                 let mut guard = ctrl_rn_start.borrow_mut();
                                 if guard.scratchpad.begin_rename(id) {
-                                    guard.bump_local();
+                                    guard.bump_scratchpad();
                                 }
                             }
                         })
@@ -2104,7 +2213,7 @@ pub fn render_scratchpad_view(
                                             .scratchpad
                                             .remove_image_from_active(&rm_id, now_epoch_ms());
                                         if r.is_some() {
-                                            guard.bump_local();
+                                            guard.bump_scratchpad();
                                         }
                                         r
                                     };
@@ -2161,7 +2270,7 @@ pub fn render_scratchpad_view(
                                             .scratchpad
                                             .remove_file_from_active(&rm_path, now_epoch_ms());
                                         if r.is_some() {
-                                            guard.bump_local();
+                                            guard.bump_scratchpad();
                                         }
                                         r
                                     };
@@ -2213,7 +2322,7 @@ pub fn render_scratchpad_view(
                                         .scratchpad
                                         .edit_active_content(val.to_owned(), now_epoch_ms());
                                     if r.is_some() {
-                                        guard.bump_local();
+                                        guard.bump_scratchpad();
                                     }
                                     r
                                 };
@@ -2235,7 +2344,7 @@ pub fn render_scratchpad_view(
                                         guard.scratchpad.ingest_paste_event(ev, now_epoch_ms());
                                     let r = (a > 0).then_some(guard.scratchpad.edit_revision);
                                     if a > 0 {
-                                        guard.bump_local();
+                                        guard.bump_scratchpad();
                                     }
                                     (a, e, r)
                                 };
@@ -2283,40 +2392,44 @@ pub fn render_scratchpad_view(
                                 }
                                 let ctrl_pick = Rc::clone(&ctrl_attach);
                                 let ui_pick = Rc::clone(&ui_attach);
-                                let _ = spawn(async move {
-                                    let Ok(paths) = file_dialog()
-                                        .title("选择要添加到草稿纸的图片或文件")
-                                        .open_files()
-                                        .await
-                                    else {
-                                        return;
-                                    };
-                                    if paths.is_empty() {
-                                        return;
-                                    }
-                                    let (added, err, rev) = {
-                                        let mut guard = ctrl_pick.borrow_mut();
-                                        let (a, e) = guard
-                                            .scratchpad
-                                            .ingest_paths(&paths, now_epoch_ms());
-                                        let r = (a > 0).then_some(guard.scratchpad.edit_revision);
-                                        if a > 0 {
-                                            guard.bump_local();
+                                let stable_owner =
+                                    resolve_scratchpad_save_owner(&ui_attach, &ctrl_attach.borrow());
+                                let _ = stable_owner.run(move || {
+                                    spawn(async move {
+                                        let Ok(paths) = file_dialog()
+                                            .title("选择要添加到草稿纸的图片或文件")
+                                            .open_files()
+                                            .await
+                                        else {
+                                            return;
+                                        };
+                                        if paths.is_empty() {
+                                            return;
                                         }
-                                        (a, e, r)
-                                    };
-                                    if let Some(err) = err {
-                                        show_aux_toast(&ui_pick, ToastTone::Error, err);
-                                    }
-                                    if added > 0
-                                        && let Some(rev) = rev
-                                    {
-                                        schedule_debounced_scratchpad_flush(
-                                            Rc::clone(&ui_pick),
-                                            Rc::clone(&ctrl_pick),
-                                            rev,
-                                        );
-                                    }
+                                        let (added, err, rev) = {
+                                            let mut guard = ctrl_pick.borrow_mut();
+                                            let (a, e) = guard
+                                                .scratchpad
+                                                .ingest_paths(&paths, now_epoch_ms());
+                                            let r = (a > 0).then_some(guard.scratchpad.edit_revision);
+                                            if a > 0 {
+                                                guard.bump_scratchpad();
+                                            }
+                                            (a, e, r)
+                                        };
+                                        if let Some(err) = err {
+                                            let _ = show_aux_toast(&ui_pick, ToastTone::Error, err);
+                                        }
+                                        if added > 0
+                                            && let Some(rev) = rev
+                                        {
+                                            schedule_debounced_scratchpad_flush(
+                                                Rc::clone(&ui_pick),
+                                                Rc::clone(&ctrl_pick),
+                                                rev,
+                                            );
+                                        }
+                                    })
                                 });
                             })
                             .child(
@@ -2341,7 +2454,7 @@ pub fn render_scratchpad_view(
                                         let mut guard = ctrl_clear.borrow_mut();
                                         let r = guard.scratchpad.clear_active_note(now_epoch_ms());
                                         if r.is_some() {
-                                            guard.bump_local();
+                                            guard.bump_scratchpad();
                                         }
                                         r
                                     };
@@ -2471,7 +2584,7 @@ pub fn render_scratchpad_view(
                                                 guard.scratchpad.flush_now(now_epoch_ms());
                                             let open =
                                                 guard.scratchpad.has_any_conflict_open();
-                                            guard.bump_local();
+                                            guard.bump_scratchpad();
                                             (out, open)
                                         };
                                         sync_conflict_overlay_flag(&ui_save_now, conflict_open);
@@ -2550,7 +2663,7 @@ pub fn render_scratchpad_view(
                             .on_change(move |val: &str| {
                                 let mut guard = ctrl_search.borrow_mut();
                                 guard.scratchpad.search_query = val.to_owned();
-                                guard.bump_local();
+                                guard.bump_scratchpad();
                             }),
                     ),
             )
@@ -2655,7 +2768,7 @@ pub fn render_scratchpad_view(
                                 .on_press(move || {
                                     let mut guard = ctrl_sel.borrow_mut();
                                     if guard.scratchpad.select_note(&select_id) {
-                                        guard.bump_local();
+                                        guard.bump_scratchpad();
                                     }
                                 })
                                 .child(
@@ -2808,7 +2921,7 @@ pub fn render_scratchpad_view(
                                             let mut guard = ctrl_rn.borrow_mut();
                                             let _ = guard.scratchpad.select_note(&rename_id);
                                             if guard.scratchpad.begin_rename(&rename_id) {
-                                                guard.bump_local();
+                                                guard.bump_scratchpad();
                                             }
                                         })
                                         .child(
@@ -2836,7 +2949,7 @@ pub fn render_scratchpad_view(
                                                 let ok = guard
                                                     .scratchpad
                                                     .delete_note(&del_id, now_epoch_ms());
-                                                guard.bump_local();
+                                                guard.bump_scratchpad();
                                                 ok.then_some(guard.scratchpad.edit_revision)
                                             };
                                             if let Some(rev) = rev {
@@ -2893,12 +3006,19 @@ pub fn render_scratchpad_view(
     .into_element()
 }
 
-fn dispatch_send_note_action(
+/// Sends `note_id` to the active composer target: applies directly (clearing composer extras such
+/// as confirmed slash commands via `cx.clear_composer_extras`, `P1-11`) when the target is empty,
+/// or opens the 3-way conflict confirmation modal when any text, attachment, annotation, reference,
+/// or confirmed slash command is present.
+///
+/// Returns `true` when applied directly, `false` when conflict confirmation was opened or skipped.
+pub fn execute_send_note_to_composer(
     cx: &FeatureCtx,
-    ctrl: Rc<std::cell::RefCell<super::AuxController>>,
+    ctrl: &Rc<std::cell::RefCell<super::AuxController>>,
     note_id: &str,
-) {
+) -> bool {
     let target = BtwOwnerScope::from_store(&cx.store.model.borrow()).draft_target;
+    let draft_key = draft_key_for_target(&cx.store, &target);
     let composer = ComposerContentSnapshot::capture_for_target(&cx.store, &target);
     let (intents, conflict_open, rev) = {
         let mut guard = ctrl.borrow_mut();
@@ -2910,7 +3030,7 @@ fn dispatch_send_note_action(
         );
         let open = guard.scratchpad.has_any_conflict_open();
         let rev = guard.scratchpad.edit_revision;
-        guard.bump_local();
+        guard.bump_scratchpad();
         (intents, open, rev)
     };
     sync_conflict_overlay_flag(&cx.store, conflict_open);
@@ -2918,13 +3038,25 @@ fn dispatch_send_note_action(
         for intent in intents {
             cx.dispatch(intent);
         }
-        show_aux_toast(
+        cx.clear_composer_extras(&draft_key);
+        let _ = show_aux_toast(
             &cx.store,
             ToastTone::Success,
             "已送入主输入框（待手动发送），草稿已从列表移除",
         );
-        schedule_debounced_scratchpad_flush(Rc::clone(&cx.store), ctrl, rev);
+        schedule_debounced_scratchpad_flush(Rc::clone(&cx.store), Rc::clone(ctrl), rev);
+        true
+    } else {
+        false
     }
+}
+
+fn dispatch_send_note_action(
+    cx: &FeatureCtx,
+    ctrl: Rc<std::cell::RefCell<super::AuxController>>,
+    note_id: &str,
+) {
+    let _ = execute_send_note_to_composer(cx, &ctrl, note_id);
 }
 
 fn render_scratchpad_send_conflict_overlay(
@@ -2950,9 +3082,17 @@ fn render_scratchpad_send_conflict_overlay(
         meta_parts.push(format!("{} 条引用", conflict.composer_reference_count));
     }
     if conflict.composer_has_confirmed_slash {
-        meta_parts.push("1 个已选指令".to_owned());
+        let label = conflict
+            .composer_confirmed_slash_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|cmd| format!("已确认命令 {cmd}"))
+            .unwrap_or_else(|| "1 个已确认命令".to_owned());
+        meta_parts.push(label);
     }
     let meta_summary = meta_parts.join(" · ");
+    let non_persistable_warning = conflict.non_persistable_warning();
+    let has_savable = conflict.composer_has_savable_content;
 
     let ctrl_save_rep = Rc::clone(&ctrl);
     let cx_save_rep = cx.clone();
@@ -3030,40 +3170,59 @@ fn render_scratchpad_send_conflict_overlay(
                                     )
                                 }),
                         )
+                        .when_some(non_persistable_warning, |card, warn| {
+                            card.child(
+                                view()
+                                    .test_id("scratchpad-conflict-non-persistable-warning")
+                                    .p(px(10.))
+                                    .rounded(theme.r_md)
+                                    .bg(theme.caution.opacity(0.14))
+                                    .border_1()
+                                    .border_color(theme.caution.opacity(0.45))
+                                    .child(
+                                        text(SharedString::from(warn))
+                                            .text_size(font_px)
+                                            .text_color(theme.text)
+                                            .whitespace_normal(),
+                                    ),
+                            )
+                        })
                         .child(
                             view()
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
-                                .child(
-                                    view()
-                                        .test_id("btn-scratchpad-conflict-save-replace")
-                                        .h(px(40.))
-                                        .w_full()
-                                        .rounded(theme.r_md)
-                                        .bg(theme.brand)
-                                        .cursor_pointer()
-                                        .hover({
-                                            let bg = theme.brand_hover;
-                                            move |s| s.bg(bg)
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_press(move || {
-                                            apply_send_conflict_choice(
-                                                &cx_save_rep,
-                                                Rc::clone(&ctrl_save_rep),
-                                                ScratchpadConflictResolution::SaveCurrentAndReplace,
-                                            );
-                                        })
-                                        .child(
-                                            text("保存当前内容为草稿并替换（推荐）")
-                                                .text_size(font_px)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.brand_fg),
-                                        ),
-                                )
+                                .when(has_savable, |actions| {
+                                    actions.child(
+                                        view()
+                                            .test_id("btn-scratchpad-conflict-save-replace")
+                                            .h(px(40.))
+                                            .w_full()
+                                            .rounded(theme.r_md)
+                                            .bg(theme.brand)
+                                            .cursor_pointer()
+                                            .hover({
+                                                let bg = theme.brand_hover;
+                                                move |s| s.bg(bg)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_press(move || {
+                                                apply_send_conflict_choice(
+                                                    &cx_save_rep,
+                                                    Rc::clone(&ctrl_save_rep),
+                                                    ScratchpadConflictResolution::SaveCurrentAndReplace,
+                                                );
+                                            })
+                                            .child(
+                                                text("保存当前内容为草稿并替换（推荐）")
+                                                    .text_size(font_px)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.brand_fg),
+                                            ),
+                                    )
+                                })
                                 .child(
                                     view()
                                         .test_id("btn-scratchpad-conflict-direct-replace")
@@ -3089,9 +3248,13 @@ fn render_scratchpad_send_conflict_overlay(
                                             );
                                         })
                                         .child(
-                                            text("直接替换（丢弃当前输入框内容）")
-                                                .text_size(font_px)
-                                                .text_color(theme.bad),
+                                            text(if has_savable {
+                                                "直接替换（丢弃当前输入框内容）"
+                                            } else {
+                                                "直接替换（移除当前命令、批注或引用）"
+                                            })
+                                            .text_size(font_px)
+                                            .text_color(theme.bad),
                                         ),
                                 )
                                 .child(
@@ -3109,7 +3272,7 @@ fn render_scratchpad_send_conflict_overlay(
                                             let open = {
                                                 let mut guard = ctrl_cancel.borrow_mut();
                                                 guard.scratchpad.send_conflict = None;
-                                                guard.bump_local();
+                                                guard.bump_scratchpad();
                                                 guard.scratchpad.has_any_conflict_open()
                                             };
                                             sync_conflict_overlay_flag(&ui_cancel, open);
@@ -3126,11 +3289,15 @@ fn render_scratchpad_send_conflict_overlay(
         .into_element()
 }
 
-fn apply_send_conflict_choice(
+/// Resolves the open 3-way Scratchpad send conflict modal with full active-session drift guard
+/// and `cx.clear_composer_extras(&draft_key)` cleanup (`P1-11`).
+///
+/// Returns `true` if replacement was committed, `false` if cancelled or aborted due to session switch.
+pub fn execute_send_conflict_resolution(
     cx: &FeatureCtx,
-    ctrl: Rc<std::cell::RefCell<super::AuxController>>,
+    ctrl: &Rc<std::cell::RefCell<super::AuxController>>,
     resolution: ScratchpadConflictResolution,
-) {
+) -> bool {
     let conflict_target = ctrl
         .borrow()
         .scratchpad
@@ -3138,9 +3305,42 @@ fn apply_send_conflict_choice(
         .as_ref()
         .map(|c| c.target.clone());
     let Some(target) = conflict_target else {
-        return;
+        return false;
     };
+
+    if resolution == ScratchpadConflictResolution::Cancel {
+        let open = {
+            let mut guard = ctrl.borrow_mut();
+            guard.scratchpad.send_conflict = None;
+            guard.bump_scratchpad();
+            guard.scratchpad.has_any_conflict_open()
+        };
+        sync_conflict_overlay_flag(&cx.store, open);
+        return false;
+    }
+
+    // P1-11: if the active session switched while the conflict modal was open, abort safely and
+    // preserve BOTH the original target draft and the scratchpad note completely untouched.
+    let current_target = BtwOwnerScope::from_store(&cx.store.model.borrow()).draft_target;
+    if current_target != target {
+        let open = {
+            let mut guard = ctrl.borrow_mut();
+            guard.scratchpad.send_conflict = None;
+            guard.bump_scratchpad();
+            guard.scratchpad.has_any_conflict_open()
+        };
+        sync_conflict_overlay_flag(&cx.store, open);
+        let _ = show_aux_toast(
+            &cx.store,
+            ToastTone::Warning,
+            "活动会话已切换，已取消替换并完整保留原目标草稿与草稿纸笔记",
+        );
+        return false;
+    }
+
+    let draft_key = draft_key_for_target(&cx.store, &target);
     let composer = ComposerContentSnapshot::capture_for_target(&cx.store, &target);
+    let had_non_persistable = composer.has_non_persistable_items();
     let source_title = cx
         .store
         .model
@@ -3158,7 +3358,7 @@ fn apply_send_conflict_choice(
         );
         let open = guard.scratchpad.has_any_conflict_open();
         let rev = guard.scratchpad.edit_revision;
-        guard.bump_local();
+        guard.bump_scratchpad();
         (r, open, rev)
     };
     sync_conflict_overlay_flag(&cx.store, open);
@@ -3166,12 +3366,33 @@ fn apply_send_conflict_choice(
         for intent in intents {
             cx.dispatch(intent);
         }
-        let msg = if saved_prev {
-            "已将原输入存为草稿，并替换为所选草稿"
-        } else {
-            "已直接替换主输入框内容"
+        // P1-11: always clear composer-local extras (confirmed slash command & config overrides)
+        // on the replaced target so stale commands never leak into the new body.
+        cx.clear_composer_extras(&draft_key);
+        let msg = match (resolution, saved_prev, had_non_persistable) {
+            (ScratchpadConflictResolution::SaveCurrentAndReplace, true, true) => {
+                "已将可持久正文与附件存为草稿并替换（已确认命令、批注与引用已移除）"
+            }
+            (ScratchpadConflictResolution::SaveCurrentAndReplace, true, false) => {
+                "已将原输入存为草稿，并替换为所选草稿"
+            }
+            (ScratchpadConflictResolution::SaveCurrentAndReplace, false, _) => {
+                "已替换主输入框内容（原有命令、批注或引用无法转存，已移除）"
+            }
+            _ => "已直接替换主输入框内容",
         };
-        show_aux_toast(&cx.store, ToastTone::Success, msg);
-        schedule_debounced_scratchpad_flush(Rc::clone(&cx.store), ctrl, rev);
+        let _ = show_aux_toast(&cx.store, ToastTone::Success, msg);
+        schedule_debounced_scratchpad_flush(Rc::clone(&cx.store), Rc::clone(ctrl), rev);
+        true
+    } else {
+        false
     }
+}
+
+fn apply_send_conflict_choice(
+    cx: &FeatureCtx,
+    ctrl: Rc<std::cell::RefCell<super::AuxController>>,
+    resolution: ScratchpadConflictResolution,
+) {
+    let _ = execute_send_conflict_resolution(cx, &ctrl, resolution);
 }
