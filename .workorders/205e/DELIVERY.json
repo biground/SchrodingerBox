@@ -1,0 +1,52 @@
+{
+  "ticket": "205e",
+  "task_type": "heavy",
+  "review_required": true,
+  "status": "merged_to_feat_nsh_migration",
+  "gate_passed": true,
+  "gateStatus": "passed",
+  "head_sha": "e805b7b55c9a6576354ec1b23b5f1a1602d3279f",
+  "base_sha": "a96ff8887b911b8b4d9ca744979c87f78a140f1a",
+  "target_branch": "feat/nsh-migration",
+  "merge_sha": "36ddfc3f299a2bd87fec7e8d72d65efb0542a812",
+  "integrated_shas": [
+    "b794e896135aa9b443d6a82c0312f1505c663deb",
+    "379cdc1ac366f676e2c0c6c0c0f7117b0d8fa569",
+    "404d82efa23faa873c62f2e86651ec8937d5939d",
+    "719c6599787f7de2ed0cea916d652ba241e1a014",
+    "9c960e2e959ba0fbe670caffba2af4eef7eee115",
+    "86a9ac16bfca69fe2e8ba6b9c8fa4b96f4a23f7f",
+    "997872e673c4a1f01997be10a7afd11d487e41bf",
+    "e41abc7c1801f3124f05254ee708121b0def435a",
+    "7ac621a1ea43987ad6aa44135e302b41a217476d",
+    "e805b7b55c9a6576354ec1b23b5f1a1602d3279f"
+  ],
+  "scope_completed": true,
+  "artifacts": [
+    "crates/app-nsh/src/bridge/dispatch.rs",
+    "crates/app-nsh/src/bridge/mod.rs",
+    "crates/app-nsh/src/bridge/pump.rs",
+    "crates/app-nsh/src/bridge/recovery.rs",
+    "crates/app-nsh/src/bridge/reducer.rs",
+    "crates/app-nsh/src/contracts/viewport.rs",
+    "crates/app-nsh/src/store/mod.rs"
+  ],
+  "validation": [
+    "rustfmt --edition 2024 --check -> EXIT=0 (7/7 modified shared parent files)",
+    "CARGO_BUILD_JOBS=2 cargo test -p workbench-app-nsh --locked -> 92 passed, 0 failed, 0 ignored (5 consecutive pre-merge + 3 consecutive post-merge default multi-threaded runs, 8/8 green)",
+    "CARGO_BUILD_JOBS=2 cargo check -p workbench-app-nsh --bins --tests --locked -> EXIT=0 (0 warnings in workbench-app-nsh)",
+    "CARGO_BUILD_JOBS=2 cargo tree -p workbench-app-nsh -i nsh-core --locked -> single nsh-core v0.11.0 (321 unique crates, zero GPUI/QuickJS)"
+  ],
+  "review_gate": {
+    "reviewThread": "thr-1a2ab42bda5-45",
+    "reviewStatus": "completed",
+    "approved": true,
+    "reviewedSha": "e805b7b55c9a6576354ec1b23b5f1a1602d3279f",
+    "verdict": "approve_with_notes"
+  },
+  "full_feature_audit_pending": "F-Stage1 Round 5 by GPT 6.3 Astra Ultra on feat/nsh-migration @ 36ddfc3f299a2bd87fec7e8d72d65efb0542a812",
+  "review_notes": "Closed all 4 remaining F-Stage1 R4 P1 groups (R2-03 ExpiredAwaitingVerification + conservation law + tainted_at_creation + ReconciledExpiredRemoteIdRing FIFO 256 + acknowledge_unresolved_remote_creates; R2-04 Lagged/AcceptedWithGap FIFO snapshot fence + fence_notice_active + page_size>=1 + disconnect drain; R2-05 AwaitingActiveThreadReload bounded confirm refetch for local & remote; R2-06 intra-batch recovery target sync & duplicate notify guard), Prep-E independent invalidation_gen guard, and full PrefsTestGuard coverage across all 41 UiStore bridge tests. DeepSeek R-205e R4 returned approve_with_notes (0 P0, 0 P1, 4 P2 notes) on e805b7b.",
+  "review_dispute": null,
+  "remaining_work": [],
+  "limitations": []
+}

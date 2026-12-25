@@ -1,6 +1,6 @@
 # 派工任务书：`206` — Wave 2A 左侧栏全量 1:1 迁移（`features/sidebar/**`）
 
-- **冻结基线与分支**：切自 `feat/nsh-migration @ 06be8d5cd53e945226d34c8cfa1c41d14c0ae7c2`（独立 worktree 分支 `wo/206-feature-sidebar`）。
+- **冻结基线与分支**：切自 `feat/nsh-migration @ 209552c55e367bcc871d5cdb8b0133e024a56af9`（独立 worktree 分支 `wo/206-feature-sidebar`）。
 - **独占可写白名单**：**仅限** `crates/app-nsh/src/features/sidebar/**`（新建子模块如 `tree.rs`, `needs_you.rs`, `peer_panel.rs`, `narrow_drawer.rs`, `menus.rs`, `modals.rs`, `tests.rs` 均放该目录下）。**严禁**修改 42 份冻结父文件（见 `.workorders/F-Stage1/FROZEN_BASELINE_SHA256.json`）、`features/mod.rs`、`shell/**`、`store/**`、`bridge/**`、`contracts/**`、`theme/**`、`third_party/**`、`Cargo.toml`、`Cargo.lock`、`crates/app/**` 或任何其他域文件！若发现缺失共享能力，立刻停手回报主监督 `S`，绝不越界改父文件。
 - **绝对红线**：
   1. **严禁运行任何 `cargo` / `rustc` 命令**（编译、测试由主监督 S 统一串行执行并回传）；允许 `rustfmt --edition 2024 --check` 检查本域 `.rs` 文件与 `git status`/`git diff`/`git commit`。
@@ -55,3 +55,8 @@
 - 运行 `rustfmt --edition 2024 --check` 覆盖 `crates/app-nsh/src/features/sidebar/**/*.rs` 确认 `exit=0`；
 - 核对 `git status --short` 确认 100% 落在 `crates/app-nsh/src/features/sidebar/**` 内（严禁运行 cargo）；
 - 提交干净 commit 至 `wo/206-feature-sidebar` 并回报精确 HEAD SHA 与改动摘要。
+
+## Stage 1 终审交接补充约束（AUDIT_REPORT_R4 §4 / R7）
+- 冻结基线已更新至 eat/nsh-migration @ 209552c55e367bcc871d5cdb8b0133e024a56af9（42 文件三口径 SHA256 以 .workorders/F-Stage1/FROZEN_BASELINE_SHA256.json 为准）。
+- 严格使用 SearchConsumer::Sidebar、正数 page_size 与类型化选择意图（禁止走 DispatchCore 绕过恢复目标跟踪）；换词、关闭、重开走协调器，保留与 Palette 同词同页互不串台的回归测试。
+- 已删除但未被剪掉的标签可能触发加载错误，按 R-205d R2 N-04 在权威删除或新快照后同步清理展示状态；严禁修改 42 份冻结父文件。

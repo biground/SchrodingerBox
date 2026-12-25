@@ -1,0 +1,43 @@
+{
+  "ticket": "205f",
+  "task_type": "heavy",
+  "review_required": true,
+  "status": "merged_to_feat_nsh_migration",
+  "gate_passed": true,
+  "gateStatus": "passed",
+  "head_sha": "4fd782b32bdaf8ac3f95e2368beed0ed29317417",
+  "base_sha": "36ddfc3f299a2bd87fec7e8d72d65efb0542a812",
+  "target_branch": "feat/nsh-migration",
+  "merge_sha": "f2415ffceb74cfbe082afeaafdeaadf19109477e",
+  "integrated_shas": [
+    "3416adf68181f930a304e4bf2a81df97edc08239",
+    "4fd782b32bdaf8ac3f95e2368beed0ed29317417"
+  ],
+  "scope_completed": true,
+  "artifacts": [
+    "crates/app-nsh/src/bridge/dispatch.rs",
+    "crates/app-nsh/src/bridge/mod.rs",
+    "crates/app-nsh/src/bridge/pump.rs",
+    "crates/app-nsh/src/bridge/recovery.rs",
+    "crates/app-nsh/src/bridge/reducer.rs",
+    "crates/app-nsh/src/store/mod.rs"
+  ],
+  "validation": [
+    "rustfmt --edition 2024 --check -> EXIT=0 (6/6 modified shared parent files)",
+    "CARGO_BUILD_JOBS=2 cargo test -p workbench-app-nsh --locked -> 92 passed, 0 failed, 0 ignored (5 pre-merge + 3 post-merge consecutive default multi-threaded runs, 8/8 green)",
+    "CARGO_BUILD_JOBS=2 cargo check -p workbench-app-nsh --bins --tests --locked -> EXIT=0 (0 warnings in workbench-app-nsh)",
+    "CARGO_BUILD_JOBS=2 cargo tree -p workbench-app-nsh -i nsh-core --locked -> single nsh-core v0.11.0 (321 unique crates, zero GPUI/QuickJS)"
+  ],
+  "review_gate": {
+    "reviewThread": "thr-1a2ab7f2e06-78",
+    "reviewStatus": "completed",
+    "approved": true,
+    "reviewedSha": "4fd782b32bdaf8ac3f95e2368beed0ed29317417",
+    "verdict": "approve_with_notes"
+  },
+  "full_feature_audit_pending": "F-Stage1 Round 6 by GPT 6.3 Astra Ultra on feat/nsh-migration @ f2415ffceb74cfbe082afeaafdeaadf19109477e",
+  "review_notes": "Closed all 4 F-Stage1 R5 residual P1s (R2-03 read-only list snapshot hint + Custom acknowledge entry; R2-04 separate unconfirmed_live_channel_lag & deferred_until_active_reload_thread + deferred abort notification + full disconnect drain; R2-05 unified recovery meta/acceptance for normal SelectThread/tabs/DispatchCore navigation; R2-06 prune & retry-guard invalid ordinary navigation backpressure commands) plus all 5 R-205f R1 P2 notes. DeepSeek R-205f R2 returned approve_with_notes (0 P0, 0 P1) on 4fd782b.",
+  "review_dispute": null,
+  "remaining_work": [],
+  "limitations": []
+}

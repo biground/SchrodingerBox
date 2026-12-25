@@ -1,6 +1,6 @@
 # 派工任务书：`208` — Wave 2A 底部悬浮输入坞全量 1:1 迁移（`features/composer/**`）
 
-- **冻结基线与分支**：切自 `feat/nsh-migration @ 06be8d5cd53e945226d34c8cfa1c41d14c0ae7c2`（独立 worktree 分支 `wo/208-feature-composer`）。
+- **冻结基线与分支**：切自 `feat/nsh-migration @ 209552c55e367bcc871d5cdb8b0133e024a56af9`（独立 worktree 分支 `wo/208-feature-composer`）。
 - **独占可写白名单**：**仅限** `crates/app-nsh/src/features/composer/**`（子模块如 `dock.rs`, `prediction.rs`, `slash.rs`, `mention.rs`, `queue.rs`, `attachments.rs`, `popovers.rs`, `usage_bar.rs`, `preflight.rs`, `tests.rs` 均放该目录下）。**严禁**修改 42 份冻结父文件（见 `.workorders/F-Stage1/FROZEN_BASELINE_SHA256.json`）、`features/mod.rs`、`shell/**`、`store/**`、`bridge/**`、`contracts/**`、`third_party/**`、`Cargo.toml`、`Cargo.lock` 或任何其他域文件！若发现缺失共享能力，立刻停手回报主监督 `S`，绝不越界改父文件。
 - **绝对红线**：
   1. **严禁运行任何 `cargo` / `rustc` 命令**（由主监督 S 统一串行编译测试）；允许 `rustfmt --edition 2024 --check` 检查本域 `.rs` 文件与 `git status`/`git diff`/`git commit`。
@@ -63,3 +63,10 @@
 - 运行 `rustfmt --edition 2024 --check` 覆盖 `crates/app-nsh/src/features/composer/**/*.rs` 确认 `exit=0`；
 - 确认 `git status --short` 100% 落在 `crates/app-nsh/src/features/composer/**`（严禁运行 cargo）；
 - 提交干净 commit 至 `wo/208-feature-composer` 并回报精确 HEAD SHA 与改动摘要。
+
+## Stage 1 终审交接补充约束（AUDIT_REPORT_R4 §4 / R5 §3 / R7）
+- 冻结基线已更新至 eat/nsh-migration @ 209552c55e367bcc871d5cdb8b0133e024a56af9（42 文件三口径 SHA256 以 .workorders/F-Stage1/FROZEN_BASELINE_SHA256.json 为准）。
+- 本地新稿必须使用显式空键，None 代表当前目标；续验必须保存完整不可变的原始待发载荷与身份（owner、目标、批注、附件、版本和请求号，严禁只靠 matches_revalidate_notice 重构），Loading 态严禁发送；创建超时严禁自动重发；退出封口后停收编辑。
+- **Prep-E 硬约束**：失焦、遮挡、切窗同步失效并推进 layout_rev；提交 Ghost 呈现帧时必须捕获当前 invalidation_generation 并随回执原样传回，严禁在回调时读取新代号覆盖旧值。
+- **远端新建核验确认**：区分“结束等待”与“明确确认无残留”，后者通过 UiIntent::Custom { domain: "composer", action: "acknowledge_unresolved_remote_creates", payload }（payload: None 清当前远端草稿目标，或显式 "<host_id>\0<shared_workspace_id>" 仅清指定 (H, W) 队列与键控提醒，绝不误清无关错误）；已有在途创建保留原污染标记，不得据此推断该回包可认领。
+- 保持 stimate_quota 估算接口清晰可复用，便于 Wave 2A 合入后 215（eatures/settings_extra/**）直接消费。

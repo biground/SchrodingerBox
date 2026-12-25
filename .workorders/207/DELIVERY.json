@@ -1,0 +1,40 @@
+{
+  "verification": {
+    "unique_crates": 321,
+    "worktree_test_runs": "3/3 passed (132 passed; 0 failed)",
+    "rustfmt_exit": 0,
+    "post_merge_test_runs": "3/3 passed (187 passed; 0 failed)",
+    "forbidden_gpui_quickjs_crates": 0,
+    "cargo_check_warnings_app_nsh": 0
+  },
+  "merged_at": "2026-12-25T18:42:51+08:00",
+  "target_branch": "feat/nsh-migration",
+  "modified_files": [
+    "crates/app-nsh/src/features/transcript/coords.rs",
+    "crates/app-nsh/src/features/transcript/empty_state.rs",
+    "crates/app-nsh/src/features/transcript/links.rs",
+    "crates/app-nsh/src/features/transcript/mod.rs",
+    "crates/app-nsh/src/features/transcript/pagination.rs",
+    "crates/app-nsh/src/features/transcript/row.rs",
+    "crates/app-nsh/src/features/transcript/stream.rs",
+    "crates/app-nsh/src/features/transcript/tests.rs",
+    "crates/app-nsh/src/features/transcript/watch_notice.rs",
+    "crates/app-nsh/src/features/transcript/watchdog.rs"
+  ],
+  "review_report": ".workorders/207/REVIEW_R3.md",
+  "builder_thread_id": "thr-1a2ac58e238-177",
+  "merge_sha": "a58a98a98169e05e72344e5281b4b283e431d7c1",
+  "ticket": "207",
+  "base_sha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+  "branch": "wo/207-feature-transcript",
+  "head_sha": "21316453a24ce9f98629b3e86189b96aefb2cdd2",
+  "reviewer_thread_id": "thr-1a2ac981ca3-300",
+  "review_rounds": 3,
+  "review_p0": 0,
+  "review_p1": 0,
+  "title": "Wave 2A 对话流、流式性能、坐标与分页、链接、看门狗与 Watch 协作者全量迁入 NSH",
+  "review_verdict": "approve_with_notes",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "status": "human_check",
+  "builder_model": "agy/gemini-4-neon/high"
+}

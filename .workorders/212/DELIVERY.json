@@ -1,0 +1,34 @@
+{
+  "status": "human_check",
+  "branch": "wo/212-feature-auxiliary",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "merged_at": "2026-12-25T20:48:19+08:00",
+  "ticket": "212",
+  "modified_files": [
+    "crates/app-nsh/src/features/auxiliary/btw.rs",
+    "crates/app-nsh/src/features/auxiliary/mod.rs",
+    "crates/app-nsh/src/features/auxiliary/scratchpad.rs",
+    "crates/app-nsh/src/features/auxiliary/tests.rs"
+  ],
+  "review_p1": 0,
+  "target_branch": "feat/nsh-migration",
+  "review_p0": 0,
+  "title": "Wave 2B 辅助区 /btw 浮动追问卡片与全局常驻草稿本 Scratchpad 迁入 NSH",
+  "review_verdict": "approve_with_notes",
+  "builder_model": "agy/gemini-4-neon/high",
+  "reviewer_thread_id": "thr-1a2ac83fc9f-265",
+  "builder_thread_id": "thr-1a2ac59b10c-193",
+  "base_sha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+  "review_rounds": 2,
+  "review_report": ".workorders/212/REVIEW_R2.md",
+  "head_sha": "5af8b17dde0d98a39ac5ecbaa7e14610a52c38a7",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "post_merge_test_runs": "3/3 passed (252 passed; 0 failed)",
+    "worktree_test_runs": "3/3 passed (117 passed; 0 failed)",
+    "unique_crates": 321,
+    "forbidden_gpui_quickjs_crates": 0
+  },
+  "merge_sha": "e37d485e8a8e7fde0ae4887b1b0684722cf04ea5"
+}

@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "projectName": "gpui-harness-workbench",
-  "projectRoot": "C:/Users/cyt4b/Documents/WorkSpace/AAABiground/gpui-harness-workbench",
+  "projectRoot": "D:/WorkSpace/Everything/gpui-harness-workbench",
   "mode": "formal",
-  "supervisorThread": "thr-1a2a8ed212e-1091",
+  "supervisorThread": "thr-1a2ab2d68c3-29",
   "targetBranch": "main",
-  "updatedAt": "2026-12-25T01:45:00+08:00",
+  "updatedAt": "2026-12-25T23:48:00+08:00",
   "tickets": [
     {
       "id": "001",
@@ -1977,10 +1977,10 @@
       "id": "205e",
       "title": "F-Stage1 Round 4 四组残余 P1 + Prep-E 失效代最终收口单",
       "kind": "heavy",
-      "lane": "coding",
-      "status": "coding",
-      "group": "施工中",
-      "actionNeeded": "none",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
       "reviewRequired": true,
       "dependsOn": [
         "205d"
@@ -1991,9 +1991,9 @@
         "thr-1a2aaef659d-272"
       ],
       "model": "agy/gemini-4-neon/high",
-      "commitSha": "9c960e2e959ba0fbe670caffba2af4eef7eee115",
-      "reviewThread": "thr-1a2ab0c214b-292",
-      "reviewVerdict": "R-2 request_changes (0 P0, 1 P1)",
+      "commitSha": "e805b7b55c9a6576354ec1b23b5f1a1602d3279f",
+      "reviewThread": "thr-1a2ab42bda5-45",
+      "reviewVerdict": "R-4 approve_with_notes (0 P0, 0 P1)",
       "sessions": [
         {
           "role": "D-1",
@@ -2016,10 +2016,287 @@
           "watch_id": "watch-1a2ab232f8a-322",
           "state": "succeeded",
           "verdict": "request_changes"
+        },
+        {
+          "role": "D-2",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2ab3c1d1f-33",
+          "delegation_id": "del-1a2ab3c1d1f-32",
+          "state": "succeeded",
+          "result_cursor_seq": 123
+        },
+        {
+          "role": "R-2",
+          "harness": "pi",
+          "model": "office/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2ab42bda5-45",
+          "delegation_id": "del-1a2ab42bda5-44",
+          "state": "succeeded",
+          "result_cursor_seq": 105,
+          "verdict": "approve_with_notes"
         }
       ],
-      "stage": "阶段交接中（已推 origin/wo/205e-stage1-r4-closure @ 9c960e2；92/92 ×3 全绿；仅余 R-205e R2 的 1 条 P1：RemoteThreadOpened 认领路径补检 observed_tainted_remote_ids.is_empty() + 快照 drain 与 Error 弹出收紧，修完过 R3 即合入送 F-Stage1 R5 放行 Wave 2A）",
-      "updatedAt": "2026-12-25T11:08:00+08:00"
+      "stage": "已合入 feat/nsh-migration @ 36ddfc3（92/92 ×8 多线程 --locked 全绿 + 0 告警 + R-205e R4 approve_with_notes，送 F-Stage1 R5 终审放行 Stage 2）",
+      "updatedAt": "2026-12-25T12:04:00+08:00",
+      "mergeSha": "36ddfc3f299a2bd87fec7e8d72d65efb0542a812",
+      "integratedShas": [
+        "b794e896135aa9b443d6a82c0312f1505c663deb",
+        "379cdc1ac366f676e2c0c6c0c0f7117b0d8fa569",
+        "404d82efa23faa873c62f2e86651ec8937d5939d",
+        "719c6599787f7de2ed0cea916d652ba241e1a014",
+        "9c960e2e959ba0fbe670caffba2af4eef7eee115",
+        "86a9ac16bfca69fe2e8ba6b9c8fa4b96f4a23f7f",
+        "997872e673c4a1f01997be10a7afd11d487e41bf",
+        "e41abc7c1801f3124f05254ee708121b0def435a",
+        "7ac621a1ea43987ad6aa44135e302b41a217476d",
+        "e805b7b55c9a6576354ec1b23b5f1a1602d3279f"
+      ]
+    },
+    {
+      "id": "205f",
+      "title": "F-Stage1 Round 5 四组残余 P1 最终收口单（R2-03/04/05/06 + R1 五项 P2 清零）",
+      "kind": "heavy",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "dependsOn": [
+        "205e"
+      ],
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/205f-stage1-r5-closure",
+      "owners": [
+        "thr-1a2ab6b715a-73"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "commitSha": "4fd782b32bdaf8ac3f95e2368beed0ed29317417",
+      "mergeSha": "f2415ffceb74cfbe082afeaafdeaadf19109477e",
+      "integratedShas": [
+        "3416adf68181f930a304e4bf2a81df97edc08239",
+        "4fd782b32bdaf8ac3f95e2368beed0ed29317417"
+      ],
+      "reviewThread": "thr-1a2ab7f2e06-78",
+      "reviewVerdict": "R-2 approve_with_notes (0 P0, 0 P1)",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2ab6b715a-73",
+          "delegation_id": "del-1a2ab6b715a-72",
+          "state": "succeeded",
+          "result_cursor_seq": 127
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "office/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2ab7f2e06-78",
+          "delegation_id": "del-1a2ab7f2e06-77",
+          "state": "succeeded",
+          "result_cursor_seq": 164,
+          "verdict": "approve_with_notes"
+        }
+      ],
+      "stage": "已合入 feat/nsh-migration @ f2415ff（92/92 ×8 多线程 --locked 全绿 + 0 告警 + R-205f R2 approve_with_notes，送 F-Stage1 R6 终审放行 Stage 2）",
+      "updatedAt": "2026-12-25T12:51:00+08:00"
+    },
+    {
+      "id": "205g",
+      "title": "F-Stage1 Round 6 剩余四项根因收官（R2-03/04/05/06）",
+      "status": "human_check",
+      "branch": "wo/205g-stage1-r6-closure",
+      "commit": "c18b4769d981dfbff3f93b71c8ff8f36f8548111",
+      "deliverySha": "45f1cf76ad2ac19496551121695c5e3253eaa97b",
+      "builderThread": "thr-1a2ab982ccb-92",
+      "reviewerThread": "thr-1a2abb55b22-103",
+      "reviewVerdict": "approve_with_notes"
+    },
+    {
+      "id": "205h",
+      "title": "F-Stage1 Round 7 四组根因不变量闭合（R2-03/04/05/06 + R-205h R1-R4 加固）",
+      "status": "human_check",
+      "branch": "wo/205h-stage1-r7-closure",
+      "commit": "e3c1f9594f8f1ed3372be2415eaf7366075bba0b",
+      "deliverySha": "592c2fbaf98d19b576d70de8241c0e07de772a59",
+      "builderThread": "thr-1a2abd500f5-111",
+      "reviewerThread": "thr-1a2abe78786-119",
+      "reviewVerdict": "approve_with_notes"
+    },
+    {
+      "id": "205i",
+      "title": "F-Stage1 Round 8 最终三项不变量封口（R2-03/04/06）",
+      "status": "human_check",
+      "branch": "wo/205i-stage1-r8-closure",
+      "commit": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+      "deliverySha": "d6cbebfe7e453e14e482ab9c3eec6dcb1a8045b8",
+      "builderThread": "thr-1a2ac316ebd-151",
+      "reviewerThread": "thr-1a2ac4165ea-159",
+      "reviewVerdict": "approve_with_notes"
+    },
+    {
+      "id": "206",
+      "title": "Wave 2A 左侧栏全量 1:1 迁移（features/sidebar/**）",
+      "status": "human_check",
+      "branch": "wo/206-feature-sidebar",
+      "baseSha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+      "builderThread": "thr-1a2ac58c0f9-173",
+      "delegationId": "del-1a2ac58c0f9-172"
+    },
+    {
+      "id": "207",
+      "title": "Wave 2A 主对话流与虚拟化坐标迁移（features/transcript/**）",
+      "status": "human_check",
+      "branch": "wo/207-feature-transcript",
+      "baseSha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+      "builderThread": "thr-1a2ac58e238-177",
+      "delegationId": "del-1a2ac58e238-176"
+    },
+    {
+      "id": "208",
+      "title": "Wave 2A 底部输入区、续验与 Ghost 呈现迁移（features/composer/**）",
+      "status": "human_check",
+      "branch": "wo/208-feature-composer",
+      "baseSha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+      "builderThread": "thr-1a2ac590d22-181",
+      "delegationId": "del-1a2ac590d22-180"
+    },
+    {
+      "id": "209",
+      "title": "Wave 2A 交互卡片与 Myers Diff 迁移（features/cards/**）",
+      "status": "human_check",
+      "branch": "wo/209-feature-cards",
+      "baseSha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+      "builderThread": "thr-1a2ac592d8a-185",
+      "delegationId": "del-1a2ac592d8a-184"
+    },
+    {
+      "id": "210",
+      "title": "Wave 2B 表格横滚、图片与表格灯箱、就地批注与 Prompt Anchor Rail 迁入 NSH（features/message_extras/**）",
+      "status": "human_check",
+      "branch": "wo/210-feature-message-extras",
+      "baseSha": "2f8c99258f61aafaed5d3193b1d591379b57ab2a",
+      "commitSha": "257fad3af8ff6f3ff40e0f34097246a085a40d4c",
+      "mergeSha": "ab3ca4faa9185306d1f23675568ca6d1c042f220",
+      "builderThread": "thr-1a2acccb0b8-386",
+      "reviewerThread": "thr-1a2acddb703-398",
+      "reviewVerdict": "R-3 approve_with_notes (0 P0, 0 P1)"
+    },
+    {
+      "id": "211",
+      "title": "Wave 2B 工作区/项目面板与 Diff/Git 检视器迁移（features/workspace/**）",
+      "status": "human_check",
+      "branch": "wo/211-feature-workspace",
+      "baseSha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+      "builderThread": "thr-1a2ac596119-189",
+      "delegationId": "del-1a2ac596119-188"
+    },
+    {
+      "id": "212",
+      "title": "Wave 2B 辅助面板与工具浮层迁移（features/auxiliary/**）",
+      "status": "human_check",
+      "branch": "wo/212-feature-auxiliary",
+      "baseSha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+      "builderThread": "thr-1a2ac59b10c-193",
+      "delegationId": "del-1a2ac59b10c-192"
+    },
+    {
+      "id": "213",
+      "title": "Wave 2B 命令面板与斜杠命令系统迁移（features/commands/**）",
+      "status": "human_check",
+      "branch": "wo/213-feature-commands",
+      "baseSha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+      "builderThread": "thr-1a2ac59ca41-197",
+      "delegationId": "del-1a2ac59ca41-196"
+    },
+    {
+      "id": "213b",
+      "title": "F-Wave2B R1 共享父层契约与 213/209/206 阻断项闭环",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213b-wave2b-parent-closure",
+      "baseSha": "b818ff95d60a5b9d1cc5be3dc422cbd68f3071fb",
+      "commitSha": "ef2be7c1e8f2075086e001af587a09f6382b959b",
+      "mergeSha": "7b83f4245ba6be6f30427781d04d637ed8e384c3",
+      "builderThread": "thr-1a2ad56335c-480",
+      "reviewerThread": "thr-1a2ad6eee76-488",
+      "reviewVerdict": "R-3 approve_with_notes (0 P0, 0 P1, 4 P2)"
+    },
+    {
+      "id": "213c",
+      "title": "F-Wave2B R1 工作区右栏与 Diff 预检全量闭环（features/workspace/** + platform_open.rs）",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213c-wave2b-workspace-closure",
+      "baseSha": "7b83f4245ba6be6f30427781d04d637ed8e384c3",
+      "commitSha": "9a117ca6f7aa4677fd45d723cbe5873cae7c6d6e",
+      "mergeSha": "e18f214f3de7607bd6b9e5f3683f9cf423b17449",
+      "builderThread": "thr-1a2ad910e40-509",
+      "reviewerThread": "thr-1a2ada062d4-518",
+      "reviewVerdict": "R-2 approve_with_notes (0 P0, 0 P1, 0 P2)"
+    },
+    {
+      "id": "213d",
+      "title": "F-Wave2B R1 对话流与消息增强全量闭环（features/transcript/** + features/message_extras/**）",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213d-wave2b-transcript-extras-closure",
+      "baseSha": "7b83f4245ba6be6f30427781d04d637ed8e384c3",
+      "commitSha": "8fb09f5fa45689ef4e948f4b44a9b424969b741a",
+      "mergeSha": "d71d78c0ab3566e0193cf7551d98be8b7d07c678",
+      "builderThread": "thr-1a2adbaa4c1-554",
+      "reviewerThread": "thr-1a2ada38241-526",
+      "reviewVerdict": "R-3 approve_with_notes (0 P0, 0 P1, 3 P2)"
+    },
+    {
+      "id": "213e",
+      "title": "F-Wave2B R1 辅助面板与输入区队列全量闭环（features/auxiliary/** + features/composer/**）",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213e-wave2b-aux-composer-closure",
+      "baseSha": "7b83f4245ba6be6f30427781d04d637ed8e384c3",
+      "commitSha": "e213f97eed4555a5054828fc2c14698c28a6db2d",
+      "mergeSha": "66cbed5c42cb2783fab96536fff317205833faf2",
+      "builderThread": "thr-1a2ad91223e-513",
+      "reviewerThread": "thr-1a2ada84b81-534",
+      "reviewVerdict": "R-1 approve_with_notes (0 P0, 0 P1, 7 P2)"
+    },
+    {
+      "id": "214",
+      "title": "Wave 2C 设置窗口外壳与核心页签迁移（features/settings_shell/**）",
+      "status": "in_progress",
+      "branch": "wo/214-feature-settings-shell",
+      "baseSha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+      "commitSha": "f9fb7479b40a3a5aa52350ee54a6721a44b9ed9e",
+      "builderThread": "thr-1a2ac5a0c23-201",
+      "delegationId": "del-1a2ac5a0c23-200",
+      "reviewVerdict": "R-2 approve_with_notes (待 F-Wave2B go 后合入)"
+    },
+    {
+      "id": "215",
+      "title": "Wave 2C 设置窗口扩展页签迁移（features/settings_extra/**）",
+      "status": "in_progress",
+      "branch": "wo/215-feature-settings-extra",
+      "baseSha": "2f8c99258f61aafaed5d3193b1d591379b57ab2a",
+      "commitSha": "50695787f4619d0958068a3805baa837139578b8",
+      "reviewVerdict": "R-2 approve_with_notes (0 P0, 0 P1, 4 P2，待 F-Wave2B go 后合入)"
+    },
+    {
+      "id": "216",
+      "title": "Wave 2C 平台深度适配、长会话观测与系统集成迁移（features/platform/**）",
+      "status": "in_progress",
+      "branch": "wo/216-feature-platform",
+      "baseSha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+      "commitSha": "64fb7fbfe0cd6afb845b5520597b364ccf854612",
+      "builderThread": "thr-1a2ac5a4139-205",
+      "delegationId": "del-1a2ac5a4139-204",
+      "reviewVerdict": "R-1 approve_with_notes (待 F-Wave2B go 后合入)"
     }
   ],
   "timeline": [
@@ -2034,6 +2311,12 @@
       "ticketId": "200",
       "event": "nsh-migration:kickoff",
       "summary": "启动 NSH 全量迁移（分支 feat/nsh-migration，工单 200+），并行派发 200（GPT 6.3 Astra Ultra + DeepSeek）与 201（Neon high）"
+    },
+    {
+      "at": "2026-12-25T23:48:00+08:00",
+      "ticketId": "213d",
+      "event": "nsh-migration:wave2b-closure-merged",
+      "summary": "F-Wave2B R1 全部 15 P1 / 8 P2 闭环四单（213b/213c/213d/213e）全部通过 DeepSeek R-* 独立复审并合入 feat/nsh-migration @ d71d78c0（45 文件 rustfmt=0，workbench-app-nsh 0 告警，连续 3/3 轮 305/305 --locked 单测通过，0 GPUI / 0 QuickJS），提交全量台账停机交接待发起 F-Wave2B R2"
     }
   ]
 }

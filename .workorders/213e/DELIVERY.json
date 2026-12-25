@@ -1,0 +1,39 @@
+{
+  "ticket": "213e",
+  "title": "F-Wave2B R1 辅助面板与输入区队列全量闭环（features/auxiliary/** + features/composer/**）",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213e-wave2b-aux-composer-closure",
+  "base_sha": "7b83f4245ba6be6f30427781d04d637ed8e384c3",
+  "head_sha": "e213f97eed4555a5054828fc2c14698c28a6db2d",
+  "merge_sha": "66cbed5c42cb2783fab96536fff317205833faf2",
+  "merged_at": "2026-12-25T22:54:00+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2ad91223e-513",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2ada84b81-534",
+  "review_rounds": 1,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 7,
+  "review_report": ".workorders/213e/REVIEW_R1.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (276 passed; 0 failed)"
+  },
+  "modified_files": [
+    "crates/app-nsh/src/features/auxiliary/btw.rs",
+    "crates/app-nsh/src/features/auxiliary/mod.rs",
+    "crates/app-nsh/src/features/auxiliary/scratchpad.rs",
+    "crates/app-nsh/src/features/auxiliary/tests.rs",
+    "crates/app-nsh/src/features/composer/dock.rs",
+    "crates/app-nsh/src/features/composer/mod.rs",
+    "crates/app-nsh/src/features/composer/popovers.rs",
+    "crates/app-nsh/src/features/composer/preflight.rs",
+    "crates/app-nsh/src/features/composer/queue.rs",
+    "crates/app-nsh/src/features/composer/state.rs",
+    "crates/app-nsh/src/features/composer/tests.rs"
+  ]
+}

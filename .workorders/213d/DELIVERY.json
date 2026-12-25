@@ -1,0 +1,44 @@
+{
+  "ticket": "213d",
+  "title": "F-Wave2B R1 对话流与消息增强全量闭环（features/transcript/** + features/message_extras/**）",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213d-wave2b-transcript-extras-closure",
+  "base_sha": "7b83f4245ba6be6f30427781d04d637ed8e384c3",
+  "head_sha": "8fb09f5fa45689ef4e948f4b44a9b424969b741a",
+  "merge_sha": "d71d78c0ab3566e0193cf7551d98be8b7d07c678",
+  "merged_at": "2026-12-25T23:43:30+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_ids": [
+    "thr-1a2ad90f868-505",
+    "thr-1a2adbaa4c1-554"
+  ],
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2ada38241-526",
+  "review_rounds": 3,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 3,
+  "review_report": ".workorders/213d/REVIEW_R3.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (285 passed; 0 failed)",
+    "post_merge_test_runs": "3/3 passed (305 passed; 0 failed)"
+  },
+  "modified_files": [
+    "crates/app-nsh/src/features/message_extras/annotations.rs",
+    "crates/app-nsh/src/features/message_extras/mod.rs",
+    "crates/app-nsh/src/features/message_extras/preflight.rs",
+    "crates/app-nsh/src/features/message_extras/prompt_rail.rs",
+    "crates/app-nsh/src/features/message_extras/table_scroll.rs",
+    "crates/app-nsh/src/features/message_extras/tests.rs",
+    "crates/app-nsh/src/features/transcript/coords.rs",
+    "crates/app-nsh/src/features/transcript/pagination.rs",
+    "crates/app-nsh/src/features/transcript/row.rs",
+    "crates/app-nsh/src/features/transcript/stream.rs",
+    "crates/app-nsh/src/features/transcript/tests.rs",
+    "crates/app-nsh/src/features/transcript/watch_notice.rs"
+  ]
+}

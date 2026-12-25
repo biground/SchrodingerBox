@@ -1,0 +1,42 @@
+{
+  "verification": {
+    "unique_crates": 321,
+    "worktree_test_runs": "3/3 passed (130 passed; 0 failed)",
+    "rustfmt_exit": 0,
+    "post_merge_test_runs": "3/3 passed (187 passed; 0 failed)",
+    "forbidden_gpui_quickjs_crates": 0,
+    "cargo_check_warnings_app_nsh": 0
+  },
+  "merged_at": "2026-12-25T18:42:51+08:00",
+  "target_branch": "feat/nsh-migration",
+  "modified_files": [
+    "crates/app-nsh/src/features/composer/attachments.rs",
+    "crates/app-nsh/src/features/composer/dock.rs",
+    "crates/app-nsh/src/features/composer/mention.rs",
+    "crates/app-nsh/src/features/composer/mod.rs",
+    "crates/app-nsh/src/features/composer/popovers.rs",
+    "crates/app-nsh/src/features/composer/prediction.rs",
+    "crates/app-nsh/src/features/composer/preflight.rs",
+    "crates/app-nsh/src/features/composer/queue.rs",
+    "crates/app-nsh/src/features/composer/slash.rs",
+    "crates/app-nsh/src/features/composer/state.rs",
+    "crates/app-nsh/src/features/composer/tests.rs",
+    "crates/app-nsh/src/features/composer/usage_bar.rs"
+  ],
+  "review_report": ".workorders/208/REVIEW_R3.md",
+  "builder_thread_id": "thr-1a2ac590d22-181",
+  "merge_sha": "36ba0397234dd38e2cc403272d91b9c9e683b450",
+  "ticket": "208",
+  "base_sha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+  "branch": "wo/208-feature-composer",
+  "head_sha": "008db4d7d7139db41f538ea0c2065b54fbae50b9",
+  "reviewer_thread_id": "thr-1a2ac9b689e-313",
+  "review_rounds": 3,
+  "review_p0": 0,
+  "review_p1": 0,
+  "title": "Wave 2A 底部输入区、五浮层、斜杠命令、@ 引用、预检、排队、灰字预测与底部 Usage 条迁入 NSH",
+  "review_verdict": "approve_with_notes",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "status": "human_check",
+  "builder_model": "agy/gemini-4-neon/high"
+}

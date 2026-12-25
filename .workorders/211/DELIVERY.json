@@ -1,0 +1,40 @@
+{
+  "status": "human_check",
+  "branch": "wo/211-feature-workspace",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "merged_at": "2026-12-25T20:48:19+08:00",
+  "ticket": "211",
+  "modified_files": [
+    "crates/app-nsh/src/features/workspace/diff_preflight.rs",
+    "crates/app-nsh/src/features/workspace/files_library.rs",
+    "crates/app-nsh/src/features/workspace/files_tree.rs",
+    "crates/app-nsh/src/features/workspace/mod.rs",
+    "crates/app-nsh/src/features/workspace/review_diff.rs",
+    "crates/app-nsh/src/features/workspace/review_pending.rs",
+    "crates/app-nsh/src/features/workspace/session_background.rs",
+    "crates/app-nsh/src/features/workspace/session_context.rs",
+    "crates/app-nsh/src/features/workspace/shell.rs",
+    "crates/app-nsh/src/features/workspace/tests.rs"
+  ],
+  "review_p1": 0,
+  "target_branch": "feat/nsh-migration",
+  "review_p0": 0,
+  "title": "Wave 2B 右侧 440 Workspace 面板全量迁入 NSH（审查/待处理/Git Diff 预检/文件树/Library/上下文/后台任务）",
+  "review_verdict": "approve_with_notes",
+  "builder_model": "agy/gemini-4-neon/high",
+  "reviewer_thread_id": "thr-1a2ac7ed39a-250",
+  "builder_thread_id": "thr-1a2ac596119-189",
+  "base_sha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+  "review_rounds": 3,
+  "review_report": ".workorders/211/REVIEW_R3.md",
+  "head_sha": "b6eb99571e2803a3543a2d30e45b6c2db5372a31",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "post_merge_test_runs": "3/3 passed (252 passed; 0 failed)",
+    "worktree_test_runs": "3/3 passed (122 passed; 0 failed)",
+    "unique_crates": 321,
+    "forbidden_gpui_quickjs_crates": 0
+  },
+  "merge_sha": "4b5b0be930047c55bae758065dcc99601ff7821e"
+}

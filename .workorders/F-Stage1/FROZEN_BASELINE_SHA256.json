@@ -1,430 +1,345 @@
 {
-  "generatedAt": "2026-12-25T01:46:40+00:00",
+  "generatedAt": "2026-12-25T16:26:13+08:00",
   "branch": "feat/nsh-migration",
-  "headSha": "a96ff8887b911b8b4d9ca744979c87f78a140f1a",
-  "hashPolicy": "sha256 / workspace_sha256 = raw working-tree bytes on Windows checkout (CRLF); lf_normalized_sha256 = LF-normalized bytes; git_blob_sha256 / git_blob_sha1 = exact Git object bytes at headSha",
-  "fileCount": 42,
+  "baselineSha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+  "totalFiles": 42,
   "allLfNormalizedMatchGitBlob": true,
   "files": [
     {
       "path": "Cargo.lock",
-      "sha256": "921561a164c7f64419ac6173feaa6477a0608dfb310cdc573beb1abd41e19caa",
-      "workspace_sha256": "921561a164c7f64419ac6173feaa6477a0608dfb310cdc573beb1abd41e19caa",
-      "lf_normalized_sha256": "921561a164c7f64419ac6173feaa6477a0608dfb310cdc573beb1abd41e19caa",
-      "git_blob_sha256": "921561a164c7f64419ac6173feaa6477a0608dfb310cdc573beb1abd41e19caa",
-      "git_blob_sha1": "4ceb75d77ee173a5718ead4112da8aaf790b9d77",
-      "bytes": 231968,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "921561a164c7f64419ac6173feaa6477a0608dfb310cdc573beb1abd41e19caa",
+      "workingTreeLfNormalizedSha256": "921561a164c7f64419ac6173feaa6477a0608dfb310cdc573beb1abd41e19caa",
+      "gitBlobSha256": "921561a164c7f64419ac6173feaa6477a0608dfb310cdc573beb1abd41e19caa",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 231968
     },
     {
       "path": "Cargo.toml",
-      "sha256": "3cd9bb3e9da8d3510d91a9a6242e465835c7c31666f4505a28b89aeda8524fc8",
-      "workspace_sha256": "3cd9bb3e9da8d3510d91a9a6242e465835c7c31666f4505a28b89aeda8524fc8",
-      "lf_normalized_sha256": "0b41940a88602710b10eeef1221fcda71ffb423640c59576f6d809530baae11e",
-      "git_blob_sha256": "0b41940a88602710b10eeef1221fcda71ffb423640c59576f6d809530baae11e",
-      "git_blob_sha1": "f09ca820d58f9468cce148188d19c8896121c86b",
-      "bytes": 3353,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "0b41940a88602710b10eeef1221fcda71ffb423640c59576f6d809530baae11e",
+      "workingTreeLfNormalizedSha256": "0b41940a88602710b10eeef1221fcda71ffb423640c59576f6d809530baae11e",
+      "gitBlobSha256": "0b41940a88602710b10eeef1221fcda71ffb423640c59576f6d809530baae11e",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 3293
     },
     {
       "path": "crates/app-nsh/build.rs",
-      "sha256": "5f9ba7978b29d42d600ee109c0d34038385096c97a7860c7c60d835ac39b9c2e",
-      "workspace_sha256": "5f9ba7978b29d42d600ee109c0d34038385096c97a7860c7c60d835ac39b9c2e",
-      "lf_normalized_sha256": "11f33b8c4ba2b0e85b1f21ee99ffda20dc797837649afc09fdb2f42a6738ad15",
-      "git_blob_sha256": "11f33b8c4ba2b0e85b1f21ee99ffda20dc797837649afc09fdb2f42a6738ad15",
-      "git_blob_sha1": "dacf40459d5265bed032f52d5079b0b0b1a46a14",
-      "bytes": 376,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "11f33b8c4ba2b0e85b1f21ee99ffda20dc797837649afc09fdb2f42a6738ad15",
+      "workingTreeLfNormalizedSha256": "11f33b8c4ba2b0e85b1f21ee99ffda20dc797837649afc09fdb2f42a6738ad15",
+      "gitBlobSha256": "11f33b8c4ba2b0e85b1f21ee99ffda20dc797837649afc09fdb2f42a6738ad15",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 364
     },
     {
       "path": "crates/app-nsh/Cargo.toml",
-      "sha256": "9c00d50a4361e1213b63e4260426147992cd26bca45239a7056fb9cd905ea703",
-      "workspace_sha256": "9c00d50a4361e1213b63e4260426147992cd26bca45239a7056fb9cd905ea703",
-      "lf_normalized_sha256": "462649c2a282de640091e2fc57d4304ec9307d9b76cdddd78811de4b6e6bd3fe",
-      "git_blob_sha256": "462649c2a282de640091e2fc57d4304ec9307d9b76cdddd78811de4b6e6bd3fe",
-      "git_blob_sha1": "499fd647825ccaba5ba71ba3304fad3ac0d1de92",
-      "bytes": 741,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "462649c2a282de640091e2fc57d4304ec9307d9b76cdddd78811de4b6e6bd3fe",
+      "workingTreeLfNormalizedSha256": "462649c2a282de640091e2fc57d4304ec9307d9b76cdddd78811de4b6e6bd3fe",
+      "gitBlobSha256": "462649c2a282de640091e2fc57d4304ec9307d9b76cdddd78811de4b6e6bd3fe",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 708
     },
     {
       "path": "crates/app-nsh/src/bridge/dispatch.rs",
-      "sha256": "46e960127b1d6df340901ff36c86212e684c536f0d0ad8fff113c95bef354f2f",
-      "workspace_sha256": "46e960127b1d6df340901ff36c86212e684c536f0d0ad8fff113c95bef354f2f",
-      "lf_normalized_sha256": "b46125a806123b41371c6dd558fccdd28e04367ab0912c840fe44f42215d2e22",
-      "git_blob_sha256": "b46125a806123b41371c6dd558fccdd28e04367ab0912c840fe44f42215d2e22",
-      "git_blob_sha1": "ae4a25a3587770ac0c0f085ed3614b2daf43202b",
-      "bytes": 144986,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "9bbad561ab28a655c0bcf0769f89c78d6bac0e373ad18db1f329be27f7eff6d3",
+      "workingTreeLfNormalizedSha256": "9bbad561ab28a655c0bcf0769f89c78d6bac0e373ad18db1f329be27f7eff6d3",
+      "gitBlobSha256": "9bbad561ab28a655c0bcf0769f89c78d6bac0e373ad18db1f329be27f7eff6d3",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 170537
     },
     {
       "path": "crates/app-nsh/src/bridge/ingress.rs",
-      "sha256": "009ed7bcf6b90b54550019b90a40f716a99f99e24adefacbe23e13a95db1ffb2",
-      "workspace_sha256": "009ed7bcf6b90b54550019b90a40f716a99f99e24adefacbe23e13a95db1ffb2",
-      "lf_normalized_sha256": "400d82a81fc9a0b07f00b08112b6049024219dca77fe54fc15e9e57e8a78311c",
-      "git_blob_sha256": "400d82a81fc9a0b07f00b08112b6049024219dca77fe54fc15e9e57e8a78311c",
-      "git_blob_sha1": "bc517876a9c2222adf1ad58ed4ad9eb7f57efcf6",
-      "bytes": 5269,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "400d82a81fc9a0b07f00b08112b6049024219dca77fe54fc15e9e57e8a78311c",
+      "workingTreeLfNormalizedSha256": "400d82a81fc9a0b07f00b08112b6049024219dca77fe54fc15e9e57e8a78311c",
+      "gitBlobSha256": "400d82a81fc9a0b07f00b08112b6049024219dca77fe54fc15e9e57e8a78311c",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 5136
     },
     {
       "path": "crates/app-nsh/src/bridge/mod.rs",
-      "sha256": "9077e90613d7c9b89423e20232b0b612d4e76d40f6ae53d4b38bf6b360752c34",
-      "workspace_sha256": "9077e90613d7c9b89423e20232b0b612d4e76d40f6ae53d4b38bf6b360752c34",
-      "lf_normalized_sha256": "4603508d56d4d47f2d2b54129d5a77cf7309c4b7b294da6e6e4070210aa3ad01",
-      "git_blob_sha256": "4603508d56d4d47f2d2b54129d5a77cf7309c4b7b294da6e6e4070210aa3ad01",
-      "git_blob_sha1": "88c10825e136594ddf96581efbba8d6500aa3bda",
-      "bytes": 364427,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "a6d01b91e710f0ea96cb402757df4b0836f8e9f2c6022420e1387f49766d199c",
+      "workingTreeLfNormalizedSha256": "a6d01b91e710f0ea96cb402757df4b0836f8e9f2c6022420e1387f49766d199c",
+      "gitBlobSha256": "a6d01b91e710f0ea96cb402757df4b0836f8e9f2c6022420e1387f49766d199c",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 888649
     },
     {
       "path": "crates/app-nsh/src/bridge/pump.rs",
-      "sha256": "2c8091efc2342cee722d2bcfa22fa4f73cc5735bd36bc3fe230644b91743c64c",
-      "workspace_sha256": "2c8091efc2342cee722d2bcfa22fa4f73cc5735bd36bc3fe230644b91743c64c",
-      "lf_normalized_sha256": "ef84afb5ab7ea005816173094573a8bf9a6a0c459153f4051beb2780935bc6c7",
-      "git_blob_sha256": "ef84afb5ab7ea005816173094573a8bf9a6a0c459153f4051beb2780935bc6c7",
-      "git_blob_sha1": "2f5050c6362322c48bcd6db9986b8f0e60e52ec8",
-      "bytes": 75501,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "244b7c07eb8de81f7d54e9dad1866abe368746ce67946bce6cd49ab9b0b09587",
+      "workingTreeLfNormalizedSha256": "244b7c07eb8de81f7d54e9dad1866abe368746ce67946bce6cd49ab9b0b09587",
+      "gitBlobSha256": "244b7c07eb8de81f7d54e9dad1866abe368746ce67946bce6cd49ab9b0b09587",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 109844
     },
     {
       "path": "crates/app-nsh/src/bridge/recovery.rs",
-      "sha256": "227cffbb6c995eda37001ae38ba1e240e7cfa398f322c40f8987cd00cd8e0351",
-      "workspace_sha256": "227cffbb6c995eda37001ae38ba1e240e7cfa398f322c40f8987cd00cd8e0351",
-      "lf_normalized_sha256": "5ede556f35e64aa86d9cf7ab41db3faec540121e5301cf95862467c85d5c95ae",
-      "git_blob_sha256": "5ede556f35e64aa86d9cf7ab41db3faec540121e5301cf95862467c85d5c95ae",
-      "git_blob_sha1": "33fd5eab90560dc0e97492d7d8833286a6c304fd",
-      "bytes": 45584,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "6151893234c90deea9f8eb934370fcdfeba7263d7dfa6add34d218c4b3cf15fd",
+      "workingTreeLfNormalizedSha256": "6151893234c90deea9f8eb934370fcdfeba7263d7dfa6add34d218c4b3cf15fd",
+      "gitBlobSha256": "6151893234c90deea9f8eb934370fcdfeba7263d7dfa6add34d218c4b3cf15fd",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 62157
     },
     {
       "path": "crates/app-nsh/src/bridge/reducer.rs",
-      "sha256": "9e36ce4f36dae74ff91c3cf2864596e4eedb1917a29eebbe2d5370682dae5221",
-      "workspace_sha256": "9e36ce4f36dae74ff91c3cf2864596e4eedb1917a29eebbe2d5370682dae5221",
-      "lf_normalized_sha256": "928e91b947530db1e172bd7e4d3f1b8e9069c3749e44ba773aaf8a28bdc5b6ba",
-      "git_blob_sha256": "928e91b947530db1e172bd7e4d3f1b8e9069c3749e44ba773aaf8a28bdc5b6ba",
-      "git_blob_sha1": "c890d8831579e9c32a50699e15467e840fcbeef6",
-      "bytes": 131300,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "9ce87f41ece344fbed9219d4d3baa1664ee34a89d0a78f21c09483775a1096ba",
+      "workingTreeLfNormalizedSha256": "9ce87f41ece344fbed9219d4d3baa1664ee34a89d0a78f21c09483775a1096ba",
+      "gitBlobSha256": "9ce87f41ece344fbed9219d4d3baa1664ee34a89d0a78f21c09483775a1096ba",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 184831
     },
     {
       "path": "crates/app-nsh/src/bridge/stream.rs",
-      "sha256": "f4e6094899fbe70bb9ac4cc2b087a9a17959e65dc3187f612b80b8ad847135a6",
-      "workspace_sha256": "f4e6094899fbe70bb9ac4cc2b087a9a17959e65dc3187f612b80b8ad847135a6",
-      "lf_normalized_sha256": "535e7904ee44816db950941981d5438d5c52b4b5d2e1443a2b6e8f4108a3b4dd",
-      "git_blob_sha256": "535e7904ee44816db950941981d5438d5c52b4b5d2e1443a2b6e8f4108a3b4dd",
-      "git_blob_sha1": "79178e11cd2de2b5e19f540da3e7e441b5c4ff63",
-      "bytes": 21770,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "535e7904ee44816db950941981d5438d5c52b4b5d2e1443a2b6e8f4108a3b4dd",
+      "workingTreeLfNormalizedSha256": "535e7904ee44816db950941981d5438d5c52b4b5d2e1443a2b6e8f4108a3b4dd",
+      "gitBlobSha256": "535e7904ee44816db950941981d5438d5c52b4b5d2e1443a2b6e8f4108a3b4dd",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 21210
     },
     {
       "path": "crates/app-nsh/src/config.rs",
-      "sha256": "3ddb770c77e2a93296c36b60995129b8a3e7f33d313c457ab38f5d56f0e3589d",
-      "workspace_sha256": "3ddb770c77e2a93296c36b60995129b8a3e7f33d313c457ab38f5d56f0e3589d",
-      "lf_normalized_sha256": "d9f92d73e0c1f30a74c144d7c67ee34b31c75435eb271b8cacd97079fc048ec8",
-      "git_blob_sha256": "d9f92d73e0c1f30a74c144d7c67ee34b31c75435eb271b8cacd97079fc048ec8",
-      "git_blob_sha1": "3a745516c04992f6cba68dcaf113b9cf9cc65c94",
-      "bytes": 27802,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "d9f92d73e0c1f30a74c144d7c67ee34b31c75435eb271b8cacd97079fc048ec8",
+      "workingTreeLfNormalizedSha256": "d9f92d73e0c1f30a74c144d7c67ee34b31c75435eb271b8cacd97079fc048ec8",
+      "gitBlobSha256": "d9f92d73e0c1f30a74c144d7c67ee34b31c75435eb271b8cacd97079fc048ec8",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 27060
     },
     {
       "path": "crates/app-nsh/src/contracts/drag.rs",
-      "sha256": "30737c797d040964a58cffb3c6d79d79fd39743bc95625897b478f10d8299a13",
-      "workspace_sha256": "30737c797d040964a58cffb3c6d79d79fd39743bc95625897b478f10d8299a13",
-      "lf_normalized_sha256": "0282ba694376f9fbdd72fdba5c0bee238665a24cca25bdbba693403668904342",
-      "git_blob_sha256": "0282ba694376f9fbdd72fdba5c0bee238665a24cca25bdbba693403668904342",
-      "git_blob_sha1": "0a1a3957f61c03de6482ec3332781a0aca4e1cea",
-      "bytes": 2805,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "0282ba694376f9fbdd72fdba5c0bee238665a24cca25bdbba693403668904342",
+      "workingTreeLfNormalizedSha256": "0282ba694376f9fbdd72fdba5c0bee238665a24cca25bdbba693403668904342",
+      "gitBlobSha256": "0282ba694376f9fbdd72fdba5c0bee238665a24cca25bdbba693403668904342",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 2731
     },
     {
       "path": "crates/app-nsh/src/contracts/intent.rs",
-      "sha256": "8d9f09899a3d242e4baa702ac6f00dd3db72eeaa56d3588f4c585b2db1ac4628",
-      "workspace_sha256": "8d9f09899a3d242e4baa702ac6f00dd3db72eeaa56d3588f4c585b2db1ac4628",
-      "lf_normalized_sha256": "3e130dc89781901adce53aa22abc06f43c2643c50d11bbf7f9064f198aa480dc",
-      "git_blob_sha256": "3e130dc89781901adce53aa22abc06f43c2643c50d11bbf7f9064f198aa480dc",
-      "git_blob_sha1": "afd08fe49b2b3265bd7a855d1472cb8ffbc9f98d",
-      "bytes": 17498,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "3e130dc89781901adce53aa22abc06f43c2643c50d11bbf7f9064f198aa480dc",
+      "workingTreeLfNormalizedSha256": "3e130dc89781901adce53aa22abc06f43c2643c50d11bbf7f9064f198aa480dc",
+      "gitBlobSha256": "3e130dc89781901adce53aa22abc06f43c2643c50d11bbf7f9064f198aa480dc",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 17047
     },
     {
       "path": "crates/app-nsh/src/contracts/mod.rs",
-      "sha256": "9a7db41c85255761c4a00686e6d68574f4a52e2e0d5c281fd454cb4e494947c5",
-      "workspace_sha256": "9a7db41c85255761c4a00686e6d68574f4a52e2e0d5c281fd454cb4e494947c5",
-      "lf_normalized_sha256": "3e9b1189ab5a65f0f30bad3225580360c06654e9e3cd9377d7250c63b4e66069",
-      "git_blob_sha256": "3e9b1189ab5a65f0f30bad3225580360c06654e9e3cd9377d7250c63b4e66069",
-      "git_blob_sha1": "1542194d075d6b750a3c08c5338b682b436ef1b9",
-      "bytes": 2908,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "3e9b1189ab5a65f0f30bad3225580360c06654e9e3cd9377d7250c63b4e66069",
+      "workingTreeLfNormalizedSha256": "3e9b1189ab5a65f0f30bad3225580360c06654e9e3cd9377d7250c63b4e66069",
+      "gitBlobSha256": "3e9b1189ab5a65f0f30bad3225580360c06654e9e3cd9377d7250c63b4e66069",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 2861
     },
     {
       "path": "crates/app-nsh/src/contracts/ports.rs",
-      "sha256": "e9fc49567cabcbff0503ccc271e52bf9acf1392266e5aad6ba4a8af76f469479",
-      "workspace_sha256": "e9fc49567cabcbff0503ccc271e52bf9acf1392266e5aad6ba4a8af76f469479",
-      "lf_normalized_sha256": "35b1caf178fe5e5d21ebc5e2e51c46d698a8aadefa34f54eee0812fb2132f2d4",
-      "git_blob_sha256": "35b1caf178fe5e5d21ebc5e2e51c46d698a8aadefa34f54eee0812fb2132f2d4",
-      "git_blob_sha1": "2dae34352da91e6d3d7962a3a0465c4b1f79f283",
-      "bytes": 35779,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "35b1caf178fe5e5d21ebc5e2e51c46d698a8aadefa34f54eee0812fb2132f2d4",
+      "workingTreeLfNormalizedSha256": "35b1caf178fe5e5d21ebc5e2e51c46d698a8aadefa34f54eee0812fb2132f2d4",
+      "gitBlobSha256": "35b1caf178fe5e5d21ebc5e2e51c46d698a8aadefa34f54eee0812fb2132f2d4",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 34789
     },
     {
       "path": "crates/app-nsh/src/contracts/viewport.rs",
-      "sha256": "25932761c8f73d973f6c8095f38cafa0b6e5ef4724439350aafe6e33ca3eb443",
-      "workspace_sha256": "25932761c8f73d973f6c8095f38cafa0b6e5ef4724439350aafe6e33ca3eb443",
-      "lf_normalized_sha256": "eda11bad34498ea18631d170c6a256900d2ac3de3aabd3719e1c6b397173b387",
-      "git_blob_sha256": "eda11bad34498ea18631d170c6a256900d2ac3de3aabd3719e1c6b397173b387",
-      "git_blob_sha1": "641fd0c3d8f19ca2aacd3bb0ce690c1a8a1e13d7",
-      "bytes": 36444,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "07e4ecd4a9ac6ca1eb4acfa5594d66fbc1aa1de9536e37ceb1c6bf92c0f709db",
+      "workingTreeLfNormalizedSha256": "07e4ecd4a9ac6ca1eb4acfa5594d66fbc1aa1de9536e37ceb1c6bf92c0f709db",
+      "gitBlobSha256": "07e4ecd4a9ac6ca1eb4acfa5594d66fbc1aa1de9536e37ceb1c6bf92c0f709db",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 37019
     },
     {
       "path": "crates/app-nsh/src/features/mod.rs",
-      "sha256": "522ffb6ccae107260605a4ca02d232fc078b42df3f9014b0a1a32370cfa7d680",
-      "workspace_sha256": "522ffb6ccae107260605a4ca02d232fc078b42df3f9014b0a1a32370cfa7d680",
-      "lf_normalized_sha256": "be71c699ac981090eeebae165921998f9fcd64367baf73999232a5e59c18a9d1",
-      "git_blob_sha256": "be71c699ac981090eeebae165921998f9fcd64367baf73999232a5e59c18a9d1",
-      "git_blob_sha1": "c7eeb0d3408e5edf4bd9560471163523a506d018",
-      "bytes": 2302,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "be71c699ac981090eeebae165921998f9fcd64367baf73999232a5e59c18a9d1",
+      "workingTreeLfNormalizedSha256": "be71c699ac981090eeebae165921998f9fcd64367baf73999232a5e59c18a9d1",
+      "gitBlobSha256": "be71c699ac981090eeebae165921998f9fcd64367baf73999232a5e59c18a9d1",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 2237
     },
     {
       "path": "crates/app-nsh/src/lib.rs",
-      "sha256": "eea69691b9fc96d53b4fad6547d8936a5ff9c80777deb0646385f2d0147bfc25",
-      "workspace_sha256": "eea69691b9fc96d53b4fad6547d8936a5ff9c80777deb0646385f2d0147bfc25",
-      "lf_normalized_sha256": "ce70717e154f70b7904ba52338a6bfb5647fb8640d0233f3a782f12b14f62e65",
-      "git_blob_sha256": "ce70717e154f70b7904ba52338a6bfb5647fb8640d0233f3a782f12b14f62e65",
-      "git_blob_sha1": "547a8eb941accbfb109a85c9ac76c713f666afee",
-      "bytes": 4203,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "ce70717e154f70b7904ba52338a6bfb5647fb8640d0233f3a782f12b14f62e65",
+      "workingTreeLfNormalizedSha256": "ce70717e154f70b7904ba52338a6bfb5647fb8640d0233f3a782f12b14f62e65",
+      "gitBlobSha256": "ce70717e154f70b7904ba52338a6bfb5647fb8640d0233f3a782f12b14f62e65",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 4100
     },
     {
       "path": "crates/app-nsh/src/main.rs",
-      "sha256": "bde32f7ab2a399cf2238663dcf2a19950abe8265ba983191862084ae37f5bf8b",
-      "workspace_sha256": "bde32f7ab2a399cf2238663dcf2a19950abe8265ba983191862084ae37f5bf8b",
-      "lf_normalized_sha256": "6beb3b3f9bf5619d8d8022f15e3d56a2a8cb3dc8050cfba6e405db459249344d",
-      "git_blob_sha256": "6beb3b3f9bf5619d8d8022f15e3d56a2a8cb3dc8050cfba6e405db459249344d",
-      "git_blob_sha1": "4a1541697e0ae496e88e050c392569d187a0e0a1",
-      "bytes": 4070,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "6beb3b3f9bf5619d8d8022f15e3d56a2a8cb3dc8050cfba6e405db459249344d",
+      "workingTreeLfNormalizedSha256": "6beb3b3f9bf5619d8d8022f15e3d56a2a8cb3dc8050cfba6e405db459249344d",
+      "gitBlobSha256": "6beb3b3f9bf5619d8d8022f15e3d56a2a8cb3dc8050cfba6e405db459249344d",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 3973
     },
     {
       "path": "crates/app-nsh/src/platform_open.rs",
-      "sha256": "f1d635281ac30235e035b494b9f8b292d8ab5ff82a58537e5a3cbd2a0350a4e6",
-      "workspace_sha256": "f1d635281ac30235e035b494b9f8b292d8ab5ff82a58537e5a3cbd2a0350a4e6",
-      "lf_normalized_sha256": "d44e62bdb272831dd1d8ee62aea0210d791feb9d326a0de4a0f0e783a318a1ca",
-      "git_blob_sha256": "d44e62bdb272831dd1d8ee62aea0210d791feb9d326a0de4a0f0e783a318a1ca",
-      "git_blob_sha1": "e71461cceee8f56751a5a5bb71ea79a79496e291",
-      "bytes": 36640,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "d44e62bdb272831dd1d8ee62aea0210d791feb9d326a0de4a0f0e783a318a1ca",
+      "workingTreeLfNormalizedSha256": "d44e62bdb272831dd1d8ee62aea0210d791feb9d326a0de4a0f0e783a318a1ca",
+      "gitBlobSha256": "d44e62bdb272831dd1d8ee62aea0210d791feb9d326a0de4a0f0e783a318a1ca",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 35621
     },
     {
       "path": "crates/app-nsh/src/runtime.rs",
-      "sha256": "878491e645edd23911296904e7a6f430ed28f4636d3c703a74a875546c357bf8",
-      "workspace_sha256": "878491e645edd23911296904e7a6f430ed28f4636d3c703a74a875546c357bf8",
-      "lf_normalized_sha256": "03f76d39e53d0f1c2f2387aa8164f8728ea7afe69aa24f5265462f39e5542c1f",
-      "git_blob_sha256": "03f76d39e53d0f1c2f2387aa8164f8728ea7afe69aa24f5265462f39e5542c1f",
-      "git_blob_sha1": "b1323f7b280dd7b1a08a6e9c53c677085a1c54ab",
-      "bytes": 13933,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "03f76d39e53d0f1c2f2387aa8164f8728ea7afe69aa24f5265462f39e5542c1f",
+      "workingTreeLfNormalizedSha256": "03f76d39e53d0f1c2f2387aa8164f8728ea7afe69aa24f5265462f39e5542c1f",
+      "gitBlobSha256": "03f76d39e53d0f1c2f2387aa8164f8728ea7afe69aa24f5265462f39e5542c1f",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 13572
     },
     {
       "path": "crates/app-nsh/src/shell/esc_stack.rs",
-      "sha256": "30de995cf1570f42ed96f6717bc8a63636713fb3f6a7731393529c8b4c955fc6",
-      "workspace_sha256": "30de995cf1570f42ed96f6717bc8a63636713fb3f6a7731393529c8b4c955fc6",
-      "lf_normalized_sha256": "ee16b709fb459aaa484e7019dd1ca49f6bdbded82d5051c371bf4ca5e964e6f4",
-      "git_blob_sha256": "ee16b709fb459aaa484e7019dd1ca49f6bdbded82d5051c371bf4ca5e964e6f4",
-      "git_blob_sha1": "7b56c8cf259a2e8be6af465ed16e3e97fcc7276e",
-      "bytes": 13228,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "ee16b709fb459aaa484e7019dd1ca49f6bdbded82d5051c371bf4ca5e964e6f4",
+      "workingTreeLfNormalizedSha256": "ee16b709fb459aaa484e7019dd1ca49f6bdbded82d5051c371bf4ca5e964e6f4",
+      "gitBlobSha256": "ee16b709fb459aaa484e7019dd1ca49f6bdbded82d5051c371bf4ca5e964e6f4",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 12863
     },
     {
       "path": "crates/app-nsh/src/shell/layout.rs",
-      "sha256": "262a481d6c4b977687e4ff408af2d6412ac54492f6a92db526d3f6078ac0f64a",
-      "workspace_sha256": "262a481d6c4b977687e4ff408af2d6412ac54492f6a92db526d3f6078ac0f64a",
-      "lf_normalized_sha256": "d6944a0d8f64df04dea83adfe1c505ee878a058703459f936987ff6708d49bd6",
-      "git_blob_sha256": "d6944a0d8f64df04dea83adfe1c505ee878a058703459f936987ff6708d49bd6",
-      "git_blob_sha1": "61190d2eeff2f671bf04b8e9b8dfab3bcebd5f1a",
-      "bytes": 34041,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "d6944a0d8f64df04dea83adfe1c505ee878a058703459f936987ff6708d49bd6",
+      "workingTreeLfNormalizedSha256": "d6944a0d8f64df04dea83adfe1c505ee878a058703459f936987ff6708d49bd6",
+      "gitBlobSha256": "d6944a0d8f64df04dea83adfe1c505ee878a058703459f936987ff6708d49bd6",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 33261
     },
     {
       "path": "crates/app-nsh/src/shell/mod.rs",
-      "sha256": "a6147bd3af928b0819ce828a5b3a6a7813caadfff96c3d1ce0ea96143d52d77c",
-      "workspace_sha256": "a6147bd3af928b0819ce828a5b3a6a7813caadfff96c3d1ce0ea96143d52d77c",
-      "lf_normalized_sha256": "65902f962c3516af984e9f62b93fd20c61cd6507497821bb031e6f21016bb33b",
-      "git_blob_sha256": "65902f962c3516af984e9f62b93fd20c61cd6507497821bb031e6f21016bb33b",
-      "git_blob_sha1": "24b8a1da0fb4ea21c1aea0d96c2e84f1c28d6e83",
-      "bytes": 38739,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "65902f962c3516af984e9f62b93fd20c61cd6507497821bb031e6f21016bb33b",
+      "workingTreeLfNormalizedSha256": "65902f962c3516af984e9f62b93fd20c61cd6507497821bb031e6f21016bb33b",
+      "gitBlobSha256": "65902f962c3516af984e9f62b93fd20c61cd6507497821bb031e6f21016bb33b",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 37785
     },
     {
       "path": "crates/app-nsh/src/shell/overlays.rs",
-      "sha256": "e90a8cc0ad75293c77e2393e63d276f11d2ce691bf0837b935247b4aa585468f",
-      "workspace_sha256": "e90a8cc0ad75293c77e2393e63d276f11d2ce691bf0837b935247b4aa585468f",
-      "lf_normalized_sha256": "f1b67b340dbf13b539f966435ba5aa5c4f009cf8594523e97e744edb586195d3",
-      "git_blob_sha256": "f1b67b340dbf13b539f966435ba5aa5c4f009cf8594523e97e744edb586195d3",
-      "git_blob_sha1": "6d846d58150bdf77bda5ee75a7c847e3dd1fe4ee",
-      "bytes": 9121,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "f1b67b340dbf13b539f966435ba5aa5c4f009cf8594523e97e744edb586195d3",
+      "workingTreeLfNormalizedSha256": "f1b67b340dbf13b539f966435ba5aa5c4f009cf8594523e97e744edb586195d3",
+      "gitBlobSha256": "f1b67b340dbf13b539f966435ba5aa5c4f009cf8594523e97e744edb586195d3",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 8892
     },
     {
       "path": "crates/app-nsh/src/shell/session_tabs.rs",
-      "sha256": "972db6c11d9ee9db77db72e634af4295525ed80b6cb979713336dcccec54ba23",
-      "workspace_sha256": "972db6c11d9ee9db77db72e634af4295525ed80b6cb979713336dcccec54ba23",
-      "lf_normalized_sha256": "e3ea9d76dfb0e90f1b830f31df3a06b5130b588f8eba677be4e1fde79f4f3e46",
-      "git_blob_sha256": "e3ea9d76dfb0e90f1b830f31df3a06b5130b588f8eba677be4e1fde79f4f3e46",
-      "git_blob_sha1": "fa202c6f3783075bd53c2abd91abb31b4f4e4925",
-      "bytes": 10807,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "e3ea9d76dfb0e90f1b830f31df3a06b5130b588f8eba677be4e1fde79f4f3e46",
+      "workingTreeLfNormalizedSha256": "e3ea9d76dfb0e90f1b830f31df3a06b5130b588f8eba677be4e1fde79f4f3e46",
+      "gitBlobSha256": "e3ea9d76dfb0e90f1b830f31df3a06b5130b588f8eba677be4e1fde79f4f3e46",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 10525
     },
     {
       "path": "crates/app-nsh/src/shell/shortcuts.rs",
-      "sha256": "53788c6cd30f68b4846f45e7fd54e7b45b584767dcb44f2fae3cd026335cfdcc",
-      "workspace_sha256": "53788c6cd30f68b4846f45e7fd54e7b45b584767dcb44f2fae3cd026335cfdcc",
-      "lf_normalized_sha256": "4d524b57399a55f35d4a82bde1177c0dd01d78d44a34c6dbf88fb0fccc02082b",
-      "git_blob_sha256": "4d524b57399a55f35d4a82bde1177c0dd01d78d44a34c6dbf88fb0fccc02082b",
-      "git_blob_sha1": "1f59bd8f29620f611ad6a29d5971a15ffab3c87c",
-      "bytes": 16439,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "4d524b57399a55f35d4a82bde1177c0dd01d78d44a34c6dbf88fb0fccc02082b",
+      "workingTreeLfNormalizedSha256": "4d524b57399a55f35d4a82bde1177c0dd01d78d44a34c6dbf88fb0fccc02082b",
+      "gitBlobSha256": "4d524b57399a55f35d4a82bde1177c0dd01d78d44a34c6dbf88fb0fccc02082b",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 15920
     },
     {
       "path": "crates/app-nsh/src/shell/splitter.rs",
-      "sha256": "1822dcaffed62434d0afcc505d6cf927e8987ed3dddcba6d7f0c5d7a9ea0d9be",
-      "workspace_sha256": "1822dcaffed62434d0afcc505d6cf927e8987ed3dddcba6d7f0c5d7a9ea0d9be",
-      "lf_normalized_sha256": "7e82d324305b479d12acd391f7ee41d25974cc62ebb7c7a8d0954d0b36741ecb",
-      "git_blob_sha256": "7e82d324305b479d12acd391f7ee41d25974cc62ebb7c7a8d0954d0b36741ecb",
-      "git_blob_sha1": "4eb1dede6633e0372110868db2585d4a76654850",
-      "bytes": 10329,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "7e82d324305b479d12acd391f7ee41d25974cc62ebb7c7a8d0954d0b36741ecb",
+      "workingTreeLfNormalizedSha256": "7e82d324305b479d12acd391f7ee41d25974cc62ebb7c7a8d0954d0b36741ecb",
+      "gitBlobSha256": "7e82d324305b479d12acd391f7ee41d25974cc62ebb7c7a8d0954d0b36741ecb",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 10066
     },
     {
       "path": "crates/app-nsh/src/shell/topbar.rs",
-      "sha256": "8d1dc6085f5b959c05202c9098d58fc7e9a1991348f694265b35bc6d705b6d1a",
-      "workspace_sha256": "8d1dc6085f5b959c05202c9098d58fc7e9a1991348f694265b35bc6d705b6d1a",
-      "lf_normalized_sha256": "bf5164fbda252cace07b69e0023dabe89e463c0db77223d2d4b6a7f98bfb6974",
-      "git_blob_sha256": "bf5164fbda252cace07b69e0023dabe89e463c0db77223d2d4b6a7f98bfb6974",
-      "git_blob_sha1": "dfdc774a37533238525c0b128d3dbea918b63ed5",
-      "bytes": 17478,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "bf5164fbda252cace07b69e0023dabe89e463c0db77223d2d4b6a7f98bfb6974",
+      "workingTreeLfNormalizedSha256": "bf5164fbda252cace07b69e0023dabe89e463c0db77223d2d4b6a7f98bfb6974",
+      "gitBlobSha256": "bf5164fbda252cace07b69e0023dabe89e463c0db77223d2d4b6a7f98bfb6974",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 17010
     },
     {
       "path": "crates/app-nsh/src/store/mod.rs",
-      "sha256": "d8b8d09cee3ee9debabbd34552fbddb928fe0247c695e2588f97bf4da48ba2aa",
-      "workspace_sha256": "d8b8d09cee3ee9debabbd34552fbddb928fe0247c695e2588f97bf4da48ba2aa",
-      "lf_normalized_sha256": "10e3de8043b9513d3e54beb8df6c766549e939c0acab9068ddf961e886394d76",
-      "git_blob_sha256": "10e3de8043b9513d3e54beb8df6c766549e939c0acab9068ddf961e886394d76",
-      "git_blob_sha1": "9c9f8fd4a6b81ab8d917f16662a1eedf4b57ad7d",
-      "bytes": 70415,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "11a0efc4664508a98d8645c0694b15f61472b966a3e291fffcb9776770d0209a",
+      "workingTreeLfNormalizedSha256": "11a0efc4664508a98d8645c0694b15f61472b966a3e291fffcb9776770d0209a",
+      "gitBlobSha256": "11a0efc4664508a98d8645c0694b15f61472b966a3e291fffcb9776770d0209a",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 115444
     },
     {
       "path": "crates/app-nsh/src/store/rows.rs",
-      "sha256": "399dfbbf0594dda514270fa36f637cd11897bf03dbe5622ecb6bd7093b5a04b4",
-      "workspace_sha256": "399dfbbf0594dda514270fa36f637cd11897bf03dbe5622ecb6bd7093b5a04b4",
-      "lf_normalized_sha256": "6f397ea2106797f49f7ae08194075a05c38d8c72a0b64fe3fc853059a2ce4cc6",
-      "git_blob_sha256": "6f397ea2106797f49f7ae08194075a05c38d8c72a0b64fe3fc853059a2ce4cc6",
-      "git_blob_sha1": "cd60cb8d516e5fbbb7ddb054de4d3c5d36477ff0",
-      "bytes": 13871,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "6f397ea2106797f49f7ae08194075a05c38d8c72a0b64fe3fc853059a2ce4cc6",
+      "workingTreeLfNormalizedSha256": "6f397ea2106797f49f7ae08194075a05c38d8c72a0b64fe3fc853059a2ce4cc6",
+      "gitBlobSha256": "6f397ea2106797f49f7ae08194075a05c38d8c72a0b64fe3fc853059a2ce4cc6",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 13489
     },
     {
       "path": "crates/app-nsh/src/store/selectors.rs",
-      "sha256": "675b12b89d5d9efd760baa95ae27c0e563df1331b4276869fecbfdc889fd0708",
-      "workspace_sha256": "675b12b89d5d9efd760baa95ae27c0e563df1331b4276869fecbfdc889fd0708",
-      "lf_normalized_sha256": "72e934136704cba0111888d3388de3f69abe0f87953ee7513ba31c3f6c87d36d",
-      "git_blob_sha256": "72e934136704cba0111888d3388de3f69abe0f87953ee7513ba31c3f6c87d36d",
-      "git_blob_sha1": "10a243c1f668228a639ab45ee5b1fab9fb582f12",
-      "bytes": 8052,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "72e934136704cba0111888d3388de3f69abe0f87953ee7513ba31c3f6c87d36d",
+      "workingTreeLfNormalizedSha256": "72e934136704cba0111888d3388de3f69abe0f87953ee7513ba31c3f6c87d36d",
+      "gitBlobSha256": "72e934136704cba0111888d3388de3f69abe0f87953ee7513ba31c3f6c87d36d",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 7839
     },
     {
       "path": "crates/app-nsh/src/store/signals.rs",
-      "sha256": "1a6fa9216abc31159020209188c0cfe226a5620685d91e510edd365973007fe2",
-      "workspace_sha256": "1a6fa9216abc31159020209188c0cfe226a5620685d91e510edd365973007fe2",
-      "lf_normalized_sha256": "1645e29206364bffb7a5aae29224ab381741bf6406cc459fb819a38adb52d5d5",
-      "git_blob_sha256": "1645e29206364bffb7a5aae29224ab381741bf6406cc459fb819a38adb52d5d5",
-      "git_blob_sha1": "dc0330eb60bbcc63a195a46790b8680a4c696ae1",
-      "bytes": 14963,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "1645e29206364bffb7a5aae29224ab381741bf6406cc459fb819a38adb52d5d5",
+      "workingTreeLfNormalizedSha256": "1645e29206364bffb7a5aae29224ab381741bf6406cc459fb819a38adb52d5d5",
+      "gitBlobSha256": "1645e29206364bffb7a5aae29224ab381741bf6406cc459fb819a38adb52d5d5",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 14598
     },
     {
       "path": "crates/app-nsh/src/theme/focus.rs",
-      "sha256": "91d36825d24fc317c423f7e0389624137354143dcac0c4a6235b4191d3625184",
-      "workspace_sha256": "91d36825d24fc317c423f7e0389624137354143dcac0c4a6235b4191d3625184",
-      "lf_normalized_sha256": "b60a2ddd92178b0a085caef1b356500f21dfd4917a05e47c82d9153508540a0f",
-      "git_blob_sha256": "b60a2ddd92178b0a085caef1b356500f21dfd4917a05e47c82d9153508540a0f",
-      "git_blob_sha1": "3be678e194f2440fe635229c6328c7dc66882025",
-      "bytes": 5774,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "b60a2ddd92178b0a085caef1b356500f21dfd4917a05e47c82d9153508540a0f",
+      "workingTreeLfNormalizedSha256": "b60a2ddd92178b0a085caef1b356500f21dfd4917a05e47c82d9153508540a0f",
+      "gitBlobSha256": "b60a2ddd92178b0a085caef1b356500f21dfd4917a05e47c82d9153508540a0f",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 5619
     },
     {
       "path": "crates/app-nsh/src/theme/mod.rs",
-      "sha256": "5f9cde492d7148f2ba4121513eb9112dbc4b7c11370ab553b05cd2cae35a1df7",
-      "workspace_sha256": "5f9cde492d7148f2ba4121513eb9112dbc4b7c11370ab553b05cd2cae35a1df7",
-      "lf_normalized_sha256": "12160961a40bc315174331ecb245fb6805b5b2d543809a4d593e8ad90d75450e",
-      "git_blob_sha256": "12160961a40bc315174331ecb245fb6805b5b2d543809a4d593e8ad90d75450e",
-      "git_blob_sha1": "148e5359dad38e594572ad66c64b6668d123ef1a",
-      "bytes": 4340,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "12160961a40bc315174331ecb245fb6805b5b2d543809a4d593e8ad90d75450e",
+      "workingTreeLfNormalizedSha256": "12160961a40bc315174331ecb245fb6805b5b2d543809a4d593e8ad90d75450e",
+      "gitBlobSha256": "12160961a40bc315174331ecb245fb6805b5b2d543809a4d593e8ad90d75450e",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 4277
     },
     {
       "path": "crates/app-nsh/src/theme/motion.rs",
-      "sha256": "bd3c64e9218637604198fd85e88b890bd29cbaefa03865ad722db38005956f30",
-      "workspace_sha256": "bd3c64e9218637604198fd85e88b890bd29cbaefa03865ad722db38005956f30",
-      "lf_normalized_sha256": "e7024f3195050ad94c5a1af91fc8158f145a09e48210c2132bb6ac3b7924d19b",
-      "git_blob_sha256": "e7024f3195050ad94c5a1af91fc8158f145a09e48210c2132bb6ac3b7924d19b",
-      "git_blob_sha1": "76369205e1f4eab4a3060ecf22c38b703161496e",
-      "bytes": 26702,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "e7024f3195050ad94c5a1af91fc8158f145a09e48210c2132bb6ac3b7924d19b",
+      "workingTreeLfNormalizedSha256": "e7024f3195050ad94c5a1af91fc8158f145a09e48210c2132bb6ac3b7924d19b",
+      "gitBlobSha256": "e7024f3195050ad94c5a1af91fc8158f145a09e48210c2132bb6ac3b7924d19b",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 25950
     },
     {
       "path": "crates/app-nsh/src/theme/preferences.rs",
-      "sha256": "65c6183c910f2a3a37c2374bbdd29ac1260626d65490f3151ab6b41d7194d90d",
-      "workspace_sha256": "65c6183c910f2a3a37c2374bbdd29ac1260626d65490f3151ab6b41d7194d90d",
-      "lf_normalized_sha256": "d7c61cef0af9d740c0491dca47fcd360491d918d259455cf658a617370436af3",
-      "git_blob_sha256": "d7c61cef0af9d740c0491dca47fcd360491d918d259455cf658a617370436af3",
-      "git_blob_sha1": "888c52e622290d6b3d598167bc54b05298991d7e",
-      "bytes": 100912,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "d7c61cef0af9d740c0491dca47fcd360491d918d259455cf658a617370436af3",
+      "workingTreeLfNormalizedSha256": "d7c61cef0af9d740c0491dca47fcd360491d918d259455cf658a617370436af3",
+      "gitBlobSha256": "d7c61cef0af9d740c0491dca47fcd360491d918d259455cf658a617370436af3",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 98270
     },
     {
       "path": "crates/app-nsh/src/theme/toast.rs",
-      "sha256": "cb0ded27cca75dcc666c2e9d8d79cf5535f8691fcdd5e07289dee6a7e3abbd12",
-      "workspace_sha256": "cb0ded27cca75dcc666c2e9d8d79cf5535f8691fcdd5e07289dee6a7e3abbd12",
-      "lf_normalized_sha256": "6a80fe6b14db7508c1c7a189ca3edb236f7d1aeee12874f1ae8f0395ef7b2bd7",
-      "git_blob_sha256": "6a80fe6b14db7508c1c7a189ca3edb236f7d1aeee12874f1ae8f0395ef7b2bd7",
-      "git_blob_sha1": "67f04990c4789762dc8d148120eba7a338d531a6",
-      "bytes": 15946,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "6a80fe6b14db7508c1c7a189ca3edb236f7d1aeee12874f1ae8f0395ef7b2bd7",
+      "workingTreeLfNormalizedSha256": "6a80fe6b14db7508c1c7a189ca3edb236f7d1aeee12874f1ae8f0395ef7b2bd7",
+      "gitBlobSha256": "6a80fe6b14db7508c1c7a189ca3edb236f7d1aeee12874f1ae8f0395ef7b2bd7",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 15453
     },
     {
       "path": "crates/app-nsh/src/theme/tokens.rs",
-      "sha256": "4312d07ac03edf086b5ae49221801306de3c44926fb02555c19847a8f365f866",
-      "workspace_sha256": "4312d07ac03edf086b5ae49221801306de3c44926fb02555c19847a8f365f866",
-      "lf_normalized_sha256": "6916b7c0953593880584e059dcba42aac8906960843ba78eb243707e1515143c",
-      "git_blob_sha256": "6916b7c0953593880584e059dcba42aac8906960843ba78eb243707e1515143c",
-      "git_blob_sha1": "1df644d125d6d996e1b0cef7515edd33f85f95e7",
-      "bytes": 48153,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "6916b7c0953593880584e059dcba42aac8906960843ba78eb243707e1515143c",
+      "workingTreeLfNormalizedSha256": "6916b7c0953593880584e059dcba42aac8906960843ba78eb243707e1515143c",
+      "gitBlobSha256": "6916b7c0953593880584e059dcba42aac8906960843ba78eb243707e1515143c",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 46843
     },
     {
       "path": "crates/app-nsh/src/window/mod.rs",
-      "sha256": "6721815233d90f85a5933ac3b74a40d2b9ca2412b79572d053979adc61b83ee9",
-      "workspace_sha256": "6721815233d90f85a5933ac3b74a40d2b9ca2412b79572d053979adc61b83ee9",
-      "lf_normalized_sha256": "24a89a94d0a660ca63f4ae02c8a2c684b0490aff5eab77f458ee7dfe5d4a2607",
-      "git_blob_sha256": "24a89a94d0a660ca63f4ae02c8a2c684b0490aff5eab77f458ee7dfe5d4a2607",
-      "git_blob_sha1": "7fa667194467e066ac9dc93cb9266c7e20c6fc93",
-      "bytes": 32920,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "24a89a94d0a660ca63f4ae02c8a2c684b0490aff5eab77f458ee7dfe5d4a2607",
+      "workingTreeLfNormalizedSha256": "24a89a94d0a660ca63f4ae02c8a2c684b0490aff5eab77f458ee7dfe5d4a2607",
+      "gitBlobSha256": "24a89a94d0a660ca63f4ae02c8a2c684b0490aff5eab77f458ee7dfe5d4a2607",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 31992
     },
     {
       "path": "crates/app-nsh/src/window/tray.rs",
-      "sha256": "10b059f853d891993ec1d3c6b088b5b7ed8d8f36809feb7f7c74f7ffdf07b686",
-      "workspace_sha256": "10b059f853d891993ec1d3c6b088b5b7ed8d8f36809feb7f7c74f7ffdf07b686",
-      "lf_normalized_sha256": "a332a929e3ecbdde1337fe30177368d9d17255c74a2c2b27f8914b715177f49d",
-      "git_blob_sha256": "a332a929e3ecbdde1337fe30177368d9d17255c74a2c2b27f8914b715177f49d",
-      "git_blob_sha1": "ad7b6595868a7bad561a6b77955515d51183de7a",
-      "bytes": 13600,
-      "crlf_normalized_matches_git_blob": true
+      "workingTreeRawSha256": "a332a929e3ecbdde1337fe30177368d9d17255c74a2c2b27f8914b715177f49d",
+      "workingTreeLfNormalizedSha256": "a332a929e3ecbdde1337fe30177368d9d17255c74a2c2b27f8914b715177f49d",
+      "gitBlobSha256": "a332a929e3ecbdde1337fe30177368d9d17255c74a2c2b27f8914b715177f49d",
+      "lfNormalizedMatchesGitBlob": true,
+      "bytes": 13242
     }
   ]
 }

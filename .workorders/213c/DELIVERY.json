@@ -1,0 +1,35 @@
+{
+  "ticket": "213c",
+  "title": "F-Wave2B R1 工作区右栏与 Diff 预检全量闭环（features/workspace/** + platform_open.rs）",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213c-wave2b-workspace-closure",
+  "base_sha": "7b83f4245ba6be6f30427781d04d637ed8e384c3",
+  "head_sha": "9a117ca6f7aa4677fd45d723cbe5873cae7c6d6e",
+  "merge_sha": "e18f214f3de7607bd6b9e5f3683f9cf423b17449",
+  "merged_at": "2026-12-25T22:55:45+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2ad910e40-509",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2ada062d4-518",
+  "review_rounds": 2,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 0,
+  "review_report": ".workorders/213c/REVIEW_R2.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (276 passed; 0 failed)"
+  },
+  "modified_files": [
+    "crates/app-nsh/src/features/workspace/diff_preflight.rs",
+    "crates/app-nsh/src/features/workspace/files_library.rs",
+    "crates/app-nsh/src/features/workspace/mod.rs",
+    "crates/app-nsh/src/features/workspace/review_pending.rs",
+    "crates/app-nsh/src/features/workspace/shell.rs",
+    "crates/app-nsh/src/features/workspace/tests.rs",
+    "crates/app-nsh/src/platform_open.rs"
+  ]
+}

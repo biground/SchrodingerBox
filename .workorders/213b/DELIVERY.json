@@ -1,0 +1,43 @@
+{
+  "ticket": "213b",
+  "title": "F-Wave2B R1 共享父层契约与 213/209/206 阻断项闭环",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213b-wave2b-parent-closure",
+  "base_sha": "b818ff95d60a5b9d1cc5be3dc422cbd68f3071fb",
+  "head_sha": "ef2be7c1e8f2075086e001af587a09f6382b959b",
+  "merge_sha": "7b83f4245ba6be6f30427781d04d637ed8e384c3",
+  "merged_at": "2026-12-25T22:17:46+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2ad56335c-480",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2ad6eee76-488",
+  "review_rounds": 3,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 4,
+  "review_report": ".workorders/213b/REVIEW_R3.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (266 passed; 0 failed)"
+  },
+  "modified_files": [
+    "crates/app-nsh/src/bridge/dispatch.rs",
+    "crates/app-nsh/src/bridge/reducer.rs",
+    "crates/app-nsh/src/contracts/ports.rs",
+    "crates/app-nsh/src/features/cards/approval.rs",
+    "crates/app-nsh/src/features/cards/mod.rs",
+    "crates/app-nsh/src/features/cards/tests.rs",
+    "crates/app-nsh/src/features/commands/import_modal.rs",
+    "crates/app-nsh/src/features/commands/mod.rs",
+    "crates/app-nsh/src/features/commands/palette.rs",
+    "crates/app-nsh/src/features/commands/tests.rs",
+    "crates/app-nsh/src/features/sidebar/mod.rs",
+    "crates/app-nsh/src/features/sidebar/tests.rs",
+    "crates/app-nsh/src/shell/layout.rs",
+    "crates/app-nsh/src/store/mod.rs",
+    "crates/app-nsh/src/store/signals.rs"
+  ]
+}

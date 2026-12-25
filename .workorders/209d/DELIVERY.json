@@ -1,0 +1,32 @@
+{
+  "ticket": "209d",
+  "title": "Wave 2A F-Wave2A R3 唯一遗留 P1 闭环（R3-P1-01 普通入队保留暂停状态）",
+  "branch": "wo/209d-wave2a-r3-closure",
+  "base_sha": "1afc7b479790415c34718660a87568a51ca3d530",
+  "head_sha": "191d8f2994cf1726bea708ed4e03e420ccd9afd6",
+  "merge_sha": "38fc7d967a2abb11e8d04185fbf9c75c38cd6c86",
+  "target_branch": "feat/nsh-migration",
+  "builder_thread_id": "thr-1a2ad31b1c4-464",
+  "builder_model": "agy/gemini-4-neon/high",
+  "reviewer_thread_id": "thr-1a2ad237b52-456",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "review_verdict": "approve",
+  "review_rounds": 1,
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_report": ".workorders/209d/REVIEW_R1.md",
+  "modified_files": [
+    "crates/app-nsh/src/features/composer/queue.rs",
+    "crates/app-nsh/src/features/composer/tests.rs"
+  ],
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (197 passed; 0 failed)",
+    "post_merge_test_runs": "3/3 passed (197 passed; 0 failed)",
+    "unique_crates": 321,
+    "forbidden_gpui_quickjs_crates": 0
+  },
+  "status": "human_check",
+  "merged_at": "2026-12-25T20:42:51+08:00"
+}

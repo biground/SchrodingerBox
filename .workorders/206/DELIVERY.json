@@ -1,0 +1,39 @@
+{
+  "verification": {
+    "unique_crates": 321,
+    "worktree_test_runs": "3/3 passed (116 passed; 0 failed)",
+    "rustfmt_exit": 0,
+    "post_merge_test_runs": "3/3 passed (187 passed; 0 failed)",
+    "forbidden_gpui_quickjs_crates": 0,
+    "cargo_check_warnings_app_nsh": 0
+  },
+  "merged_at": "2026-12-25T18:42:51+08:00",
+  "target_branch": "feat/nsh-migration",
+  "modified_files": [
+    "crates/app-nsh/src/features/sidebar/menus.rs",
+    "crates/app-nsh/src/features/sidebar/mod.rs",
+    "crates/app-nsh/src/features/sidebar/modals.rs",
+    "crates/app-nsh/src/features/sidebar/narrow_drawer.rs",
+    "crates/app-nsh/src/features/sidebar/needs_you.rs",
+    "crates/app-nsh/src/features/sidebar/peer_panel.rs",
+    "crates/app-nsh/src/features/sidebar/state.rs",
+    "crates/app-nsh/src/features/sidebar/tests.rs",
+    "crates/app-nsh/src/features/sidebar/tree.rs"
+  ],
+  "review_report": ".workorders/206/REVIEW_R2.md",
+  "builder_thread_id": "thr-1a2ac58c0f9-173",
+  "merge_sha": "e5a2066154c02dc74df7b69cf254d08817b2796e",
+  "ticket": "206",
+  "base_sha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+  "branch": "wo/206-feature-sidebar",
+  "head_sha": "8f489897290674ba2f47aeb14cde26e9dcab3436",
+  "reviewer_thread_id": "thr-1a2ac913c89-283",
+  "review_rounds": 2,
+  "review_p0": 0,
+  "review_p1": 0,
+  "title": "Wave 2A 侧栏全量迁入 NSH（AC-1 / Needs You / Peer / 窄窗抽屉 / 右键菜单 / 弹窗）",
+  "review_verdict": "approve_with_notes",
+  "reviewer_model": "agy/gemini-4-hydrogen/xhigh",
+  "status": "human_check",
+  "builder_model": "agy/gemini-4-neon/high"
+}

@@ -1,0 +1,37 @@
+{
+  "status": "human_check",
+  "branch": "wo/210-feature-message-extras",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "merged_at": "2026-12-25T20:48:19+08:00",
+  "ticket": "210",
+  "modified_files": [
+    "crates/app-nsh/src/features/message_extras/annotations.rs",
+    "crates/app-nsh/src/features/message_extras/lightbox.rs",
+    "crates/app-nsh/src/features/message_extras/mod.rs",
+    "crates/app-nsh/src/features/message_extras/preflight.rs",
+    "crates/app-nsh/src/features/message_extras/prompt_rail.rs",
+    "crates/app-nsh/src/features/message_extras/table_scroll.rs",
+    "crates/app-nsh/src/features/message_extras/tests.rs"
+  ],
+  "review_p1": 0,
+  "target_branch": "feat/nsh-migration",
+  "review_p0": 0,
+  "title": "Wave 2B 表格横滚、图片与表格灯箱、就地批注与 Prompt Anchor Rail 迁入 NSH",
+  "review_verdict": "approve_with_notes",
+  "builder_model": "agy/gemini-4-neon/high",
+  "reviewer_thread_id": "thr-1a2acddb703-398",
+  "builder_thread_id": "thr-1a2acccb0b8-386",
+  "base_sha": "2f8c99258f61aafaed5d3193b1d591379b57ab2a",
+  "review_rounds": 3,
+  "review_report": ".workorders/210/REVIEW_R3.md",
+  "head_sha": "257fad3af8ff6f3ff40e0f34097246a085a40d4c",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "post_merge_test_runs": "3/3 passed (252 passed; 0 failed)",
+    "worktree_test_runs": "3/3 passed (199 passed; 0 failed)",
+    "unique_crates": 321,
+    "forbidden_gpui_quickjs_crates": 0
+  },
+  "merge_sha": "ab3ca4faa9185306d1f23675568ca6d1c042f220"
+}

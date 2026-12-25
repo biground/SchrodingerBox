@@ -1,0 +1,38 @@
+{
+  "verification": {
+    "unique_crates": 321,
+    "worktree_test_runs": "3/3 passed (118 passed; 0 failed)",
+    "rustfmt_exit": 0,
+    "post_merge_test_runs": "3/3 passed (187 passed; 0 failed)",
+    "forbidden_gpui_quickjs_crates": 0,
+    "cargo_check_warnings_app_nsh": 0
+  },
+  "merged_at": "2026-12-25T18:42:51+08:00",
+  "target_branch": "feat/nsh-migration",
+  "modified_files": [
+    "crates/app-nsh/src/features/cards/approval.rs",
+    "crates/app-nsh/src/features/cards/diff.rs",
+    "crates/app-nsh/src/features/cards/humor.rs",
+    "crates/app-nsh/src/features/cards/mod.rs",
+    "crates/app-nsh/src/features/cards/plan.rs",
+    "crates/app-nsh/src/features/cards/question.rs",
+    "crates/app-nsh/src/features/cards/tests.rs",
+    "crates/app-nsh/src/features/cards/tool_group.rs"
+  ],
+  "review_report": ".workorders/209/REVIEW_R2.md",
+  "builder_thread_id": "thr-1a2ac592d8a-185",
+  "merge_sha": "2f8c99258f61aafaed5d3193b1d591379b57ab2a",
+  "ticket": "209",
+  "base_sha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+  "branch": "wo/209-feature-cards",
+  "head_sha": "95c55c60764ff6c2dad3e46a07385346e22a8275",
+  "reviewer_thread_id": "thr-1a2ac6d7bea-210",
+  "review_rounds": 2,
+  "review_p0": 0,
+  "review_p1": 0,
+  "title": "Wave 2A 交互式卡片与工具块（工具分组、思考块、审批/提问卡、计划卡、幽默加载与状态卡）迁入 NSH",
+  "review_verdict": "approve_with_notes",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "status": "human_check",
+  "builder_model": "agy/gemini-4-neon/high"
+}

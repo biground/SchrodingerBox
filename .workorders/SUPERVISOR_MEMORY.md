@@ -25,11 +25,15 @@
 - **Legacy GPUI Tickets (`001`~`149`)**: 原样保留在 `BOARD.json` 与 `.workorders/001`~`142*`，已合入 `main` 待人工验收。
 - **NSH Completed Research (`200`)**: `DECISION-MEMO.md`（GPT 6.3 Astra Ultra 74.8 KiB 六大议题定案）+ `DEEPSEEK-50FILE-AUDIT.md`（DeepSeek 28.8 KiB 50 文件审计）
 - **NSH Merged to `feat/nsh-migration` (HEAD `a96ff8887b911b8b4d9ca744979c87f78a140f1a`)**: Stage 1 全量 + F1–F8 + R2/R3 全部 7 组 P1 + 5 项 Prep + 退出/零行守卫与延迟遥测测试互斥锁收口已合入并全量通过 `--locked` 验证：`201`、`204`、`202`（8/8 Win32）、`203`（273/273 `text_view`）、`205`、`205a`（GPT 签收）、`205b`、`205c`（DeepSeek `R-205c` R3 `approve`）、`205d`（DeepSeek `R-205d` R3 纯 `approve` / 0 P0 / 0 P1 / 0 P2，合入前连续 3 轮多线程 **87/87 `--locked` 单测** + bins 检查 0 告警 + `rustfmt` 退出码 0）。
-- **NSH Cross-Machine Handoff Checkpoint (2026-12-25 11:08)**:
-  - **已推送远端 `origin`（`https://github.com/biground/SchrodingerBox.git`）两条分支**：
-    1. `feat/nsh-migration`：包含完整已验证的 Stage 1 基座（`201`~`205d` 合入代码 `@ a96ff88`，87/87 × 5 多线程 `--locked` 单测全绿，0 告警，42/42 三口径冻结散列一致）+ NSH 全量工单台账 `.workorders/`（已提交，零遗漏、无大文件、无敏感信息）；
-    2. `wo/205e-stage1-r4-closure @ 9c960e2e959ba0fbe670caffba2af4eef7eee115`：`205e` 已完成 99%（92/92 × 3 多线程 `--locked` 单测全绿、0 告警、`rustfmt=0`，7 文件白名单严格合规，DeepSeek `R-205e` R2 已核验 R2-04/05/06/Prep-E 与 P2 收口），**仅余最后 1 条小 P1**（见 `.workorders/205e/REVIEW_R2.md` §2.1 & `.workorders/HANDOFF_20261225.md`：`RemoteThreadOpened` 认领路径补检 `p.observed_tainted_remote_ids.is_empty()`、快照 drain 排除在途 pending 新线程与已消费 ID、以及 `CoreEvent::Error` 未命中槽时按 `(H,W)` 弹未决队列）。
-  - **新电脑接棒首步**：直接从 `origin/wo/205e-stage1-r4-closure` 开 worktree 派 Neon high 修完上述 1 条 P1（~30 行 + 回归断言）→ 串行 `92/92` 单测 → DeepSeek `R-205e` R3 `approve` → `--no-ff` 合入 `feat/nsh-migration` + `--verify-merge` + 重生成 42 文件散列 → GPT 6.3 Astra Ultra `F-Stage1` Round 5 `go` → 立即四路 `--worktree` 超级并发扇出 Wave 2A（`206`/`207`/`208`/`209`）！详见 `.workorders/HANDOFF_20261225.md`。
+- **NSH Wave 2B Closure Handoff Checkpoint (2026-12-25 23:47)**:
+  - **当前集成主干**：`feat/nsh-migration` 业务合并 HEAD `d71d78c0ab3566e0193cf7551d98be8b7d07c678`（紧随台账提交，工作区 100% 干净）。
+  - **已完成并合入**：Stage 1（`F-Stage1` R9 `go`）+ Wave 2A（`206`~`209` + `209b/c/d`，`F-Wave2A` R4 `go @ 38fc7d96`）+ Wave 2B（`210`~`213 @ b818ff95`）+ **`F-Wave2B` R1 全部 15 P1 / 8 P2 闭环四单**：
+    - `213b`（`7b83f424`，`R-213b` R3 `approve_with_notes` 0 P0 / 0 P1）
+    - `213e`（`66cbed5c`，`R-213e` R1 `approve_with_notes` 0 P0 / 0 P1）
+    - `213c`（`e18f214f`，`R-213c` R2 `approve_with_notes` 0 P0 / 0 P1 / 0 P2）
+    - `213d`（`d71d78c0`，`R-213d` R3 `approve_with_notes` 0 P0 / 0 P1）
+  - **合入后全量实证**：45 份修改 `.rs` `rustfmt=0`、`cargo check -p workbench-app-nsh --bins --tests --locked` 0 告警、连续 3/3 轮 **305/305** `--locked` 单测通过、0 GPUI / 0 QuickJS crate。
+  - **接棒首步**：立刻恢复 `thr-1a2ad3ed441-475`（或新派 `codex / office/cpa/gpt-6.3-astra / ultra`）执行 **`F-Wave2B` Round 2 增量终审**（`b818ff95..d71d78c0`）→ 拿到 `go` 后合入已过 `R-*` 待命的 Wave 2C 三路（`214`/`215`/`216`）并派发 `F-Wave2C`！详见 `.workorders/HANDOFF_20261225_WAVE2B_CLOSURE.md`。
 
 ## 3. 自动态势快照（由 wo.mjs 自动刷新）
 <!-- AUTO_STATUS_START -->

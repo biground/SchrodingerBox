@@ -1,0 +1,33 @@
+{
+  "ticket": "205i",
+  "title": "F-Stage1 Round 8 最终三项不变量封口（R2-03/04/06）",
+  "branch": "wo/205i-stage1-r8-closure",
+  "base_sha": "e3c1f9594f8f1ed3372be2415eaf7366075bba0b",
+  "head_sha": "d6cbebfe7e453e14e482ab9c3eec6dcb1a8045b8",
+  "merge_sha": "209552c55e367bcc871d5cdb8b0133e024a56af9",
+  "target_branch": "feat/nsh-migration",
+  "builder_thread_id": "thr-1a2ac316ebd-151",
+  "builder_model": "agy/gemini-4-neon/high",
+  "reviewer_thread_id": "thr-1a2ac4165ea-159",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "review_verdict": "approve_with_notes",
+  "review_rounds": 2,
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_report": ".workorders/205i/REVIEW_R2.md",
+  "modified_files": [
+    "crates/app-nsh/src/bridge/mod.rs",
+    "crates/app-nsh/src/bridge/reducer.rs"
+  ],
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "5/5 passed (103 passed; 0 failed)",
+    "post_merge_test_runs": "3/3 passed (103 passed; 0 failed)",
+    "unique_crates": 321,
+    "forbidden_gpui_quickjs_crates": 0,
+    "merge_tree_diff_lines": 0
+  },
+  "status": "human_check",
+  "merged_at": "2026-12-25T16:26:03+08:00"
+}

@@ -1,6 +1,6 @@
 # 派工任务书：`209` — Wave 2A 交互式卡片与工具聚合工厂全量 1:1 迁移（`features/cards/**`）
 
-- **冻结基线与分支**：切自 `feat/nsh-migration @ 06be8d5cd53e945226d34c8cfa1c41d14c0ae7c2`（独立 worktree 分支 `wo/209-feature-cards`）。
+- **冻结基线与分支**：切自 `feat/nsh-migration @ 209552c55e367bcc871d5cdb8b0133e024a56af9`（独立 worktree 分支 `wo/209-feature-cards`）。
 - **独占可写白名单**：**仅限** `crates/app-nsh/src/features/cards/**`（子模块如 `approval.rs`, `question.rs`, `diff.rs`, `plan.rs`, `tool_group.rs`, `humor.rs`, `tests.rs` 均放该目录下）。**严禁**修改 42 份冻结父文件（见 `.workorders/F-Stage1/FROZEN_BASELINE_SHA256.json`）、`features/mod.rs`、`contracts/**`、`shell/**`、`store/**`、`bridge/**`、`theme/**`、`third_party/**`、`Cargo.toml`、`Cargo.lock` 或任何其他域文件！若发现缺失共享能力，立刻停手回报主监督 `S`，绝不越界改父文件。
 - **绝对红线**：
   1. **严禁运行任何 `cargo` / `rustc` 命令**（由主监督 S 统一串行编译测试）；允许 `rustfmt --edition 2024 --check` 检查本域 `.rs` 文件与 `git status`/`git diff`/`git commit`。
@@ -40,3 +40,8 @@
 - 运行 `rustfmt --edition 2024 --check` 覆盖 `crates/app-nsh/src/features/cards/**/*.rs` 确认 `exit=0`；
 - 确认 `git status --short` 100% 落在 `crates/app-nsh/src/features/cards/**`（严禁运行 cargo）；
 - 提交干净 commit 至 `wo/209-feature-cards` 并回报精确 HEAD SHA 与改动摘要。
+
+## Stage 1 终审交接补充约束（AUDIT_REPORT_R4 §4 / R5 §3 / R7）
+- 冻结基线已更新至 eat/nsh-migration @ 209552c55e367bcc871d5cdb8b0133e024a56af9（42 文件三口径 SHA256 以 .workorders/F-Stage1/FROZEN_BASELINE_SHA256.json 为准）。
+- 所有审批、问答操作严格以 CardTargetContext 传入的卡片所属 (host_id, shared_workspace_id, thread_id) 派发，绝不猜测或读取 ctive_thread_id。
+- 审批与问答严格遵守写队列与一次性回执语义，**严禁**因恢复、重挂载或切换会话而自动重放；复用 cx.store.toast 做告警去重。

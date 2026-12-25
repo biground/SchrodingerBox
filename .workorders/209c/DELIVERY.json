@@ -1,0 +1,40 @@
+{
+  "ticket": "209c",
+  "title": "Wave 2A F-Wave2A R2 最终 3 项 P1 闭环（R2-P1-01..03 + R2-P2-01..02）",
+  "branch": "wo/209c-wave2a-f-r2-closure",
+  "base_sha": "06a958771e2d1bf6a61597623326154d29b9a8e4",
+  "head_sha": "c13c2e4f01be6d5fe79aaadc739e66ed39421cb8",
+  "merge_sha": "1afc7b479790415c34718660a87568a51ca3d530",
+  "target_branch": "feat/nsh-migration",
+  "builder_thread_id": "thr-1a2ad10e415-448",
+  "builder_model": "agy/gemini-4-neon/high",
+  "reviewer_thread_id": "thr-1a2ad237b52-456",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "review_verdict": "approve",
+  "review_rounds": 1,
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_report": ".workorders/209c/REVIEW_R1.md",
+  "modified_files": [
+    "crates/app-nsh/src/bridge/reducer.rs",
+    "crates/app-nsh/src/features/composer/dock.rs",
+    "crates/app-nsh/src/features/composer/mod.rs",
+    "crates/app-nsh/src/features/composer/preflight.rs",
+    "crates/app-nsh/src/features/composer/queue.rs",
+    "crates/app-nsh/src/features/composer/state.rs",
+    "crates/app-nsh/src/features/composer/tests.rs",
+    "crates/app-nsh/src/features/transcript/stream.rs",
+    "crates/app-nsh/src/features/transcript/tests.rs"
+  ],
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (196 passed; 0 failed)",
+    "post_merge_test_runs": "3/3 passed (196 passed; 0 failed)",
+    "unique_crates": 321,
+    "forbidden_gpui_quickjs_crates": 0,
+    "frozen_manifest": ".workorders/F-Wave2A/FROZEN_BASELINE_SHA256.json"
+  },
+  "status": "human_check",
+  "merged_at": "2026-12-25T20:26:12+08:00"
+}
