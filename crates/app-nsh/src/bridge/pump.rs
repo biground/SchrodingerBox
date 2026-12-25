@@ -90,8 +90,12 @@ impl PumpDriver {
 
     /// Applies any user target change buffered during a transient `RefCell` borrow conflict (`R2-05`).
     pub fn flush_pending_recovery_target(&mut self, ui: &UiStore) {
-        if let Some((local, remote)) = ui.take_pending_recovery_target() {
-            self.recovery.update_user_target(local, remote);
+        if let Some(target) = ui.take_pending_recovery_target() {
+            self.recovery.update_user_target(
+                target.local_thread,
+                target.target_local_seq,
+                target.remote_thread,
+            );
         }
     }
 
@@ -105,21 +109,33 @@ impl PumpDriver {
         effects: &mut Vec<EffectRequest>,
         outcome: &mut PumpStepOutcome,
     ) {
-        while let Some((new_local, new_remote)) = ui.take_pending_recovery_target() {
-            let (prev_local, prev_remote) = match &self.recovery.stage {
+        while let Some(target) = ui.take_pending_recovery_target() {
+            let (new_local, new_local_seq, new_remote) = (
+                target.local_thread,
+                target.target_local_seq,
+                target.remote_thread,
+            );
+            let (prev_local, prev_local_seq, prev_remote) = match &self.recovery.stage {
                 RecoveryStage::AwaitingActiveThreadReload {
                     target_local_thread,
+                    target_local_seq,
                     target_remote,
                     ..
-                } => (target_local_thread.clone(), target_remote.clone()),
-                _ => (None, None),
+                } => (
+                    target_local_thread.clone(),
+                    *target_local_seq,
+                    target_remote.clone(),
+                ),
+                _ => (None, None, None),
             };
-            let target_changed = prev_local != new_local || prev_remote != new_remote;
+            let target_changed = prev_local != new_local
+                || prev_local_seq != new_local_seq
+                || prev_remote != new_remote;
             let recovery_len_before = outcome.recovery_commands.len();
             let post_ack_len_before = outcome.post_ack_commands.len();
 
             self.recovery
-                .update_user_target(new_local.clone(), new_remote.clone());
+                .update_user_target(new_local.clone(), new_local_seq, new_remote.clone());
             outcome
                 .recovery_commands
                 .retain(|rcmd| self.recovery.is_command_valid(rcmd));
@@ -223,6 +239,22 @@ impl PumpDriver {
             &mut outcome.commands,
             &mut outcome.command_read_metas,
         );
+        // R2-06: if recovery is currently in `AwaitingPinnedHydration` and already scheduled to
+        // reload a converged local successor `tid` right after `PinnedThreadsHydrated`, absorb any
+        // plain `SelectThread(tid)` emitted during `InitialStateLoaded` so `tid` is loaded
+        // strictly ONCE (never once plain + once recovery across two batches!).
+        if matches!(
+            self.recovery.stage,
+            RecoveryStage::AwaitingPinnedHydration { .. }
+        ) && let Some(tid) = self.recovery.pending_local_reload_thread()
+        {
+            let _ = take_plain_local_load(
+                tid,
+                effects,
+                &mut outcome.commands,
+                &mut outcome.command_read_metas,
+            );
+        }
         sync_deferred_page_reload_and_promote(ui, &self.recovery, outcome);
     }
 
@@ -291,12 +323,15 @@ impl PumpDriver {
         }
         let prefs_snapshot = ui.preferences.get_untracked();
         let _ = ui.arm_hydration_guard(&prefs_snapshot);
-        let (active_local, active_remote) = active_reload_targets(ui);
+        let (active_local, active_local_seq, active_remote) = active_reload_targets(ui);
         let mut metrics = ui.metrics.borrow_mut();
-        Some(
-            self.recovery
-                .begin_resync(None, active_local, active_remote, &mut metrics),
-        )
+        Some(self.recovery.begin_resync(
+            None,
+            active_local,
+            active_local_seq,
+            active_remote,
+            &mut metrics,
+        ))
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -415,12 +450,13 @@ impl PumpDriver {
 
                     // 5. Start a new generation using latest user intent (`R2-05`) and discard
                     //    any stale-generation recovery commands from earlier in this batch (`F4`).
-                    let (active_local, active_remote) = active_reload_targets(ui);
+                    let (active_local, active_local_seq, active_remote) = active_reload_targets(ui);
                     let rcmd = {
                         let mut metrics = ui.metrics.borrow_mut();
                         self.recovery.begin_resync(
                             Some(missed_from_seq),
                             active_local,
+                            active_local_seq,
                             active_remote,
                             &mut metrics,
                         )
@@ -464,12 +500,14 @@ impl PumpDriver {
                                 let prefs_snapshot = ui.preferences.get_untracked();
                                 let _ = ui.arm_hydration_guard(&prefs_snapshot);
                                 reset_in_flight_reads_on_lagged(ui, &mut effects, &mut outcome);
-                                let (active_local, active_remote) = active_reload_targets(ui);
+                                let (active_local, active_local_seq, active_remote) =
+                                    active_reload_targets(ui);
                                 let rcmd = {
                                     let mut metrics = ui.metrics.borrow_mut();
                                     self.recovery.begin_resync(
                                         None,
                                         active_local,
+                                        active_local_seq,
                                         active_remote,
                                         &mut metrics,
                                     )
@@ -951,6 +989,10 @@ impl PumpDriver {
                     let frame_gen = self.recovery.current_generation();
                     match advance {
                         InBandRecoveryAdvance::InitialState => {
+                            // R2-06: consume any target convergence emitted by `reduce(InitialStateLoaded)`
+                            // (e.g., removing/revoking a paired peer whose removal frame was dropped by
+                            // `Lagged`) BEFORE `on_initial_state_loaded` builds the next recovery command!
+                            self.flush_pending_recovery_target(ui);
                             let was_awaiting_initial = matches!(
                                 self.recovery.stage,
                                 RecoveryStage::AwaitingInitialState { .. }
@@ -1217,24 +1259,30 @@ fn mark_isolated_targets_needs_reload(
 }
 
 /// Resolves the authoritative reload target prioritizing the user's latest intent (`latest_selection`,
-/// including `NewThread` empty state and remote targets) ahead of any older loaded model (`R2-05`).
+/// including `NewThread` empty state, local `target_local_seq`, and remote targets) ahead of any
+/// older loaded model (`R2-04`, `R2-05`).
 fn active_reload_targets(
     ui: &UiStore,
-) -> (Option<String>, Option<(String, String, Option<String>)>) {
+) -> (
+    Option<String>,
+    Option<i64>,
+    Option<(String, String, Option<String>)>,
+) {
     if let Some(sel) = ui.latest_selection.borrow().clone() {
         return match sel {
-            LatestSelectionTarget::NewThread { .. } => (None, None),
+            LatestSelectionTarget::NewThread { .. } => (None, None, None),
             LatestSelectionTarget::Thread {
                 host_id: Some(host_id),
                 shared_workspace_id,
                 thread_id,
                 ..
-            } => (None, Some((host_id, thread_id, shared_workspace_id))),
+            } => (None, None, Some((host_id, thread_id, shared_workspace_id))),
             LatestSelectionTarget::Thread {
                 host_id: None,
                 thread_id,
+                target_local_seq,
                 ..
-            } => (Some(thread_id), None),
+            } => (Some(thread_id), target_local_seq, None),
         };
     }
     let model = ui.model.borrow();
@@ -1245,7 +1293,7 @@ fn active_reload_targets(
             (!r.shared_workspace_id.is_empty()).then(|| r.shared_workspace_id.clone()),
         )
     });
-    (model.active_thread_id.clone(), remote)
+    (model.active_thread_id.clone(), None, remote)
 }
 
 /// Arms the post-`Lagged` / post-gap FIFO snapshot fence on Search & Page coordinators, releases
@@ -1735,7 +1783,12 @@ fn take_plain_local_load(
     let mut found = false;
     effects.retain(|eff| match eff {
         EffectRequest::DispatchCommand(cmd)
-            if matches!(&**cmd, UiCommand::SelectThread { thread_id, .. } if thread_id == target_tid) =>
+            if matches!(
+                &**cmd,
+                UiCommand::SelectThread { thread_id, .. }
+                    | UiCommand::SelectThreadAtSeq { thread_id, .. }
+                    if thread_id == target_tid
+            ) =>
         {
             found = true;
             false
@@ -1746,7 +1799,12 @@ fn take_plain_local_load(
     let mut kept_metas = Vec::with_capacity(metas.len());
     for (idx, cmd) in commands.drain(..).enumerate() {
         let meta = metas.get_mut(idx).and_then(Option::take);
-        if matches!(&cmd, UiCommand::SelectThread { thread_id, .. } if thread_id == target_tid) {
+        if matches!(
+            &cmd,
+            UiCommand::SelectThread { thread_id, .. }
+                | UiCommand::SelectThreadAtSeq { thread_id, .. }
+                if thread_id == target_tid
+        ) {
             found = true;
         } else {
             kept_cmds.push(cmd);
@@ -1964,9 +2022,9 @@ pub(crate) fn install_driver_recovery_hooks(
     {
         let drv_target = Rc::clone(driver);
         let ui_weak = Rc::downgrade(ui);
-        *ui.recovery_target_hook.borrow_mut() = Some(Rc::new(move |local, remote| {
+        *ui.recovery_target_hook.borrow_mut() = Some(Rc::new(move |local, local_seq, remote| {
             let sync_recovery = if let Ok(mut drv) = drv_target.try_borrow_mut() {
-                drv.recovery.update_user_target(local, remote);
+                drv.recovery.update_user_target(local, local_seq, remote);
                 Some(drv.recovery.clone())
             } else {
                 None

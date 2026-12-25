@@ -190,6 +190,23 @@ mod tests {
         }
     }
 
+    fn initial_snapshot_with_peers(hosts: &[&str]) -> InitialStoreSnapshot {
+        let mut snap = empty_initial_snapshot();
+        for host_id in hosts {
+            snap.paired_peers.push(PairedPeerRecord {
+                host_id: (*host_id).to_owned(),
+                display_name: (*host_id).to_owned(),
+                cert_sha256: "fp".to_owned(),
+                endpoints: Vec::new(),
+                relay_url: None,
+                paired_at_ms: 1,
+                revoked: false,
+                updated_at_ms: 1,
+            });
+        }
+        snap
+    }
+
     fn make_test_ui_store(model: WorkbenchStore) -> UiStore {
         UiStore::new(
             model,
@@ -804,7 +821,7 @@ mod tests {
         // 1. A stale snapshot for `thr-a` AFTER updating user target to `thr-b` must NOT unblock.
         driver
             .recovery
-            .update_user_target(Some("thr-b".to_owned()), None);
+            .update_user_target(Some("thr-b".to_owned()), None, None);
         let _ = driver.process_frames(
             &ui,
             vec![SubscriberFrame::Event(SequencedEvent {
@@ -3984,12 +4001,13 @@ mod tests {
                 drv_acc.borrow_mut().recovery.record_command_accepted(meta);
             }));
             let drv_tgt = Rc::clone(&driver);
-            *ui.recovery_target_hook.borrow_mut() = Some(Rc::new(move |local, remote| {
-                drv_tgt
-                    .borrow_mut()
-                    .recovery
-                    .update_user_target(local, remote);
-            }));
+            *ui.recovery_target_hook.borrow_mut() =
+                Some(Rc::new(move |local, local_seq, remote| {
+                    drv_tgt
+                        .borrow_mut()
+                        .recovery
+                        .update_user_target(local, local_seq, remote);
+                }));
 
             let lag1 = driver.borrow_mut().process_frames(
                 &ui,
@@ -4066,6 +4084,7 @@ mod tests {
                     generation: 1,
                     phase: RecoveryPhase::InitialSnapshot,
                     target: RecoveryTarget::InitialSnapshot,
+                    target_local_seq: None,
                 });
             let _ =
                 driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 5 }], 5);
@@ -4126,7 +4145,7 @@ mod tests {
                 &ui,
                 vec![SubscriberFrame::Event(SequencedEvent {
                     seq: 10,
-                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&["peer-a"])),
                 })],
                 10,
             );
@@ -5482,7 +5501,7 @@ mod tests {
                 &ui,
                 vec![SubscriberFrame::Event(SequencedEvent {
                     seq: 10,
-                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&["peer-p2"])),
                 })],
                 15,
             );
@@ -5532,7 +5551,7 @@ mod tests {
                 &ui,
                 vec![SubscriberFrame::Event(SequencedEvent {
                     seq: 20,
-                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&["peer-p2"])),
                 })],
                 25,
             );
@@ -5743,6 +5762,7 @@ mod tests {
                     generation: 1,
                     phase: RecoveryPhase::InitialSnapshot,
                     target: RecoveryTarget::InitialSnapshot,
+                    target_local_seq: None,
                 });
             let _ =
                 driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 2 }], 5);
@@ -5822,6 +5842,7 @@ mod tests {
                         generation: 1,
                         phase: RecoveryPhase::ActiveThreadReload,
                         target: RecoveryTarget::LocalThread("thr-rec".to_owned()),
+                        target_local_seq: None,
                     }),
                     read_track: None,
                     pending_create_id: None,
@@ -7451,6 +7472,7 @@ mod tests {
                 host_id: None,
                 shared_workspace_id: None,
                 thread_id: "thr-a".to_owned(),
+                target_local_seq: None,
                 generation: 1,
             });
 
@@ -7655,6 +7677,7 @@ mod tests {
                 host_id: Some("peer-bad".to_owned()),
                 shared_workspace_id: Some("sw-bad".to_owned()),
                 thread_id: "r-bad".to_owned(),
+                target_local_seq: None,
                 generation: 2,
             });
             let _ = driver.process_frames(
@@ -8588,6 +8611,7 @@ mod tests {
                 host_id: None,
                 shared_workspace_id: None,
                 thread_id: "thr-b".to_owned(),
+                target_local_seq: None,
                 generation: 7,
             };
             *ui.latest_selection.borrow_mut() = Some(original_sel.clone());
@@ -8801,6 +8825,7 @@ mod tests {
                 host_id: None,
                 shared_workspace_id: None,
                 thread_id: "thr-only".to_owned(),
+                target_local_seq: None,
                 generation: 1,
             });
             let mut driver = PumpDriver::new();
@@ -8874,6 +8899,7 @@ mod tests {
                 host_id: Some("peer-rm".to_owned()),
                 shared_workspace_id: Some("sw-rm".to_owned()),
                 thread_id: "r-1".to_owned(),
+                target_local_seq: None,
                 generation: 2,
             });
             let _ = drv_rm.process_frames(
@@ -9200,7 +9226,7 @@ mod tests {
                 &ui,
                 vec![SubscriberFrame::Event(SequencedEvent {
                     seq: 10,
-                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&["peer-b"])),
                 })],
                 5,
             );
@@ -9682,7 +9708,7 @@ mod tests {
                     &ui_pg,
                     vec![SubscriberFrame::Event(SequencedEvent {
                         seq: next_pg_seq() + 10,
-                        event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                        event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[h_pg])),
                     })],
                     3,
                 );
@@ -9923,20 +9949,30 @@ mod tests {
                 );
                 assert!(ui_pg.unresolved_expired_remote_creates.borrow().is_empty());
 
-                // P2-5: when queue is already empty (`cleared == 0`) but a non-destructive
-                // verification reminder remains in `last_submit_rejection`, acknowledging clears
-                // the reminder cleanly!
-                ui_pg.transient.borrow_mut().last_submit_rejection = Some(
-                    "远端列表已加载到候选会话，已保留待核验保护；请核对侧栏后手动确认退出核验"
-                        .to_owned(),
-                );
+                // P2-5 / R-205f R2 P2: when queue is already empty (`cleared == 0`) but a typed
+                // non-destructive verification reminder remains for `(h_pg, sw_pg)`, acknowledging
+                // clears it cleanly without substring matching (and leaves unrelated errors intact)!
+                {
+                    let mut tr = ui_pg.transient.borrow_mut();
+                    tr.last_submit_rejection = Some(
+                        "远端列表已加载到候选会话，已保留待核验保护；请核对侧栏后手动确认退出核验"
+                            .to_owned(),
+                    );
+                    tr.remote_create_verification_notice =
+                        Some((h_pg.to_owned(), sw_pg.to_owned()));
+                }
                 assert_eq!(
                     acknowledge_unresolved_remote_creates(&ui_pg, h_pg, sw_pg),
                     0
                 );
                 assert!(
-                    ui_pg.transient.borrow().last_submit_rejection.is_none(),
-                    "P2-5: acknowledge with cleared==0 must clear stale verification reminder"
+                    ui_pg.transient.borrow().last_submit_rejection.is_none()
+                        && ui_pg
+                            .transient
+                            .borrow()
+                            .remote_create_verification_notice
+                            .is_none(),
+                    "P2-5: acknowledge with cleared==0 must clear typed verification reminder"
                 );
 
                 // Subsequent Z claims cleanly on first RemoteThreadOpened!
@@ -10001,9 +10037,13 @@ mod tests {
             //      timeout -> subsequent Z (`tainted_at_creation == false`) claims on first reply!
             submit_and_expire(&ui, "e4a-v1");
             assert!(ui.finish_expired_pending_create_verification());
-            ui.in_flight_remote_opens
+            ui.model
                 .borrow_mut()
-                .insert((host.to_owned(), "rem-e4a-x".to_owned()));
+                .remote_host_states
+                .entry(host.to_owned())
+                .or_default()
+                .threads
+                .push(make_remote_summary(host, sw, "rem-e4a-x"));
             let v4a_cur = ui.model.borrow().draft_version_for(Some(&rkey));
             handle_intent(
                 &ui,
@@ -11159,6 +11199,7 @@ mod tests {
                 host_id: None,
                 shared_workspace_id: None,
                 thread_id: "thr-keep".to_owned(),
+                target_local_seq: None,
                 generation: 42,
             };
             *ui.latest_selection.borrow_mut() = Some(prev_sel.clone());
@@ -13204,6 +13245,7 @@ mod tests {
                 host_id: None,
                 shared_workspace_id: None,
                 thread_id: "thr-act".to_owned(),
+                target_local_seq: None,
                 generation: 1,
             });
             let mut driver = PumpDriver::new();
@@ -13321,6 +13363,7 @@ mod tests {
                 host_id: Some("peer-r5".to_owned()),
                 shared_workspace_id: Some("sw-r5".to_owned()),
                 thread_id: "rem-act".to_owned(),
+                target_local_seq: None,
                 generation: 1,
             });
             let mut driver = PumpDriver::new();
@@ -13336,7 +13379,7 @@ mod tests {
                 2,
                 &SequencedEvent {
                     seq: 2,
-                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&["peer-r5"])),
                 },
             );
             let s1_out = driver.process_frames(&ui, sub.drain_ready(), 5);
@@ -13388,7 +13431,7 @@ mod tests {
                 5,
                 &SequencedEvent {
                     seq: 5,
-                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&["peer-r5"])),
                 },
             );
             let s2_out = driver.process_frames(&ui, sub.drain_ready(), 15);
@@ -13482,6 +13525,7 @@ mod tests {
                 host_id: Some("peer-r5b".to_owned()),
                 shared_workspace_id: Some("sw-r5b".to_owned()),
                 thread_id: "rem-both".to_owned(),
+                target_local_seq: None,
                 generation: 1,
             });
             let mut driver = PumpDriver::new();
@@ -13496,7 +13540,9 @@ mod tests {
                 2,
                 &SequencedEvent {
                     seq: 2,
-                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[
+                        "peer-r5b",
+                    ])),
                 },
             );
             let s1 = driver.process_frames(&ui, sub.drain_ready(), 5);
@@ -13527,7 +13573,9 @@ mod tests {
                 6,
                 &SequencedEvent {
                     seq: 6,
-                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[
+                        "peer-r5b",
+                    ])),
                 },
             );
             let s2 = driver.process_frames(&ui, sub.drain_ready(), 15);
@@ -13585,6 +13633,7 @@ mod tests {
                 host_id: Some("peer-r5".to_owned()),
                 shared_workspace_id: Some("sw-r5".to_owned()),
                 thread_id: "rem-old".to_owned(),
+                target_local_seq: None,
                 generation: 1,
             });
             let mut driver = PumpDriver::new();
@@ -13597,7 +13646,7 @@ mod tests {
                 &ui,
                 vec![SubscriberFrame::Event(SequencedEvent {
                     seq: 2,
-                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&["peer-r5"])),
                 })],
                 5,
             );
@@ -13610,9 +13659,11 @@ mod tests {
                 host_id: Some("peer-r5".to_owned()),
                 shared_workspace_id: Some("sw-r5".to_owned()),
                 thread_id: "rem-new".to_owned(),
+                target_local_seq: None,
                 generation: 2,
             });
             driver.recovery.update_user_target(
+                None,
                 None,
                 Some((
                     "peer-r5".to_owned(),
@@ -13670,6 +13721,7 @@ mod tests {
                 host_id: None,
                 shared_workspace_id: None,
                 thread_id: "thr-idle-block".to_owned(),
+                target_local_seq: None,
                 generation: 1,
             });
             let mut drv_loc = PumpDriver::new();
@@ -13737,6 +13789,7 @@ mod tests {
                 host_id: Some("peer-aba".to_owned()),
                 shared_workspace_id: Some("sw-aba".to_owned()),
                 thread_id: "rem-a".to_owned(),
+                target_local_seq: None,
                 generation: 1,
             });
             let driver = Rc::new(RefCell::new(PumpDriver::new()));
@@ -13752,7 +13805,9 @@ mod tests {
                 &ui,
                 vec![SubscriberFrame::Event(SequencedEvent {
                     seq: 2,
-                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[
+                        "peer-aba",
+                    ])),
                 })],
                 1,
             );
@@ -13878,6 +13933,7 @@ mod tests {
                 host_id: None,
                 shared_workspace_id: None,
                 thread_id: "thr-loc-a".to_owned(),
+                target_local_seq: None,
                 generation: 1,
             });
             let drv_l = Rc::new(RefCell::new(PumpDriver::new()));
@@ -14065,6 +14121,7 @@ mod tests {
                             host_id: Some("peer-h".to_owned()),
                             shared_workspace_id: Some("sw-h".to_owned()),
                             thread_id: "rem-t".to_owned(),
+                            target_local_seq: None,
                             generation: 1,
                         }
                     } else {
@@ -14072,6 +14129,7 @@ mod tests {
                             host_id: None,
                             shared_workspace_id: None,
                             thread_id: "thr-a".to_owned(),
+                            target_local_seq: None,
                             generation: 1,
                         }
                     });
@@ -14082,14 +14140,15 @@ mod tests {
                     {
                         let drv_t = Rc::clone(&driver);
                         let ui_w = Rc::downgrade(&ui);
-                        *ui.recovery_target_hook.borrow_mut() = Some(Rc::new(move |loc, rem| {
-                            if let Ok(mut drv) = drv_t.try_borrow_mut() {
-                                drv.recovery.update_user_target(loc, rem);
-                                if let Some(u) = ui_w.upgrade() {
-                                    *u.pending_recovery_target.borrow_mut() = None;
+                        *ui.recovery_target_hook.borrow_mut() =
+                            Some(Rc::new(move |loc, loc_seq, rem| {
+                                if let Ok(mut drv) = drv_t.try_borrow_mut() {
+                                    drv.recovery.update_user_target(loc, loc_seq, rem);
+                                    if let Some(u) = ui_w.upgrade() {
+                                        *u.pending_recovery_target.borrow_mut() = None;
+                                    }
                                 }
-                            }
-                        }));
+                            }));
                     }
                     {
                         let drv_acc = Rc::clone(&driver);
@@ -14312,6 +14371,7 @@ mod tests {
                 host_id: None,
                 shared_workspace_id: None,
                 thread_id: "thr-same".to_owned(),
+                target_local_seq: None,
                 generation: 1,
             });
             let mut drv_dup = PumpDriver::new();
@@ -14354,7 +14414,7 @@ mod tests {
             ui_dup.model.borrow_mut().threads[0].transcript_loaded = true;
             // Verify BOTH the intra-batch `consume_pending_recovery_target_in_batch` path AND
             // a subsequent `process_frames` tick against duplicate same-target notification.
-            ui_dup.notify_recovery_target(Some("thr-same".to_owned()), None);
+            ui_dup.notify_recovery_target(Some("thr-same".to_owned()), None, None);
             let mut dup_effects = Vec::new();
             let mut dup_batch_out = PumpStepOutcome::default();
             drv_dup.consume_pending_recovery_target_in_batch(
@@ -14377,7 +14437,7 @@ mod tests {
                 dup_batch_out.recovery_commands.is_empty(),
                 "duplicate same-target intra-batch notification must NOT emit duplicate recovery SelectThread"
             );
-            ui_dup.notify_recovery_target(Some("thr-same".to_owned()), None);
+            ui_dup.notify_recovery_target(Some("thr-same".to_owned()), None, None);
             let dup_out = drv_dup.process_frames(&ui_dup, vec![], 2);
             assert!(
                 matches!(
@@ -14834,5 +14894,1436 @@ mod tests {
             presented_at: Instant::now(),
         }));
         assert!(tracker.is_presented(&k));
+    }
+
+    #[test]
+    fn r4_r2_03_known_open_origin_and_typed_verification_notice() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+
+        let mk_remote_payload =
+            |host: &str, sw: &str, key: &str, text: &str, ver: u64| SendDraftPayload {
+                workspace_id: String::new(),
+                thread_id: None,
+                remote_host_id: Some(host.to_owned()),
+                remote_shared_workspace_id: Some(sw.to_owned()),
+                content: text.to_owned(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                references: Vec::new(),
+                annotations: Vec::new(),
+                images: Vec::new(),
+                files: Vec::new(),
+                request_next_prompts: false,
+                draft_key: key.to_owned(),
+                draft_version: ver,
+                submit_source: DraftSubmitSource::Direct,
+            };
+
+        // 1. R6 §2.1 exact counterexample across ALL 3 known-open origins:
+        //    origin_kind 0 = click (`UiIntent::SelectThread`)
+        //    origin_kind 1 = session tab switch (`UiIntent::SwitchSessionTab`)
+        //    origin_kind 2 = recovery open (`dispatch_recovery_command`)
+        for origin_kind in 0..3u8 {
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui = make_test_ui_store(make_active_thread_store("thr-r6-base"));
+            let creates = Rc::new(Cell::new(0usize));
+            let c_cnt = Rc::clone(&creates);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                if matches!(cmd, UiCommand::CreateRemoteThread { .. }) {
+                    c_cnt.set(c_cnt.get() + 1);
+                }
+                Ok(SendDisposition::Queued)
+            }));
+            let mut drv = PumpDriver::new();
+            let mut seq = 0u64;
+            let mut next_seq = || {
+                seq += 1;
+                seq
+            };
+            let host = "peer-r6-03";
+            let sw = "sw-r6-03";
+            let rkey = WorkbenchStore::remote_new_thread_draft_key(host, sw);
+
+            // Seed page 0 (U is NOT in page 0 preexisting).
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteHostThreadsLoaded(
+                        workbench_core::peer::RemoteHostThreadsPage {
+                            host_id: host.to_owned(),
+                            shared_workspace_id: Some(sw.to_owned()),
+                            search: String::new(),
+                            threads: vec![make_remote_summary(host, sw, "rem-p0-old")],
+                            next_cursor: Some("p2".to_owned()),
+                            has_more: true,
+                            is_append: false,
+                            shared_workspaces: None,
+                        },
+                    ),
+                })],
+                1,
+            );
+
+            // Submit X (v1) -> accepted -> Lagged recovery finishes without X -> ExpiredAwaitingVerification -> finish X.
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            let v1_0 = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v1_0),
+                    mutation: DraftMutation::SetText("r6-x-v1".to_owned()),
+                },
+            );
+            let v1 = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "r6-x-v1", v1)),
+            );
+            assert_eq!(creates.get(), 1);
+            std::thread::sleep(Duration::from_millis(2));
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Lagged {
+                    missed_from_seq: next_seq(),
+                }],
+                2,
+            );
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
+                })],
+                3,
+            );
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_expired_awaiting_verification())
+            );
+            assert!(ui.finish_expired_pending_create_verification());
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
+            );
+
+            // Page 2 loads older thread U (not in X's page 0 preexisting set).
+            let u_id = format!("rem-p2-u-{origin_kind}");
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteHostThreadsLoaded(
+                        workbench_core::peer::RemoteHostThreadsPage {
+                            host_id: host.to_owned(),
+                            shared_workspace_id: Some(sw.to_owned()),
+                            search: String::new(),
+                            threads: vec![make_remote_summary(host, sw, &u_id)],
+                            next_cursor: None,
+                            has_more: false,
+                            is_append: true,
+                            shared_workspaces: None,
+                        },
+                    ),
+                })],
+                4,
+            );
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
+            );
+            // Typed verification reminder must be recorded for `(host, sw)`.
+            assert_eq!(
+                ui.transient.borrow().remote_create_verification_notice,
+                Some((host.to_owned(), sw.to_owned()))
+            );
+
+            // Trigger known open of U via click / tab switch / recovery dispatch.
+            match origin_kind {
+                0 => handle_intent(
+                    &ui,
+                    UiIntent::SelectThread {
+                        host_id: Some(host.to_owned()),
+                        shared_workspace_id: Some(sw.to_owned()),
+                        thread_id: u_id.clone(),
+                        target_seq: None,
+                    },
+                ),
+                1 => {
+                    let tab_key = format!("remote:{host}:{u_id}");
+                    assert!(ui.open_and_activate_session_tab(tab_key.clone()));
+                    handle_intent(&ui, UiIntent::SwitchSessionTab { key: tab_key });
+                }
+                _ => {
+                    let rcmd = RecoveryCommand {
+                        generation: 1,
+                        target: RecoveryTarget::RemoteThread {
+                            host_id: host.to_owned(),
+                            thread_id: u_id.clone(),
+                        },
+                        command: UiCommand::OpenRemoteThread {
+                            host_id: host.to_owned(),
+                            thread_id: u_id.clone(),
+                            shared_workspace_id: Some(sw.to_owned()),
+                            tail_limit: 50,
+                            stream_queue_capacity: None,
+                        },
+                    };
+                    assert!(dispatch_recovery_command(&ui, rcmd).is_ok());
+                }
+            }
+            assert!(
+                ui.in_flight_remote_opens
+                    .borrow()
+                    .contains(&(host.to_owned(), u_id.clone())),
+                "origin={origin_kind}: known open must register in_flight_remote_opens"
+            );
+
+            // BEFORE U's RemoteThreadOpened arrives, user switches back to NewThread(H, W)!
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            let sel_before_u = ui.latest_selection.borrow().clone();
+
+            // Deliver RemoteThreadOpened(U) while selection is already NewThread!
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, &u_id),
+                        snapshot: make_remote_snapshot(&u_id, "m-u-reply"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 600 + u64::from(origin_kind),
+                    },
+                })],
+                5,
+            );
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1),
+                "R6 §2.1 (origin={origin_kind}): switched-away known open of U MUST NOT pop unresolved X!"
+            );
+            assert!(!ui.is_reconciled_expired_remote_id(host, sw, &u_id));
+            assert_eq!(*ui.latest_selection.borrow(), sel_before_u);
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+
+            // Edit v2 (dirty, no DraftSaved yet) and submit Y -> MUST be tainted_at_creation == true!
+            let v2_0 = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v2_0),
+                    mutation: DraftMutation::SetText("r6-y-v2-protected".to_owned()),
+                },
+            );
+            let v2 = ui.model.borrow().draft_version_for(Some(&rkey));
+            ui.mark_draft_dirty(rkey.clone(), v2);
+            ui.confirmed_draft_versions.borrow_mut().remove(&rkey);
+            let sel_y = ui.latest_selection.borrow().clone();
+
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "r6-y-v2-protected", v2)),
+            );
+            assert_eq!(creates.get(), 2);
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted() && p.tainted_at_creation),
+                "origin={origin_kind}: Y must be tainted_at_creation == true"
+            );
+
+            // Late X arrives FIRST -> MUST NOT claim Y, clear v2, write DraftSaved, or hijack view!
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-r6-late-x"),
+                        snapshot: make_remote_snapshot("rem-r6-late-x", "m-late-x"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 610 + u64::from(origin_kind),
+                    },
+                })],
+                6,
+            );
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "r6-y-v2-protected"
+            );
+            assert_eq!(ui.dirty_draft_owners.borrow().get(&rkey).copied(), Some(v2));
+            assert!(ui.confirmed_draft_versions.borrow().get(&rkey).is_none());
+            assert_eq!(*ui.latest_selection.borrow(), sel_y);
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+
+            // Y fails -> clears Y slot while v2 text, dirty marker, no false DraftSaved, and view stay intact!
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::Error {
+                        operation: format!("CreateRemoteThread({host}/{sw})"),
+                        message: "Y failed".to_owned(),
+                    },
+                })],
+                7,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "r6-y-v2-protected"
+            );
+            assert_eq!(ui.dirty_draft_owners.borrow().get(&rkey).copied(), Some(v2));
+            assert!(ui.confirmed_draft_versions.borrow().get(&rkey).is_none());
+            assert_eq!(*ui.latest_selection.borrow(), sel_y);
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+
+            // Explicit acknowledge clears protection -> Z claims cleanly on first RemoteThreadOpened!
+            assert_eq!(acknowledge_unresolved_remote_creates(&ui, host, sw), 1);
+            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
+            let vz_0 = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(vz_0),
+                    mutation: DraftMutation::SetText("r6-z-clean".to_owned()),
+                },
+            );
+            let vz = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "r6-z-clean", vz)),
+            );
+            assert_eq!(creates.get(), 3);
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-r6-z-ok"),
+                        snapshot: make_remote_snapshot("rem-r6-z-ok", "m-z"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 620 + u64::from(origin_kind),
+                    },
+                })],
+                8,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .map(|v| v.summary.thread_id.as_str()),
+                Some("rem-r6-z-ok")
+            );
+        }
+
+        // 2. Typed `remote_create_verification_notice` negative guards (R-205f R2 P2):
+        //    - unrelated `(other_host, other_sw)` ack MUST NOT clear `(h, sw)` notice;
+        //    - unrelated plain submission error (`notice == None`) MUST NOT be cleared by empty ack.
+        {
+            let ui_n = make_test_ui_store(make_active_thread_store("thr-notice"));
+            {
+                let mut tr = ui_n.transient.borrow_mut();
+                tr.last_submit_rejection = Some("reminder".to_owned());
+                tr.remote_create_verification_notice = Some(("h-a".to_owned(), "sw-a".to_owned()));
+            }
+            assert_eq!(
+                acknowledge_unresolved_remote_creates(&ui_n, "h-other", "sw-other"),
+                0
+            );
+            assert_eq!(
+                ui_n.transient.borrow().last_submit_rejection.as_deref(),
+                Some("reminder")
+            );
+            assert_eq!(
+                acknowledge_unresolved_remote_creates(&ui_n, "h-a", "sw-a"),
+                0
+            );
+            assert!(ui_n.transient.borrow().last_submit_rejection.is_none());
+            assert!(
+                ui_n.transient
+                    .borrow()
+                    .remote_create_verification_notice
+                    .is_none()
+            );
+
+            ui_n.transient.borrow_mut().last_submit_rejection =
+                Some("普通提交校验错误，非核验提醒".to_owned());
+            assert_eq!(
+                acknowledge_unresolved_remote_creates(&ui_n, "h-a", "sw-a"),
+                0
+            );
+            assert_eq!(
+                ui_n.transient.borrow().last_submit_rejection.as_deref(),
+                Some("普通提交校验错误，非核验提醒")
+            );
+        }
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn r4_r2_04_same_thread_target_seq_window_switch_and_monotonic_guard() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+
+        let mk_seq_items = |range: std::ops::RangeInclusive<i64>, prefix: &str| {
+            range
+                .map(|s| SequencedTranscriptItem {
+                    item_seq: s,
+                    item: TranscriptItem::assistant(
+                        format!("{prefix}-{s}"),
+                        format!("{prefix} {s}"),
+                        "刚刚",
+                        false,
+                    ),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // 1. R6 §2.2 exact counterexample in BOTH separate-batch and same-batch delivery orders:
+        //    Thread T has 1..=300; current window is 42..=89 (search hit 50).
+        //    Recovery accepts SelectThread(T) (will return tail 261..=300), user clicks search hit
+        //    SelectThreadAtSeq(T, 50) (will return 42..=89), then requests Older(T, 42, 10).
+        for same_batch in [false, true] {
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let mut store = make_active_thread_store("thr-r6-04");
+            store.threads[0].transcript = (42..=89)
+                .map(|s| {
+                    TranscriptItem::assistant(format!("hit-{s}"), format!("hit {s}"), "刚刚", false)
+                })
+                .collect();
+            for s in 42..=89i64 {
+                store.active_thread_item_seqs.insert(format!("hit-{s}"), s);
+            }
+            store.threads[0].earliest_loaded_seq = Some(42);
+            store.threads[0].latest_loaded_seq = Some(89);
+            store.threads[0].total_transcript_items = 300;
+            store.threads[0].has_older_history = true;
+            store.threads[0].has_newer_history = true;
+            store.threads[0].transcript_loaded = true;
+
+            let ui = Rc::new(make_test_ui_store(store));
+            let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let s_c = Rc::clone(&sent);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                s_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }));
+            let driver = Rc::new(RefCell::new(PumpDriver::new()));
+            super::pump::install_driver_recovery_hooks(&driver, &ui, None);
+
+            // Lagged -> InitialStateLoaded -> recovery SelectThread(T) accepted.
+            let lag_out = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+                0,
+            );
+            assert!(dispatch_recovery_command(&ui, lag_out.post_ack_commands[0].clone()).is_ok());
+
+            let mut snap = empty_initial_snapshot();
+            snap.threads_page
+                .threads
+                .push(make_active_thread_store("thr-r6-04").threads.remove(0));
+            let init_out = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::InitialStateLoaded(snap),
+                })],
+                1,
+            );
+            assert_eq!(init_out.recovery_commands.len(), 1);
+            assert!(matches!(
+                &init_out.recovery_commands[0].command,
+                UiCommand::SelectThread { thread_id, .. } if thread_id == "thr-r6-04"
+            ));
+            assert!(dispatch_recovery_command(&ui, init_out.recovery_commands[0].clone()).is_ok());
+            sent.borrow_mut().clear();
+
+            // User clicks search hit 50 again (`SelectThreadAtSeq(T, 50)`) then requests `Older(42, 10)`!
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: None,
+                    shared_workspace_id: None,
+                    thread_id: "thr-r6-04".to_owned(),
+                    target_seq: Some(50),
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-r6-04".to_owned(),
+                    before_seq: 42,
+                    limit: 10,
+                },
+            );
+            assert!(sent.borrow().iter().any(|c| matches!(
+                c,
+                UiCommand::SelectThreadAtSeq {
+                    thread_id,
+                    target_seq: 50,
+                    ..
+                } if thread_id == "thr-r6-04"
+            )));
+            assert!(
+                !sent
+                    .borrow()
+                    .iter()
+                    .any(|c| matches!(c, UiCommand::LoadOlderTranscriptPage { .. })),
+                "Older(42, 10) must stay deferred while T's window reload is pending"
+            );
+
+            let tail_ev = CoreEvent::ThreadSelected {
+                thread: make_active_thread_store("thr-r6-04").threads.remove(0),
+                tail_page: TranscriptPage {
+                    thread_id: "thr-r6-04".to_owned(),
+                    items: mk_seq_items(261..=300, "tail"),
+                    total_items: 300,
+                    earliest_seq: Some(261),
+                    latest_seq: Some(300),
+                    has_more: true,
+                    has_newer: false,
+                    payload_blobs: Vec::new(),
+                },
+                draft: None,
+                usage: None,
+            };
+            let hit_ev = CoreEvent::ThreadSelected {
+                thread: make_active_thread_store("thr-r6-04").threads.remove(0),
+                tail_page: TranscriptPage {
+                    thread_id: "thr-r6-04".to_owned(),
+                    items: mk_seq_items(42..=89, "hit"),
+                    total_items: 300,
+                    earliest_seq: Some(42),
+                    latest_seq: Some(89),
+                    has_more: true,
+                    has_newer: true,
+                    payload_blobs: Vec::new(),
+                },
+                draft: None,
+                usage: None,
+            };
+
+            let mut dispatched_extra_confirm = false;
+            let final_sel_out = if same_batch {
+                let out = driver.borrow_mut().process_frames(
+                    &ui,
+                    vec![
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 3,
+                            event: tail_ev,
+                        }),
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 4,
+                            event: hit_ev,
+                        }),
+                    ],
+                    2,
+                );
+                assert!(
+                    out.recovery_commands.is_empty(),
+                    "same-batch completion must prune redundant confirmation refetch"
+                );
+                out
+            } else {
+                // Batch 1: old tail 261..=300 arrives first -> MUST drop as stale, stay recovering,
+                // and emit ZERO Older(before=261) commands!
+                let out1 = driver.borrow_mut().process_frames(
+                    &ui,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: 3,
+                        event: tail_ev,
+                    })],
+                    2,
+                );
+                assert!(
+                    matches!(
+                        driver.borrow().recovery.stage,
+                        RecoveryStage::AwaitingActiveThreadReload {
+                            target_local_thread: Some(ref tid),
+                            target_local_seq: Some(50),
+                            ..
+                        } if tid == "thr-r6-04"
+                    ),
+                    "R6 §2.2: old tail 261..=300 must NOT prematurely complete SelectThreadAtSeq(50)"
+                );
+                assert!(
+                    out1.commands.is_empty(),
+                    "R6 §2.2: old tail 261..=300 must NEVER promote Older(before=261)!"
+                );
+                for rcmd in &out1.recovery_commands {
+                    assert!(
+                        matches!(
+                            &rcmd.command,
+                            UiCommand::SelectThreadAtSeq {
+                                thread_id,
+                                target_seq: 50,
+                                ..
+                            } if thread_id == "thr-r6-04"
+                        ),
+                        "any confirmation refetch must preserve target_seq=50"
+                    );
+                    if driver.borrow().recovery.is_command_valid(rcmd) {
+                        assert!(dispatch_recovery_command(&ui, rcmd.clone()).is_ok());
+                        dispatched_extra_confirm = true;
+                    }
+                }
+                // Batch 2: targeted window 42..=89 arrives -> finishes to Idle & promotes Older(42)!
+                driver.borrow_mut().process_frames(
+                    &ui,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: 4,
+                        event: hit_ev,
+                    })],
+                    3,
+                )
+            };
+
+            assert_eq!(driver.borrow().recovery.stage, RecoveryStage::Idle);
+            assert_eq!(final_sel_out.commands.len(), 1);
+            let page_meta = final_sel_out.command_read_metas[0]
+                .clone()
+                .expect("tracked page meta");
+            assert!(
+                super::dispatch::dispatch_tracked_read_command(
+                    &ui,
+                    final_sel_out.commands[0].clone(),
+                    page_meta,
+                )
+                .is_ok()
+            );
+
+            // Assert strictly ONE `LoadOlderTranscriptPage` sent with `before_seq == 42` (ZERO `261`)!
+            let older_cmds: Vec<(i64, usize)> = sent
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    UiCommand::LoadOlderTranscriptPage {
+                        thread_id,
+                        before_seq,
+                        limit,
+                    } if thread_id == "thr-r6-04" => Some((*before_seq, *limit)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                older_cmds,
+                vec![(42, 10)],
+                "R6 §2.2 (same_batch={same_batch}): must send strictly ONE Older(before=42, limit=10), never before=261"
+            );
+
+            // Deliver 32..=41 (plus any extra confirmation reply arriving afterwards in Idle!).
+            let _ = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 5,
+                    event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                        thread_id: "thr-r6-04".to_owned(),
+                        items: mk_seq_items(32..=41, "older"),
+                        total_items: 300,
+                        earliest_seq: Some(32),
+                        latest_seq: Some(41),
+                        has_more: true,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    }),
+                })],
+                4,
+            );
+            if dispatched_extra_confirm {
+                let _ = driver.borrow_mut().process_frames(
+                    &ui,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: 6,
+                        event: CoreEvent::ThreadSelected {
+                            thread: make_active_thread_store("thr-r6-04").threads.remove(0),
+                            tail_page: TranscriptPage {
+                                thread_id: "thr-r6-04".to_owned(),
+                                items: mk_seq_items(42..=89, "confirm"),
+                                total_items: 300,
+                                earliest_seq: Some(42),
+                                latest_seq: Some(89),
+                                has_more: true,
+                                has_newer: true,
+                                payload_blobs: Vec::new(),
+                            },
+                            draft: None,
+                            usage: None,
+                        },
+                    })],
+                    5,
+                );
+            }
+
+            let model = ui.model.borrow();
+            let thr = model
+                .threads
+                .iter()
+                .find(|t| t.id == "thr-r6-04")
+                .expect("thr-r6-04");
+            let actual_seqs: Vec<i64> = thr
+                .transcript
+                .iter()
+                .map(|item| {
+                    *model
+                        .active_thread_item_seqs
+                        .get(item.id())
+                        .expect("seq recorded")
+                })
+                .collect();
+            let expected_seqs: Vec<i64> = (32..=89).collect();
+            assert_eq!(
+                actual_seqs, expected_seqs,
+                "R6 §2.2 (same_batch={same_batch}): transcript sequence numbers must be strictly 32..=89"
+            );
+            assert_eq!(thr.earliest_loaded_seq, Some(32));
+            assert_eq!(thr.latest_loaded_seq, Some(89));
+            let pc = ui.page_coordinator.borrow();
+            assert!(pc.older_in_flight.is_none() && pc.older_pending_dispatch.is_none());
+            assert!(pc.newer_in_flight.is_none() && pc.newer_pending_dispatch.is_none());
+            assert!(pc.queued_older_transcript.is_none() && pc.queued_newer_transcript.is_none());
+        }
+
+        // 2. Direct reducer monotonic interval guard + window-replace in-flight invalidation:
+        {
+            let mut store = make_active_thread_store("thr-mono");
+            store.threads[0].transcript = (42..=89)
+                .map(|s| {
+                    TranscriptItem::assistant(format!("m-{s}"), format!("m {s}"), "刚刚", false)
+                })
+                .collect();
+            for s in 42..=89i64 {
+                store.active_thread_item_seqs.insert(format!("m-{s}"), s);
+            }
+            store.threads[0].earliest_loaded_seq = Some(42);
+            store.threads[0].latest_loaded_seq = Some(89);
+            store.threads[0].has_older_history = true;
+            store.threads[0].has_newer_history = true;
+            store.threads[0].transcript_loaded = true;
+
+            let ui = make_test_ui_store(store);
+            let mut drv = PumpDriver::new();
+            // Misplaced Older 251..=260 (>= cur_earliest 42) MUST be rejected!
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                        thread_id: "thr-mono".to_owned(),
+                        items: mk_seq_items(251..=260, "bad-old"),
+                        total_items: 300,
+                        earliest_seq: Some(251),
+                        latest_seq: Some(260),
+                        has_more: true,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    }),
+                })],
+                0,
+            );
+            // Misplaced Newer 42..=50 (<= cur_latest 89) MUST be rejected!
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
+                        thread_id: "thr-mono".to_owned(),
+                        items: mk_seq_items(42..=50, "bad-new"),
+                        total_items: 300,
+                        earliest_seq: Some(42),
+                        latest_seq: Some(50),
+                        has_more: false,
+                        has_newer: true,
+                        payload_blobs: Vec::new(),
+                    }),
+                })],
+                1,
+            );
+            let thr = &ui.model.borrow().threads[0];
+            assert_eq!(thr.transcript.len(), 48);
+            assert_eq!(thr.earliest_loaded_seq, Some(42));
+            assert_eq!(thr.latest_loaded_seq, Some(89));
+        }
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn r4_r2_05_local_aba_target_seq_confirm_refetch_preserves_window() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+
+        let mk_seq_items = |range: std::ops::RangeInclusive<i64>, prefix: &str| {
+            range
+                .map(|s| SequencedTranscriptItem {
+                    item_seq: s,
+                    item: TranscriptItem::assistant(
+                        format!("{prefix}-{s}"),
+                        format!("{prefix} {s}"),
+                        "刚刚",
+                        false,
+                    ),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // R6 §2.3 exact counterexample:
+        // Production hooks + sent command log:
+        //   recovery SelectThread(A) accepted -> user SelectThread(B) accepted ->
+        //   user SelectThreadAtSeq(A, 50) accepted.
+        // Deliver strictly in order:
+        //   Batch 1: old A tail (261..=300) alone -> triggers confirmation refetch
+        //            (MUST preserve `SelectThreadAtSeq(A, 50)`, NEVER downgrade to `SelectThread(A)`!)
+        //   Batch 2: B -> dropped
+        //   Batch 3: targeted A (42..=89) -> accepted & Idle
+        //   Batch 4: actual confirmation refetch reply (42..=89) -> drained cleanly without overwriting!
+        let mut store = make_active_thread_store("thr-r6-a");
+        store
+            .threads
+            .push(make_active_thread_store("thr-r6-b").threads.remove(0));
+        let ui = Rc::new(make_test_ui_store(store));
+        let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+        let s_c = Rc::clone(&sent);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            s_c.borrow_mut().push(cmd);
+            Ok(SendDisposition::Queued)
+        }));
+        *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-r6-a".to_owned(),
+            target_local_seq: None,
+            generation: 1,
+        });
+        let driver = Rc::new(RefCell::new(PumpDriver::new()));
+        super::pump::install_driver_recovery_hooks(&driver, &ui, None);
+
+        let lag = driver.borrow_mut().process_frames(
+            &ui,
+            vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+            0,
+        );
+        assert!(dispatch_recovery_command(&ui, lag.post_ack_commands[0].clone()).is_ok());
+
+        let mut snap = empty_initial_snapshot();
+        snap.threads_page
+            .threads
+            .push(make_active_thread_store("thr-r6-a").threads.remove(0));
+        snap.threads_page
+            .threads
+            .push(make_active_thread_store("thr-r6-b").threads.remove(0));
+        let init_out = driver.borrow_mut().process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 2,
+                event: CoreEvent::InitialStateLoaded(snap),
+            })],
+            1,
+        );
+        assert_eq!(init_out.recovery_commands.len(), 1);
+        assert!(dispatch_recovery_command(&ui, init_out.recovery_commands[0].clone()).is_ok());
+
+        // User switches B -> A(target_seq = 50) via real `UiIntent::SelectThread`!
+        handle_intent(
+            &ui,
+            UiIntent::SelectThread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-r6-b".to_owned(),
+                target_seq: None,
+            },
+        );
+        handle_intent(
+            &ui,
+            UiIntent::SelectThread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-r6-a".to_owned(),
+                target_seq: Some(50),
+            },
+        );
+        assert!(matches!(
+            driver.borrow().recovery.stage,
+            RecoveryStage::AwaitingActiveThreadReload {
+                target_local_thread: Some(ref tid),
+                target_local_seq: Some(50),
+                target_remote: None,
+                ..
+            } if tid == "thr-r6-a"
+        ));
+
+        // Batch 1: old A tail (261..=300) arrives ALONE!
+        let batch1 = driver.borrow_mut().process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 3,
+                event: CoreEvent::ThreadSelected {
+                    thread: make_active_thread_store("thr-r6-a").threads.remove(0),
+                    tail_page: TranscriptPage {
+                        thread_id: "thr-r6-a".to_owned(),
+                        items: mk_seq_items(261..=300, "old-a-tail"),
+                        total_items: 300,
+                        earliest_seq: Some(261),
+                        latest_seq: Some(300),
+                        has_more: true,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    },
+                    draft: None,
+                    usage: None,
+                },
+            })],
+            2,
+        );
+        // Dispatch whatever confirmation refetch was actually emitted and assert it preserves seq 50!
+        let mut confirm_cmds_sent = Vec::new();
+        for rcmd in &batch1.recovery_commands {
+            assert!(
+                matches!(
+                    &rcmd.command,
+                    UiCommand::SelectThreadAtSeq {
+                        thread_id,
+                        target_seq: 50,
+                        ..
+                    } if thread_id == "thr-r6-a"
+                ),
+                "R6 §2.3: confirmation refetch MUST preserve SelectThreadAtSeq(A, 50), got {:?}",
+                rcmd.command
+            );
+            confirm_cmds_sent.push(rcmd.command.clone());
+            assert!(dispatch_recovery_command(&ui, rcmd.clone()).is_ok());
+        }
+
+        // Batch 2: B arrives -> dropped!
+        let _ = driver.borrow_mut().process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 4,
+                event: CoreEvent::ThreadSelected {
+                    thread: make_active_thread_store("thr-r6-b").threads.remove(0),
+                    tail_page: make_remote_snapshot("thr-r6-b", "m-b"),
+                    draft: None,
+                    usage: None,
+                },
+            })],
+            3,
+        );
+        assert!(matches!(
+            driver.borrow().recovery.stage,
+            RecoveryStage::AwaitingActiveThreadReload { .. }
+        ));
+
+        // Batch 3: targeted A (42..=89, containing seq 50) arrives -> accepted & Idle!
+        let _ = driver.borrow_mut().process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 5,
+                event: CoreEvent::ThreadSelected {
+                    thread: make_active_thread_store("thr-r6-a").threads.remove(0),
+                    tail_page: TranscriptPage {
+                        thread_id: "thr-r6-a".to_owned(),
+                        items: mk_seq_items(42..=89, "hit-a"),
+                        total_items: 300,
+                        earliest_seq: Some(42),
+                        latest_seq: Some(89),
+                        has_more: true,
+                        has_newer: true,
+                        payload_blobs: Vec::new(),
+                    },
+                    draft: None,
+                    usage: None,
+                },
+            })],
+            4,
+        );
+        assert_eq!(driver.borrow().recovery.stage, RecoveryStage::Idle);
+        assert!(ui.signals.recovery_error.get_untracked().is_none());
+
+        // Batch 4: deliver the actual reply for every emitted confirmation command!
+        // (Core returns 42..=89 for `SelectThreadAtSeq(50)` or 261..=300 for `SelectThread`.)
+        let mut next_seq = 6u64;
+        for cmd in confirm_cmds_sent {
+            let reply_range = match cmd {
+                UiCommand::SelectThreadAtSeq { target_seq: 50, .. } => 42..=89,
+                _ => 261..=300,
+            };
+            let _ = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq,
+                    event: CoreEvent::ThreadSelected {
+                        thread: make_active_thread_store("thr-r6-a").threads.remove(0),
+                        tail_page: TranscriptPage {
+                            thread_id: "thr-r6-a".to_owned(),
+                            items: mk_seq_items(reply_range.clone(), "confirm-a"),
+                            total_items: 300,
+                            earliest_seq: Some(*reply_range.start()),
+                            latest_seq: Some(*reply_range.end()),
+                            has_more: true,
+                            has_newer: *reply_range.end() < 300,
+                            payload_blobs: Vec::new(),
+                        },
+                        draft: None,
+                        usage: None,
+                    },
+                })],
+                5,
+            );
+            next_seq += 1;
+        }
+
+        assert_eq!(driver.borrow().recovery.stage, RecoveryStage::Idle);
+        assert!(ui.signals.recovery_error.get_untracked().is_none());
+        let model = ui.model.borrow();
+        let thr_a = model
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-r6-a")
+            .expect("thr-r6-a");
+        let seqs: Vec<i64> = thr_a
+            .transcript
+            .iter()
+            .map(|item| {
+                *model
+                    .active_thread_item_seqs
+                    .get(item.id())
+                    .expect("item seq")
+            })
+            .collect();
+        assert_eq!(
+            seqs,
+            (42..=89).collect::<Vec<i64>>(),
+            "R6 §2.3: after draining all replies, seq 50 window 42..=89 MUST remain intact"
+        );
+        assert!(seqs.contains(&50));
+        // Confirm no plain `SelectThread("thr-r6-a")` was sent after user's `SelectThreadAtSeq(50)`!
+        let sent_cmds = sent.borrow();
+        let at_seq_pos = sent_cmds
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    UiCommand::SelectThreadAtSeq {
+                        thread_id,
+                        target_seq: 50,
+                        ..
+                    } if thread_id == "thr-r6-a"
+                )
+            })
+            .expect("SelectThreadAtSeq(50) sent");
+        assert!(
+            !sent_cmds[at_seq_pos + 1..].iter().any(|c| matches!(
+                c,
+                UiCommand::SelectThread { thread_id, .. } if thread_id == "thr-r6-a"
+            )),
+            "R6 §2.3: must NEVER send plain SelectThread(A) after SelectThreadAtSeq(A, 50)"
+        );
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn r4_r2_06_lagged_removed_revoked_peer_authoritative_snapshot_convergence() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+
+        // Scenario A (last peer removed -> authoritative `paired_peers = []`) &
+        // Scenario B (peer revoked -> authoritative `paired_peers = [H{revoked: true}]`),
+        // across all 3 successor modes (0 = B resident, 1 = B unloaded, 2 = no B -> NewThread),
+        // with a real capacity-1 `EventSubscription` so the removal/revocation event is genuinely
+        // swallowed by `Lagged`!
+        for is_revoked_case in [false, true] {
+            for b_mode in 0..3u8 {
+                update_ui_preferences(|p| *p = UiPreferences::default());
+                let bus: EventSubscriptionRegistry<SequencedEvent> =
+                    EventSubscriptionRegistry::new();
+                let sub = bus.subscribe(1);
+
+                let mut prefs = UiPreferences::default();
+                prefs.open_session_tab("remote:peer-last:rem-t".to_owned(), None);
+                if b_mode != 2 {
+                    prefs.open_session_tab("local:thr-b".to_owned(), None);
+                }
+                prefs.set_session_tab_active(Some("remote:peer-last:rem-t".to_owned()));
+                update_ui_preferences(|p| *p = prefs.clone());
+
+                let mut model = WorkbenchStore::empty_state();
+                model.set_paired_peers(vec![PairedPeerRecord {
+                    host_id: "peer-last".to_owned(),
+                    display_name: "Peer Last".to_owned(),
+                    cert_sha256: "fp".to_owned(),
+                    endpoints: Vec::new(),
+                    relay_url: None,
+                    paired_at_ms: 1,
+                    revoked: false,
+                    updated_at_ms: 1,
+                }]);
+                model.apply_remote_thread_opened_with_pending(
+                    "peer-last".to_owned(),
+                    make_remote_summary("peer-last", "sw-last", "rem-t"),
+                    make_remote_snapshot("rem-t", "m-rt"),
+                    Vec::new(),
+                    99,
+                );
+                let mut thr_b = make_active_thread_store("thr-b").threads.remove(0);
+                if b_mode == 1 {
+                    thr_b.transcript_loaded = false;
+                    thr_b.transcript.clear();
+                }
+                if b_mode != 2 {
+                    model.threads.push(thr_b.clone());
+                }
+
+                let ui = Rc::new(UiStore::new(
+                    model,
+                    None,
+                    prefs,
+                    ThemeMode::Dark,
+                    WindowChromeMode::Native,
+                    1440.0,
+                    900.0,
+                    false,
+                    None,
+                    false,
+                    false,
+                ));
+                // Ensure no pinned local hydration so recovery advances straight from InitialState!
+                *ui.pending_initial_hydration.borrow_mut() = false;
+                let channel_full = Rc::new(Cell::new(false));
+                let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+                let cf = Rc::clone(&channel_full);
+                let s_c = Rc::clone(&sent);
+                *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                    if cf.get() {
+                        Err(CommandSendError::Backpressure {
+                            command: Box::new(cmd),
+                            capacity: 1,
+                        })
+                    } else {
+                        s_c.borrow_mut().push(cmd);
+                        Ok(SendDisposition::Queued)
+                    }
+                }));
+                *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                    host_id: Some("peer-last".to_owned()),
+                    shared_workspace_id: Some("sw-last".to_owned()),
+                    thread_id: "rem-t".to_owned(),
+                    target_local_seq: None,
+                    generation: 1,
+                });
+                let driver = Rc::new(RefCell::new(PumpDriver::new()));
+                super::pump::install_driver_recovery_hooks(&driver, &ui, None);
+
+                // Fill cap=1 subscription, then publish removal/revocation so it is genuinely
+                // dropped and replaced by `SubscriberFrame::Lagged`!
+                let _ = bus.publish(
+                    1,
+                    &SequencedEvent {
+                        seq: 1,
+                        event: CoreEvent::CodexConfigWarning {
+                            message: "fill-cap-1".to_owned(),
+                        },
+                    },
+                );
+                let swallowed_ev = if is_revoked_case {
+                    CoreEvent::PairedPeerRevocationUpdated {
+                        host_id: "peer-last".to_owned(),
+                        revoked: true,
+                        peers: vec![PairedPeerRecord {
+                            host_id: "peer-last".to_owned(),
+                            display_name: "Peer Last".to_owned(),
+                            cert_sha256: "fp".to_owned(),
+                            endpoints: Vec::new(),
+                            relay_url: None,
+                            paired_at_ms: 1,
+                            revoked: true,
+                            updated_at_ms: 2,
+                        }],
+                    }
+                } else {
+                    CoreEvent::PairedPeerRemoved {
+                        host_id: "peer-last".to_owned(),
+                        peers: Vec::new(),
+                    }
+                };
+                let stats = bus.publish(
+                    2,
+                    &SequencedEvent {
+                        seq: 2,
+                        event: swallowed_ev,
+                    },
+                );
+                assert_eq!(
+                    stats.newly_lagged, 1,
+                    "removal/revocation event must genuinely overflow cap=1 subscription"
+                );
+
+                // Pump processes [Warning, Lagged] -> ack_resync() -> dispatch LoadInitialState.
+                let lag_out = driver
+                    .borrow_mut()
+                    .process_frames(&ui, sub.drain_ready(), 1);
+                assert!(lag_out.needs_ack_resync);
+                sub.ack_resync();
+                assert!(
+                    dispatch_recovery_command(&ui, lag_out.post_ack_commands[0].clone()).is_ok()
+                );
+                sent.borrow_mut().clear();
+
+                // While AwaitingInitialState, channel is full and user clicks stale H/T + issues
+                // an unrelated command -> ordinary OpenRemoteThread(H, T) enters pending_backpressure!
+                channel_full.set(true);
+                handle_intent(
+                    &ui,
+                    UiIntent::SelectThread {
+                        host_id: Some("peer-last".to_owned()),
+                        shared_workspace_id: Some("sw-last".to_owned()),
+                        thread_id: "rem-t".to_owned(),
+                        target_seq: None,
+                    },
+                );
+                let _ =
+                    dispatch_core_command(&ui, UiCommand::SetBackgroundHostMode { enabled: true });
+                assert_eq!(ui.pending_backpressure.borrow().len(), 2);
+
+                // Deliver authoritative InitialStateLoaded ONLY (swallowed event never replayed)!
+                let mut snap = empty_initial_snapshot();
+                if is_revoked_case {
+                    snap.paired_peers.push(PairedPeerRecord {
+                        host_id: "peer-last".to_owned(),
+                        display_name: "Peer Last".to_owned(),
+                        cert_sha256: "fp".to_owned(),
+                        endpoints: Vec::new(),
+                        relay_url: None,
+                        paired_at_ms: 1,
+                        revoked: true,
+                        updated_at_ms: 2,
+                    });
+                }
+                if b_mode != 2 {
+                    snap.threads_page.threads.push(thr_b.clone());
+                }
+                let _ = bus.publish(
+                    3,
+                    &SequencedEvent {
+                        seq: 3,
+                        event: CoreEvent::InitialStateLoaded(snap),
+                    },
+                );
+                let snap_out = driver
+                    .borrow_mut()
+                    .process_frames(&ui, sub.drain_ready(), 2);
+                assert!(ui.paired_peers_authoritative.get());
+
+                // Channel capacity recovers -> execute production dispatch + batch-tail retry + timer retry!
+                channel_full.set(false);
+                for rcmd in &snap_out.recovery_commands {
+                    if driver.borrow().recovery.is_command_valid(rcmd) {
+                        let _ = dispatch_recovery_command(&ui, rcmd.clone());
+                    }
+                }
+                for cmd in &snap_out.commands {
+                    let _ = dispatch_core_command(&ui, cmd.clone());
+                }
+                let _ = retry_backpressured_commands(&ui);
+                let _ = retry_backpressured_commands(&ui);
+
+                // If `local:thr-b` is in session tabs, InitialStateLoaded enters `AwaitingPinnedHydration`
+                // first (emitting `HydratePinnedThreads`), then `PinnedThreadsHydrated` advances to
+                // `AwaitingActiveThreadReload("thr-b")` emitting strictly ONE `SelectThread("thr-b")`.
+                let mut next_bus_seq = 4u64;
+                if matches!(
+                    driver.borrow().recovery.stage,
+                    RecoveryStage::AwaitingPinnedHydration { .. }
+                ) {
+                    let _ = bus.publish(
+                        next_bus_seq,
+                        &SequencedEvent {
+                            seq: next_bus_seq,
+                            event: CoreEvent::PinnedThreadsHydrated {
+                                threads: vec![thr_b.clone()],
+                            },
+                        },
+                    );
+                    next_bus_seq += 1;
+                    let hyd_out = driver
+                        .borrow_mut()
+                        .process_frames(&ui, sub.drain_ready(), 3);
+                    for rcmd in &hyd_out.recovery_commands {
+                        if driver.borrow().recovery.is_command_valid(rcmd) {
+                            let _ = dispatch_recovery_command(&ui, rcmd.clone());
+                        }
+                    }
+                    for cmd in &hyd_out.commands {
+                        let _ = dispatch_core_command(&ui, cmd.clone());
+                    }
+                    let _ = retry_backpressured_commands(&ui);
+                }
+
+                let is_stale_remote = |c: &UiCommand| matches!(c, UiCommand::OpenRemoteThread { host_id, .. } if host_id == "peer-last");
+                assert!(
+                    !snap_out
+                        .recovery_commands
+                        .iter()
+                        .any(|rc| is_stale_remote(&rc.command))
+                        && !snap_out.commands.iter().any(is_stale_remote)
+                        && !ui
+                            .pending_backpressure
+                            .borrow()
+                            .iter()
+                            .any(|e| is_stale_remote(&e.command))
+                        && !sent.borrow().iter().any(is_stale_remote),
+                    "R6 §2.4 (revoked={is_revoked_case}, b_mode={b_mode}): OpenRemoteThread(peer-last) MUST be 0 everywhere!"
+                );
+                assert!(ui.in_flight_remote_opens.borrow().is_empty());
+                assert!(ui.model.borrow().active_remote_thread.is_none());
+                assert!(
+                    !ui.session_tabs
+                        .borrow()
+                        .tabs
+                        .iter()
+                        .any(|k| k.starts_with("remote:peer-last:"))
+                );
+                assert_eq!(
+                    sent.borrow()
+                        .iter()
+                        .filter(|c| matches!(c, UiCommand::SetBackgroundHostMode { enabled: true }))
+                        .count(),
+                    1
+                );
+
+                let b_loads = sent
+                    .borrow()
+                    .iter()
+                    .filter(|c| matches!(c, UiCommand::SelectThread { thread_id, .. } if thread_id == "thr-b"))
+                    .count();
+                if b_mode == 2 {
+                    assert_eq!(b_loads, 0);
+                    assert_eq!(driver.borrow().recovery.stage, RecoveryStage::Idle);
+                    assert!(matches!(
+                        &*ui.latest_selection.borrow(),
+                        Some(LatestSelectionTarget::NewThread { host_id: None, .. })
+                    ));
+                    assert_eq!(ui.session_tabs.borrow().active_tab, None);
+                } else {
+                    assert_eq!(
+                        b_loads, 1,
+                        "R6 §2.4 (revoked={is_revoked_case}, b_mode={b_mode}): successor B must load strictly once"
+                    );
+                    assert_eq!(
+                        ui.session_tabs.borrow().active_tab.as_deref(),
+                        Some("local:thr-b")
+                    );
+                    let _ = bus.publish(
+                        next_bus_seq,
+                        &SequencedEvent {
+                            seq: next_bus_seq,
+                            event: CoreEvent::ThreadSelected {
+                                thread: make_active_thread_store("thr-b").threads.remove(0),
+                                tail_page: make_remote_snapshot("thr-b", "m-b-loaded"),
+                                draft: None,
+                                usage: None,
+                            },
+                        },
+                    );
+                    let _ = driver
+                        .borrow_mut()
+                        .process_frames(&ui, sub.drain_ready(), 4);
+                    assert_eq!(driver.borrow().recovery.stage, RecoveryStage::Idle);
+                }
+            }
+        }
+
+        // Scenario C: Startup before any authoritative paired-peer snapshot (`paired_peers_authoritative == false`)
+        // preserves ordinary backpressured remote open retry.
+        {
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui_boot = make_test_ui_store(WorkbenchStore::empty_state());
+            assert!(!ui_boot.paired_peers_authoritative.get());
+            let full = Rc::new(Cell::new(true));
+            let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let f_c = Rc::clone(&full);
+            let s_c = Rc::clone(&sent);
+            *ui_boot.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                if f_c.get() {
+                    Err(CommandSendError::Backpressure {
+                        command: Box::new(cmd),
+                        capacity: 1,
+                    })
+                } else {
+                    s_c.borrow_mut().push(cmd);
+                    Ok(SendDisposition::Queued)
+                }
+            }));
+            handle_intent(
+                &ui_boot,
+                UiIntent::SelectThread {
+                    host_id: Some("peer-boot".to_owned()),
+                    shared_workspace_id: Some("sw-boot".to_owned()),
+                    thread_id: "rem-boot".to_owned(),
+                    target_seq: None,
+                },
+            );
+            assert_eq!(ui_boot.pending_backpressure.borrow().len(), 1);
+            full.set(false);
+            assert_eq!(retry_backpressured_commands(&ui_boot), 1);
+            assert!(matches!(
+                sent.borrow().as_slice(),
+                [UiCommand::OpenRemoteThread {
+                    host_id,
+                    thread_id,
+                    ..
+                }] if host_id == "peer-boot" && thread_id == "rem-boot"
+            ));
+        }
+
+        owner.dispose();
     }
 }

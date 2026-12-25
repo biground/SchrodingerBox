@@ -160,6 +160,7 @@ pub struct RecoveryCommandMeta {
     pub generation: u64,
     pub phase: RecoveryPhase,
     pub target: RecoveryTarget,
+    pub target_local_seq: Option<i64>,
 }
 
 /// Generation-tagged recovery command validated before queueing, across backpressure retries,
@@ -173,10 +174,30 @@ pub struct RecoveryCommand {
 
 impl RecoveryCommand {
     pub fn meta(&self) -> RecoveryCommandMeta {
+        let target_local_seq = match &self.command {
+            UiCommand::SelectThreadAtSeq { target_seq, .. } => Some(*target_seq),
+            _ => None,
+        };
         RecoveryCommandMeta {
             generation: self.generation,
             phase: self.target.phase(),
             target: self.target.clone(),
+            target_local_seq,
+        }
+    }
+}
+
+fn build_local_select_command(thread_id: String, target_local_seq: Option<i64>) -> UiCommand {
+    if let Some(target_seq) = target_local_seq {
+        UiCommand::SelectThreadAtSeq {
+            thread_id,
+            target_seq,
+            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+        }
+    } else {
+        UiCommand::SelectThread {
+            thread_id,
+            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
         }
     }
 }
@@ -224,6 +245,7 @@ pub enum RecoveryStage {
     AwaitingActiveThreadReload {
         generation: u64,
         target_local_thread: Option<String>,
+        target_local_seq: Option<i64>,
         target_remote: Option<(String, String, Option<String>)>,
     },
 }
@@ -242,6 +264,7 @@ pub struct RecoveryCoordinator {
     isolated_local_thread: Option<String>,
     isolated_remote_thread: Option<(String, String)>,
     pending_local_thread: Option<String>,
+    pending_local_seq: Option<i64>,
     pending_remote_thread: Option<(String, String, Option<String>)>,
     /// Dispatch / acceptance state of the active stage's recovery command (`R2-05`).
     stage_command_state: StageCommandState,
@@ -262,6 +285,10 @@ pub struct RecoveryCoordinator {
     /// Blocks an unsolicited late `ThreadSelected` from a failed/timed-out active reload in `Idle`
     /// until the user explicitly selects a target or a new recovery begins (`R2-05`).
     block_unsolicited_idle_local_reload: Option<String>,
+    /// Counts extra already-accepted local reload/confirmation replies (`accepted_count - 1`) that
+    /// may still arrive after `AwaitingActiveThreadReload` returned to `Idle`, preventing them from
+    /// overwriting subsequent pagination or newer selections (`R2-04`, `R2-05`).
+    idle_extra_local_reload_to_drain: Option<(String, usize)>,
     /// Blocks an unsolicited late `RemoteThreadOpened` from a failed/timed-out active reload in
     /// `Idle` until the user explicitly selects a target or a new recovery begins (`R2-05`).
     block_unsolicited_idle_remote_reload: Option<(String, String)>,
@@ -293,6 +320,7 @@ impl Default for RecoveryCoordinator {
             isolated_local_thread: None,
             isolated_remote_thread: None,
             pending_local_thread: None,
+            pending_local_seq: None,
             pending_remote_thread: None,
             stage_command_state: StageCommandState::PendingDispatch,
             stale_initial_to_drain: 0,
@@ -301,6 +329,7 @@ impl Default for RecoveryCoordinator {
             block_unsolicited_idle_initial: false,
             block_unsolicited_idle_hydrate: false,
             block_unsolicited_idle_local_reload: None,
+            idle_extra_local_reload_to_drain: None,
             block_unsolicited_idle_remote_reload: None,
             stale_local_to_drain: BTreeMap::new(),
             stale_remote_to_drain: BTreeMap::new(),
@@ -385,6 +414,7 @@ impl RecoveryCoordinator {
         let RecoveryStage::AwaitingActiveThreadReload {
             generation,
             target_local_thread,
+            target_local_seq,
             target_remote,
         } = &self.stage
         else {
@@ -398,6 +428,7 @@ impl RecoveryCoordinator {
                     host_id: host_id.clone(),
                     thread_id: thread_id.clone(),
                 },
+                target_local_seq: None,
             });
         }
         if let Some(thread_id) = target_local_thread {
@@ -405,6 +436,7 @@ impl RecoveryCoordinator {
                 generation: *generation,
                 phase: RecoveryPhase::ActiveThreadReload,
                 target: RecoveryTarget::LocalThread(thread_id.clone()),
+                target_local_seq: *target_local_seq,
             });
         }
         None
@@ -431,6 +463,7 @@ impl RecoveryCoordinator {
                 RecoveryStage::AwaitingActiveThreadReload {
                     generation,
                     target_local_thread,
+                    target_local_seq,
                     ..
                 },
                 RecoveryPhase::ActiveThreadReload,
@@ -438,6 +471,7 @@ impl RecoveryCoordinator {
             ) => {
                 *generation == meta.generation
                     && target_local_thread.as_deref() == Some(tid.as_str())
+                    && *target_local_seq == meta.target_local_seq
             }
             (
                 RecoveryStage::AwaitingActiveThreadReload {
@@ -544,26 +578,37 @@ impl RecoveryCoordinator {
         }
     }
 
-    /// Immediately updates the recovery reload target when the user switches sessions (or enters
-    /// blank `NewThread`) mid-recovery (`F4`, `R2-05`, `R2-06`).
+    /// Immediately updates the recovery reload target when the user switches sessions, changes
+    /// `target_local_seq` on the same local thread, or enters blank `NewThread` mid-recovery
+    /// (`F4`, `R2-04`, `R2-05`, `R2-06`).
     pub fn update_user_target(
         &mut self,
         local_thread: Option<String>,
+        target_local_seq: Option<i64>,
         remote_thread: Option<(String, String, Option<String>)>,
     ) {
-        // Explicit target change supersedes any prior abandoned Idle active-reload block.
+        // Explicit target change supersedes any prior abandoned Idle active-reload block or
+        // leftover confirmation drain counter.
         self.block_unsolicited_idle_local_reload = None;
         self.block_unsolicited_idle_remote_reload = None;
+        self.idle_extra_local_reload_to_drain = None;
         if !self.is_recovering() {
             return;
         }
+        let effective_local_seq = if local_thread.is_some() && remote_thread.is_none() {
+            target_local_seq
+        } else {
+            None
+        };
         let target_changed = self.pending_local_thread != local_thread
+            || self.pending_local_seq != effective_local_seq
             || self.pending_remote_thread != remote_thread;
         if target_changed && matches!(self.stage, RecoveryStage::AwaitingActiveThreadReload { .. })
         {
             self.note_superseded_in_flight();
         }
         self.pending_local_thread = local_thread.clone();
+        self.pending_local_seq = effective_local_seq;
         self.pending_remote_thread = remote_thread.clone();
         self.isolated_local_thread = local_thread.clone();
         self.isolated_remote_thread = remote_thread
@@ -571,6 +616,7 @@ impl RecoveryCoordinator {
             .map(|(h, t, _)| (h.clone(), t.clone()));
         if let RecoveryStage::AwaitingActiveThreadReload {
             target_local_thread,
+            target_local_seq: stage_local_seq,
             target_remote,
             ..
         } = &mut self.stage
@@ -581,6 +627,7 @@ impl RecoveryCoordinator {
                 return;
             }
             *target_local_thread = local_thread;
+            *stage_local_seq = effective_local_seq;
             *target_remote = remote_thread;
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
         }
@@ -598,11 +645,12 @@ impl RecoveryCoordinator {
     }
 
     /// Builds the generation-tagged reload command for the current `AwaitingActiveThreadReload`
-    /// target, if any (`R2-06`).
+    /// target, preserving `target_local_seq` via `SelectThreadAtSeq` (`R2-04`, `R2-05`, `R2-06`).
     pub fn build_active_reload_command(&self) -> Option<RecoveryCommand> {
         let RecoveryStage::AwaitingActiveThreadReload {
             generation,
             target_local_thread,
+            target_local_seq,
             target_remote,
         } = &self.stage
         else {
@@ -628,10 +676,7 @@ impl RecoveryCoordinator {
             return Some(RecoveryCommand {
                 generation: *generation,
                 target: RecoveryTarget::LocalThread(thread_id.clone()),
-                command: UiCommand::SelectThread {
-                    thread_id,
-                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                },
+                command: build_local_select_command(thread_id, *target_local_seq),
             });
         }
         None
@@ -685,6 +730,16 @@ impl RecoveryCoordinator {
                         == Some(thread.id.as_str())
                     {
                         self.block_unsolicited_idle_local_reload = None;
+                        RecoveryEventDisposition::DropStale
+                    } else if let Some((ref tid, remaining)) = self.idle_extra_local_reload_to_drain
+                        && tid == &thread.id
+                    {
+                        if remaining <= 1 {
+                            self.idle_extra_local_reload_to_drain = None;
+                        } else {
+                            self.idle_extra_local_reload_to_drain =
+                                Some((tid.clone(), remaining - 1));
+                        }
                         RecoveryEventDisposition::DropStale
                     } else {
                         RecoveryEventDisposition::Accept
@@ -783,15 +838,17 @@ impl RecoveryCoordinator {
                     RecoveryStage::AwaitingActiveThreadReload {
                         generation,
                         target_local_thread,
+                        target_local_seq,
                         target_remote,
                     } => Some((
                         *generation,
                         target_remote.is_none()
                             && target_local_thread.as_deref() == Some(thread.id.as_str()),
+                        *target_local_seq,
                     )),
                     _ => None,
                 };
-                if let Some((generation, matches_expected)) = active_reload {
+                if let Some((generation, matches_expected, target_local_seq)) = active_reload {
                     if !matches_expected {
                         let _ = decrement_stale_count(&mut self.stale_local_to_drain, &thread.id);
                         return RecoveryEventDisposition::DropStale;
@@ -811,10 +868,10 @@ impl RecoveryCoordinator {
                                 RecoveryCommand {
                                     generation,
                                     target: RecoveryTarget::LocalThread(thread.id.clone()),
-                                    command: UiCommand::SelectThread {
-                                        thread_id: thread.id.clone(),
-                                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                                    },
+                                    command: build_local_select_command(
+                                        thread.id.clone(),
+                                        target_local_seq,
+                                    ),
                                 },
                             );
                         }
@@ -974,12 +1031,14 @@ impl RecoveryCoordinator {
         &mut self,
         missed_from_seq: Option<u64>,
         active_local_thread: Option<String>,
+        active_local_seq: Option<i64>,
         active_remote_thread: Option<(String, String, Option<String>)>,
         metrics: &mut PumpMetrics,
     ) -> RecoveryCommand {
         self.begin_resync_at(
             missed_from_seq,
             active_local_thread,
+            active_local_seq,
             active_remote_thread,
             metrics,
             Instant::now(),
@@ -991,6 +1050,7 @@ impl RecoveryCoordinator {
         &mut self,
         missed_from_seq: Option<u64>,
         active_local_thread: Option<String>,
+        active_local_seq: Option<i64>,
         active_remote_thread: Option<(String, String, Option<String>)>,
         metrics: &mut PumpMetrics,
         now: Instant,
@@ -1005,13 +1065,21 @@ impl RecoveryCoordinator {
         self.isolated_remote_thread = active_remote_thread
             .as_ref()
             .map(|(h, t, _)| (h.clone(), t.clone()));
+        let effective_local_seq = if active_local_thread.is_some() && active_remote_thread.is_none()
+        {
+            active_local_seq
+        } else {
+            None
+        };
         self.pending_local_thread = active_local_thread;
+        self.pending_local_seq = effective_local_seq;
         self.pending_remote_thread = active_remote_thread;
         self.stage_command_state = StageCommandState::PendingDispatch;
         self.confirm_refetch_count = 0;
         self.block_unsolicited_idle_initial = true;
         self.block_unsolicited_idle_hydrate = true;
         self.block_unsolicited_idle_local_reload = None;
+        self.idle_extra_local_reload_to_drain = None;
         self.block_unsolicited_idle_remote_reload = None;
         self.recovery_started_at = Some(now);
         self.stage_deadline = Some(now + self.stage_timeout);
@@ -1097,6 +1165,7 @@ impl RecoveryCoordinator {
             self.stage = RecoveryStage::AwaitingActiveThreadReload {
                 generation,
                 target_local_thread: None,
+                target_local_seq: None,
                 target_remote: Some((host_id.clone(), thread_id.clone(), shared_ws.clone())),
             };
             return Some(RecoveryCommand {
@@ -1115,19 +1184,18 @@ impl RecoveryCoordinator {
             });
         }
         if let Some(thread_id) = self.pending_local_thread.clone() {
+            let target_local_seq = self.pending_local_seq;
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
             self.stage = RecoveryStage::AwaitingActiveThreadReload {
                 generation,
                 target_local_thread: Some(thread_id.clone()),
+                target_local_seq,
                 target_remote: None,
             };
             return Some(RecoveryCommand {
                 generation,
                 target: RecoveryTarget::LocalThread(thread_id.clone()),
-                command: UiCommand::SelectThread {
-                    thread_id,
-                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                },
+                command: build_local_select_command(thread_id, target_local_seq),
             });
         }
         self.finish_recovery();
@@ -1147,6 +1215,7 @@ impl RecoveryCoordinator {
             generation,
             target_local_thread,
             target_remote,
+            ..
         } = &self.stage
         else {
             return false;
@@ -1163,7 +1232,17 @@ impl RecoveryCoordinator {
             }
         };
         if exact_match {
+            // R2-04 / R2-05: if more than one local select/confirmation command was accepted in
+            // this stage, track the extra in-flight replies (`count - 1`) so they cannot overwrite
+            // subsequent pagination or selections after transitioning to `Idle`.
+            let extra_local = match self.stage_command_state {
+                StageCommandState::Accepted { count } if count > 1 => {
+                    local_id.map(|id| (id.to_owned(), count - 1))
+                }
+                _ => None,
+            };
             self.finish_recovery();
+            self.idle_extra_local_reload_to_drain = extra_local;
             true
         } else {
             false
@@ -1273,12 +1352,14 @@ impl RecoveryCoordinator {
         self.isolated_local_thread = None;
         self.isolated_remote_thread = None;
         self.pending_local_thread = None;
+        self.pending_local_seq = None;
         self.pending_remote_thread = None;
         self.stage_command_state = StageCommandState::PendingDispatch;
         self.confirm_refetch_count = 0;
         self.block_unsolicited_idle_initial = true;
         self.block_unsolicited_idle_hydrate = true;
         self.block_unsolicited_idle_local_reload = None;
+        self.idle_extra_local_reload_to_drain = None;
         self.block_unsolicited_idle_remote_reload = None;
         self.last_finished_recovery_started_at = self.recovery_started_at.take();
         self.stage_deadline = None;
