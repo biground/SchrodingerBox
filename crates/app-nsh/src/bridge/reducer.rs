@@ -3958,6 +3958,7 @@ fn reconcile_transcript_pagination_on_window_replace(
 
     {
         let mut coord = ui.page_coordinator.borrow_mut();
+        let coord = &mut *coord;
 
         // 1. Older direction
         let older_inflight_mismatch = coord.older_in_flight.as_ref().is_some_and(|req| {

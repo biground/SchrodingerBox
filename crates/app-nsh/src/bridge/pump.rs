@@ -23,8 +23,8 @@ use workbench_core::model::DEFAULT_THREAD_SEARCH_PAGE_SIZE;
 use workbench_core::peer::RemoteThreadViewUpdate;
 
 use crate::contracts::{
-    LatencyContentKey, LatencyFlushKind, LatencyPresentState, PageConsumer, RenderLatencySample,
-    UiIntent, lookup_replay_enqueued_at, record_render_latency,
+    LatencyContentKey, LatencyFlushKind, LatencyPresentState, RenderLatencySample, UiIntent,
+    lookup_replay_enqueued_at, record_render_latency,
 };
 use crate::store::{
     DirtyFlags, LatestSelectionTarget, Origin, PageDirection, ReadTrackMeta, UiStore,
@@ -1413,6 +1413,7 @@ fn reset_in_flight_reads_on_lagged(
     let mut lost_pages: Vec<(crate::store::ActivePageRequest, Option<String>)> = Vec::new();
     {
         let mut coord = ui.page_coordinator.borrow_mut();
+        let coord = &mut *coord;
         coord.lagged_fence_until_initial_snapshot = true;
         coord.deferred_until_active_reload_thread = None;
         if let Some(lost) = coord.older_in_flight.take() {
@@ -2720,6 +2721,7 @@ mod wave2b_r2_tests {
     use crate::bridge::dispatch::{
         MAX_IDEMPOTENT_BACKPRESSURE_RETRIES, dispatch_tracked_read_command,
     };
+    use crate::contracts::PageConsumer;
     use crate::contracts::ports::{PageOutcomeKind, PageOutcomeNotice};
     use crate::store::PreflightRequestContext;
     use crate::theme::UiPreferences;

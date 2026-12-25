@@ -38,7 +38,7 @@ use workbench_core::model::{
 use workbench_core::theme::SignalPriority;
 
 use crate::contracts::{CardRenderPort, CardTargetContext, FeatureCtx};
-use crate::store::{SharedInteractionKey, UiStore};
+use crate::store::{SharedInteractionKey, SharedSubmissionState, UiStore};
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
 
 pub use approval::{
