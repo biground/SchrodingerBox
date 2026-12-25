@@ -26,10 +26,11 @@ use crate::shell::layout::{
 };
 use crate::shell::shortcuts::{collect_visible_f6_regions, cycle_f6_region};
 use crate::store::{
-    ActivePageRequest, ActiveSearchRequest, BackpressuredCommand, DirtyFlags,
-    LatestSelectionTarget, PageDirection, PendingCreateLifecycle, PendingCreateOrigin,
-    PendingPreflightReview, PendingThreadCreate, ReadTrackMeta, ShutdownReport,
-    SubmitDispatchOutcome, UiStore,
+    ActivePageRequest, ActiveSearchRequest, ApprovalDispatchOutcome, BackpressuredCommand,
+    DirtyFlags, ImportDispatchOutcome, LatestSelectionTarget, PageDirection,
+    PendingCreateLifecycle, PendingCreateOrigin, PendingPreflightReview, PendingThreadCreate,
+    PreflightRequestContext, ReadTrackMeta, SharedInteractionKey, ShutdownReport,
+    SubmitDispatchOutcome, UiStore, diff_annotations_fingerprint,
 };
 use crate::theme::{
     TOAST_ACTION_DURATION, TOAST_DEFAULT_DURATION, ToastAction, ToastTone, apply_theme_mode,
@@ -301,12 +302,25 @@ pub(crate) fn dispatch_tracked_read_command(
 /// aborts without a confirmed snapshot (`R2-04`). Only records `last_error` on coordinators that
 /// actually had pending/in-flight/queued work.
 pub(crate) fn fail_all_reads_on_disconnect(ui: &UiStore, reason: &str) {
-    let search_had_work = {
+    let (search_had_work, sidebar_had_work, sidebar_gen, palette_had_work, palette_gen) = {
         let mut coord = ui.search_coordinator.borrow_mut();
+        let sidebar_work = coord.consumer_has_pending_work(SearchConsumer::Sidebar);
+        let palette_work = coord.consumer_has_pending_work(SearchConsumer::Palette);
+        let s_gen = coord.sidebar_generation;
+        let p_gen = coord.palette_generation;
         let had = coord.clear_all_with_error(reason);
         *ui.active_search.borrow_mut() = None;
-        had
+        (had, sidebar_work, s_gen, palette_work, p_gen)
     };
+    if sidebar_had_work || palette_had_work {
+        let mut tr = ui.transient.borrow_mut();
+        if sidebar_had_work {
+            tr.sidebar_search_error = Some((sidebar_gen, reason.to_owned()));
+        }
+        if palette_had_work {
+            tr.palette_search_error = Some((palette_gen, reason.to_owned()));
+        }
+    }
     let page_had_work = {
         let mut coord = ui.page_coordinator.borrow_mut();
         let had = coord.clear_all_with_error(reason);
@@ -318,8 +332,8 @@ pub(crate) fn fail_all_reads_on_disconnect(ui: &UiStore, reason: &str) {
         .retain(|entry| entry.read_track.is_none());
     if search_had_work || page_had_work {
         let mut dirty = DirtyFlags::default();
-        dirty.sidebar = search_had_work;
-        dirty.overlay = search_had_work;
+        dirty.sidebar = sidebar_had_work || search_had_work;
+        dirty.overlay = palette_had_work || search_had_work;
         dirty.workspace = page_had_work;
         dirty.transient = true;
         ui.commit_dirty(&dirty);
@@ -332,12 +346,25 @@ pub(crate) fn fail_all_reads_on_disconnect(ui: &UiStore, reason: &str) {
 /// fence notices while preserving `unconfirmed_live_channel_lag = true` so late pre-`Lagged`
 /// replies still sitting in Core's queue cannot hijack freshly issued reads!
 pub(crate) fn fail_reads_on_unconfirmed_recovery_abort(ui: &UiStore, reason: &str) {
-    let search_had_work = {
+    let (search_had_work, sidebar_had_work, sidebar_gen, palette_had_work, palette_gen) = {
         let mut coord = ui.search_coordinator.borrow_mut();
+        let sidebar_work = coord.consumer_has_pending_work(SearchConsumer::Sidebar);
+        let palette_work = coord.consumer_has_pending_work(SearchConsumer::Palette);
+        let s_gen = coord.sidebar_generation;
+        let p_gen = coord.palette_generation;
         let had = coord.clear_work_on_unconfirmed_abort(reason);
         *ui.active_search.borrow_mut() = None;
-        had
+        (had, sidebar_work, s_gen, palette_work, p_gen)
     };
+    if sidebar_had_work || palette_had_work {
+        let mut tr = ui.transient.borrow_mut();
+        if sidebar_had_work {
+            tr.sidebar_search_error = Some((sidebar_gen, reason.to_owned()));
+        }
+        if palette_had_work {
+            tr.palette_search_error = Some((palette_gen, reason.to_owned()));
+        }
+    }
     let page_had_work = {
         let mut coord = ui.page_coordinator.borrow_mut();
         let had = coord.clear_work_on_unconfirmed_abort(reason);
@@ -349,8 +376,8 @@ pub(crate) fn fail_reads_on_unconfirmed_recovery_abort(ui: &UiStore, reason: &st
         .retain(|entry| entry.read_track.is_none());
     if search_had_work || page_had_work {
         let mut dirty = DirtyFlags::default();
-        dirty.sidebar = search_had_work;
-        dirty.overlay = search_had_work;
+        dirty.sidebar = sidebar_had_work || search_had_work;
+        dirty.overlay = palette_had_work || search_had_work;
         dirty.workspace = page_had_work;
         dirty.transient = true;
         ui.commit_dirty(&dirty);
@@ -466,18 +493,19 @@ fn on_read_track_accepted(ui: &UiStore, meta: &ReadTrackMeta) {
             generation,
         } => {
             let mut coord = ui.search_coordinator.borrow_mut();
-            if coord
+            let matches_pending = coord
                 .pending_dispatch
                 .as_ref()
-                .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
-            {
-                let req = coord
-                    .pending_dispatch
-                    .take()
-                    .expect("checked pending_dispatch");
+                .is_some_and(|r| r.consumer == *consumer && r.generation == *generation);
+            if matches_pending && let Some(req) = coord.pending_dispatch.take() {
                 coord.in_flight = Some(req.clone());
                 coord.fence_notice_active = false;
                 coord.last_error = None;
+                let mut tr = ui.transient.borrow_mut();
+                match consumer {
+                    SearchConsumer::Sidebar => tr.sidebar_search_error = None,
+                    SearchConsumer::Palette => tr.palette_search_error = None,
+                }
                 *ui.active_search.borrow_mut() = Some(req);
             }
         }
@@ -498,11 +526,10 @@ fn on_read_track_accepted(ui: &UiStore, meta: &ReadTrackMeta) {
                     &mut coord.newer_in_flight,
                 ),
             };
-            if pending_slot
+            let matches_pending = pending_slot
                 .as_ref()
-                .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
-            {
-                let req = pending_slot.take().expect("checked pending_slot");
+                .is_some_and(|r| r.consumer == *consumer && r.generation == *generation);
+            if matches_pending && let Some(req) = pending_slot.take() {
                 *inflight_slot = Some(req.clone());
                 coord.fence_notice_active = false;
                 coord.last_error = None;
@@ -540,6 +567,15 @@ fn on_read_track_released(
             if let Some(msg) = reason {
                 coord.fence_notice_active = false;
                 coord.last_error = Some(msg.to_owned());
+                let mut tr = ui.transient.borrow_mut();
+                match consumer {
+                    SearchConsumer::Sidebar => {
+                        tr.sidebar_search_error = Some((*generation, msg.to_owned()));
+                    }
+                    SearchConsumer::Palette => {
+                        tr.palette_search_error = Some((*generation, msg.to_owned()));
+                    }
+                }
             }
             if allow_promote_queued
                 && !coord.is_read_isolated()
@@ -840,6 +876,191 @@ fn try_coalesce_tail_save_draft(
     false
 }
 
+fn shared_interaction_key_for_command(cmd: &UiCommand) -> Option<SharedInteractionKey> {
+    match cmd {
+        UiCommand::ResolveApproval {
+            thread_id,
+            interaction_id,
+            ..
+        }
+        | UiCommand::ResolveApprovalForSession {
+            thread_id,
+            interaction_id,
+            ..
+        } => Some(SharedInteractionKey {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: thread_id.clone(),
+            interaction_id: interaction_id.clone(),
+        }),
+        UiCommand::ResolveRemoteInteraction {
+            host_id,
+            shared_workspace_id,
+            thread_id,
+            interaction_id,
+            action: RemoteInteractionAction::Approval { .. },
+        } => Some(SharedInteractionKey {
+            host_id: Some(host_id.clone()),
+            shared_workspace_id: shared_workspace_id.clone(),
+            thread_id: thread_id.clone(),
+            interaction_id: interaction_id.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn release_terminal_command_locks(
+    ui: &UiStore,
+    cmd: &UiCommand,
+    exhausted_import_ordinal: Option<usize>,
+    reason: &str,
+) {
+    let mut dirty = DirtyFlags::default();
+    if let Some(key) = shared_interaction_key_for_command(cmd) {
+        let unlocked = if let Some(attempt_seq) = ui.take_queued_approval_attempt(&key) {
+            ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason.to_owned())
+        } else {
+            ui.fail_interaction_submission(&key, reason.to_owned())
+        };
+        if unlocked {
+            dirty.workspace = true;
+            dirty.transient = true;
+        }
+    }
+    if matches!(cmd, UiCommand::ImportLocalSessions { .. }) {
+        let batch_seq = exhausted_import_ordinal
+            .and_then(|ord| ui.remove_exhausted_import_batch_at(ord))
+            .unwrap_or_else(|| ui.transient.borrow().import_dispatch_seq);
+        let active_receipt_matches = ui
+            .transient
+            .borrow()
+            .last_import_dispatch_receipt
+            .as_ref()
+            .is_none_or(|r| r.seq == batch_seq);
+        ui.clear_import_dispatch_receipt_if_seq(batch_seq);
+        if active_receipt_matches {
+            ui.record_import_terminal_failure(batch_seq, reason.to_owned());
+            dirty.overlay = true;
+        }
+        dirty.transient = true;
+    }
+    if !dirty.is_empty() {
+        ui.commit_dirty(&dirty);
+    }
+}
+
+fn fail_queued_import_and_approvals_on_disconnect(ui: &UiStore, reason: &str) {
+    let mut dirty = DirtyFlags::default();
+
+    // P1-1 / P1-2: atomically REMOVE undelivered queued approval & import commands from BOTH
+    // `pending_backpressure` and `exhausted_backpressure` BEFORE unlocking their locks/modal,
+    // guaranteeing old commands can NEVER replay after retry or produce duplicate/opposite actions.
+    let mut removed_approval_keys: Vec<SharedInteractionKey> = Vec::new();
+    let mut removed_import_count = 0usize;
+    {
+        let mut pending = ui.pending_backpressure.borrow_mut();
+        let mut kept = Vec::with_capacity(pending.len());
+        for entry in pending.drain(..) {
+            if let Some(key) = shared_interaction_key_for_command(&entry.command) {
+                removed_approval_keys.push(key);
+            } else if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
+                removed_import_count += 1;
+            } else {
+                kept.push(entry);
+            }
+        }
+        *pending = kept;
+    }
+    let removed_exhausted = {
+        let mut exhausted = ui.exhausted_backpressure.borrow_mut();
+        let before = exhausted.len();
+        let mut kept = Vec::with_capacity(before);
+        for entry in exhausted.drain(..) {
+            if let Some(key) = shared_interaction_key_for_command(&entry.command) {
+                removed_approval_keys.push(key);
+            } else if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
+                removed_import_count += 1;
+            } else {
+                kept.push(entry);
+            }
+        }
+        let changed = kept.len() != before;
+        *exhausted = kept;
+        changed
+    };
+    if removed_exhausted {
+        dirty.exhausted_commands = true;
+    }
+
+    for key in removed_approval_keys {
+        let unlocked = if let Some(attempt_seq) = ui.take_queued_approval_attempt(&key) {
+            ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason.to_owned())
+        } else {
+            ui.fail_interaction_submission(&key, reason.to_owned())
+        };
+        if unlocked {
+            dirty.workspace = true;
+            dirty.transient = true;
+        }
+    }
+
+    let removed_import_seqs = ui.drain_all_queued_import_batches();
+    let in_flight_accepted_import_seq = ui
+        .transient
+        .borrow()
+        .last_import_dispatch_receipt
+        .as_ref()
+        .and_then(|r| {
+            matches!(
+                r.outcome,
+                ImportDispatchOutcome::Accepted | ImportDispatchOutcome::QueuedBackpressure
+            )
+            .then_some(r.seq)
+        });
+    let fail_import_seq = removed_import_seqs.last().copied().or_else(|| {
+        if removed_import_count > 0 {
+            in_flight_accepted_import_seq
+                .or_else(|| Some(ui.transient.borrow().import_dispatch_seq))
+        } else {
+            in_flight_accepted_import_seq
+        }
+    });
+    if let Some(batch_seq) = fail_import_seq {
+        ui.clear_import_dispatch_receipt();
+        ui.record_import_terminal_failure(batch_seq, reason.to_owned());
+        dirty.overlay = true;
+        dirty.transient = true;
+    }
+
+    if !dirty.is_empty() {
+        ui.commit_dirty(&dirty);
+    }
+}
+
+fn dispatch_core_command_with_attempt(
+    ui: &UiStore,
+    cmd: UiCommand,
+    approval_attempt_seq: Option<u64>,
+    import_batch_seq: Option<u64>,
+) -> Result<SendDisposition, CommandSendError> {
+    if !has_live_command_transport(ui) {
+        fail_all_reads_on_disconnect(ui, "后台核心命令通道不可用");
+        return Err(CommandSendError::Disconnected);
+    }
+    let approval_key = approval_attempt_seq
+        .and_then(|seq| shared_interaction_key_for_command(&cmd).map(|k| (k, seq)));
+    let res = dispatch_core_command_with(ui, cmd, |c| try_send_to_transport(ui, c));
+    if matches!(res, Err(CommandSendError::Backpressure { .. })) {
+        if let Some((key, attempt_seq)) = approval_key {
+            ui.record_queued_approval_attempt(key, attempt_seq);
+        }
+        if let Some(batch_seq) = import_batch_seq {
+            ui.push_pending_import_batch(batch_seq);
+        }
+    }
+    res
+}
+
 fn dispatch_core_command_with_tracking<F>(
     ui: &UiStore,
     cmd: UiCommand,
@@ -1036,6 +1257,10 @@ where
             // R2-04: any command observing transport disconnect (even a non-read command in Idle)
             // immediately fails and drains all in-flight / queued Search & Page readers!
             fail_all_reads_on_disconnect(ui, "后台核心命令通道已断开");
+            fail_queued_import_and_approvals_on_disconnect(
+                ui,
+                "后台核心命令通道已断开，请重连后重试",
+            );
             if recovery.is_some()
                 && let Some(hook) = ui.recovery_failure_hook.borrow().clone()
             {
@@ -1207,6 +1432,12 @@ where
             Ok(_) => {
                 *ui.transport_disconnected.borrow_mut() = false;
                 sent += 1;
+                if let Some(key) = shared_interaction_key_for_command(&entry.command) {
+                    let _ = ui.take_queued_approval_attempt(&key);
+                }
+                if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
+                    let _ = ui.pop_pending_import_batch();
+                }
                 if let UiCommand::OpenRemoteThread {
                     host_id, thread_id, ..
                 } = &entry.command
@@ -1309,6 +1540,7 @@ where
     // R2-04: release dropped/exhausted/disconnected read slots and enqueue valid successors.
     if disconnected {
         fail_all_reads_on_disconnect(ui, "后台核心在读重试期间断开");
+        fail_queued_import_and_approvals_on_disconnect(ui, "后台核心在重试期间断开，请重连后重试");
     } else {
         for rmeta in disconnected_reads {
             let _ = on_read_track_released(ui, &rmeta, Some("后台核心在读重试期间断开"), false);
@@ -1346,27 +1578,100 @@ where
     }
 
     if !newly_exhausted.is_empty() {
-        let last_kind = newly_exhausted
-            .last()
-            .map(|e| e.command.kind_name())
-            .unwrap_or("Command");
-        ui.exhausted_backpressure
-            .borrow_mut()
-            .extend(newly_exhausted);
-        let next_ex = ui
-            .signals
-            .exhausted_commands_rev
-            .get_untracked()
-            .saturating_add(1);
-        ui.signals.exhausted_commands_rev.set(next_ex);
-        show_backpressure_toast(
-            ui,
-            format!("cmd-backpressure-exhausted:{last_kind}"),
-            ToastTone::Error,
-            format!(
-                "命令 {last_kind} 重试多次仍拥塞，已保留原内容并暂停后续写入，可手动重试或取消"
-            ),
-        );
+        // P1-B: `ImportLocalSessions` and approval commands have no dedicated cancel UI inside
+        // their locked modal/card views; on backpressure exhaustion, atomically drop them instead
+        // of stranding them in `exhausted_backpressure`, unlock their exact batch/attempt lock,
+        // and surface an explicit error Toast so the user can cleanly dismiss or retry once.
+        let mut terminal_exhausted: Vec<BackpressuredCommand> = Vec::new();
+        let mut manual_exhausted: Vec<BackpressuredCommand> = Vec::new();
+        for entry in newly_exhausted {
+            if matches!(entry.command, UiCommand::ImportLocalSessions { .. })
+                || shared_interaction_key_for_command(&entry.command).is_some()
+            {
+                terminal_exhausted.push(entry);
+            } else {
+                manual_exhausted.push(entry);
+            }
+        }
+
+        if !terminal_exhausted.is_empty() {
+            let mut dirty = DirtyFlags::default();
+            let mut toast_msg: Option<(&'static str, String)> = None;
+            for entry in terminal_exhausted {
+                if let Some(key) = shared_interaction_key_for_command(&entry.command) {
+                    let reason = "命令队列背压已耗尽，审批未送达，请重试".to_owned();
+                    let unlocked = if let Some(attempt_seq) = ui.take_queued_approval_attempt(&key)
+                    {
+                        ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason.clone())
+                    } else {
+                        ui.fail_interaction_submission(&key, reason.clone())
+                    };
+                    if unlocked {
+                        dirty.workspace = true;
+                        dirty.transient = true;
+                    }
+                    toast_msg = Some(("cmd-backpressure-exhausted:approval", reason));
+                } else if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
+                    let reason = "命令队列背压已耗尽，导入未送达，请重试".to_owned();
+                    let batch_seq = ui
+                        .pop_pending_import_batch()
+                        .unwrap_or_else(|| ui.transient.borrow().import_dispatch_seq);
+                    let active_receipt_matches = ui
+                        .transient
+                        .borrow()
+                        .last_import_dispatch_receipt
+                        .as_ref()
+                        .is_none_or(|r| r.seq == batch_seq);
+                    ui.clear_import_dispatch_receipt_if_seq(batch_seq);
+                    if active_receipt_matches {
+                        ui.record_import_terminal_failure(batch_seq, reason.clone());
+                    }
+                    dirty.overlay = true;
+                    dirty.transient = true;
+                    toast_msg = Some(("cmd-backpressure-exhausted:import", reason));
+                }
+            }
+            if let Some((dedup_key, msg)) = toast_msg {
+                let id = ui.toast.borrow_mut().show_deduped(
+                    dedup_key,
+                    ToastTone::Error,
+                    msg,
+                    TOAST_DEFAULT_DURATION,
+                    Instant::now(),
+                );
+                ui.signals.toast_action.set(None);
+                ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+                dirty.toast = true;
+            }
+            if !dirty.is_empty() {
+                ui.commit_dirty(&dirty);
+            }
+        }
+
+        if !manual_exhausted.is_empty() {
+            let last_kind = manual_exhausted
+                .last()
+                .map(|e| e.command.kind_name())
+                .unwrap_or("Command");
+            ui.exhausted_backpressure
+                .borrow_mut()
+                .extend(manual_exhausted);
+            let next_ex = ui
+                .signals
+                .exhausted_commands_rev
+                .get_untracked()
+                .saturating_add(1);
+            ui.signals.exhausted_commands_rev.set(next_ex);
+            show_backpressure_toast(
+                ui,
+                format!("cmd-backpressure-exhausted:{last_kind}"),
+                ToastTone::Error,
+                format!(
+                    "命令 {last_kind} 重试多次仍拥塞，已保留原内容并暂停后续写入，可手动重试或取消"
+                ),
+            );
+        }
+        manual_head_blocked = !ui.exhausted_backpressure.borrow().is_empty();
     }
 
     if recovery_disconnected {
@@ -1437,6 +1742,7 @@ where
         restored.extend(pending.drain(..));
         *pending = restored;
     }
+    ui.prepend_exhausted_import_batches_to_pending();
     let next_ex = ui
         .signals
         .exhausted_commands_rev
@@ -1456,12 +1762,18 @@ pub(crate) fn cancel_exhausted_command_with<F>(
 where
     F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
 {
-    let removed = {
+    let (removed, import_ordinal) = {
         let mut list = ui.exhausted_backpressure.borrow_mut();
         if index < list.len() {
-            Some(list.remove(index))
+            let ord = list[..index]
+                .iter()
+                .filter(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }))
+                .count();
+            let entry = list.remove(index);
+            let is_imp = matches!(entry.command, UiCommand::ImportLocalSessions { .. });
+            (Some(entry), is_imp.then_some(ord))
         } else {
-            None
+            (None, None)
         }
     };
     let Some(removed_entry) = removed else {
@@ -1472,6 +1784,12 @@ where
     if let Some(cid) = removed_entry.pending_create_id {
         clear_pending_create_if_matches(ui, cid);
     }
+    release_terminal_command_locks(
+        ui,
+        &removed_entry.command,
+        import_ordinal,
+        "命令背压队列已取消，未送达后台核心",
+    );
     let next_ex = ui
         .signals
         .exhausted_commands_rev
@@ -2680,7 +2998,11 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             // R2-04: closing palette immediately invalidates its search generation and cancels
             // any unaccepted queued Palette search so late replies cannot backfill after reopen.
             invalidate_search_consumer_and_pump(ui, SearchConsumer::Palette);
-            ui.transient.borrow_mut().palette_search_results = None;
+            {
+                let mut tr = ui.transient.borrow_mut();
+                tr.palette_search_results = None;
+                tr.palette_search_error = None;
+            }
             dirty.overlay = true;
             dirty.transient = true;
         }
@@ -2763,7 +3085,11 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 }
                 if closed_palette {
                     invalidate_search_consumer_and_pump(ui, SearchConsumer::Palette);
-                    ui.transient.borrow_mut().palette_search_results = None;
+                    {
+                        let mut tr = ui.transient.borrow_mut();
+                        tr.palette_search_results = None;
+                        tr.palette_search_error = None;
+                    }
                     dirty.transient = true;
                 }
             }
@@ -2844,8 +3170,44 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             let _ = ui.intent_handlers.dispatch(ui, &intent);
         }
         UiIntent::ResolveApproval(decision) => {
+            let key = SharedInteractionKey {
+                host_id: decision.host_id.clone(),
+                shared_workspace_id: decision.shared_workspace_id.clone(),
+                thread_id: decision.thread_id.clone(),
+                interaction_id: decision.interaction_id.clone(),
+            };
+            let Some(attempt_seq) = ui.begin_interaction_submission_with_token(key.clone()) else {
+                let _ = ui.record_approval_dispatch_receipt(
+                    key,
+                    ApprovalDispatchOutcome::Rejected("审批提交中".to_owned()),
+                );
+                dirty.transient = true;
+                ui.commit_dirty(&dirty);
+                return;
+            };
             let cmd = build_approval_command(decision.clone());
-            let _ = dispatch_core_command(ui, cmd);
+            match dispatch_core_command_with_attempt(ui, cmd, Some(attempt_seq), None) {
+                Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+                    let _ =
+                        ui.record_approval_dispatch_receipt(key, ApprovalDispatchOutcome::Accepted);
+                }
+                Err(CommandSendError::Backpressure { .. }) => {
+                    let _ = ui.record_approval_dispatch_receipt(
+                        key,
+                        ApprovalDispatchOutcome::QueuedBackpressure,
+                    );
+                }
+                Err(CommandSendError::Disconnected) => {
+                    let reason = "后台核心通道已断开，审批未送达，请重连后重试".to_owned();
+                    let _ = ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason);
+                    let _ = ui.record_approval_dispatch_receipt(
+                        key,
+                        ApprovalDispatchOutcome::Disconnected,
+                    );
+                }
+            }
+            dirty.workspace = true;
+            dirty.transient = true;
         }
         UiIntent::SubmitQuestion(submission) => {
             let cmd = build_question_command(submission.clone());
@@ -3001,18 +3363,30 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             let (removed, _) = if has_live_command_transport(ui) {
                 cancel_exhausted_command_with(ui, *index, |cmd| try_send_to_transport(ui, cmd))
             } else {
-                let removed = {
+                let (removed, import_ordinal) = {
                     let mut list = ui.exhausted_backpressure.borrow_mut();
                     if *index < list.len() {
-                        Some(list.remove(*index))
+                        let ord = list[..*index]
+                            .iter()
+                            .filter(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }))
+                            .count();
+                        let entry = list.remove(*index);
+                        let is_imp = matches!(entry.command, UiCommand::ImportLocalSessions { .. });
+                        (Some(entry), is_imp.then_some(ord))
                     } else {
-                        None
+                        (None, None)
                     }
                 };
-                if let Some(ref entry) = removed
-                    && let Some(cid) = entry.pending_create_id
-                {
-                    clear_pending_create_if_matches(ui, cid);
+                if let Some(ref entry) = removed {
+                    if let Some(cid) = entry.pending_create_id {
+                        clear_pending_create_if_matches(ui, cid);
+                    }
+                    release_terminal_command_locks(
+                        ui,
+                        &entry.command,
+                        import_ordinal,
+                        "命令背压队列已取消，未送达后台核心",
+                    );
                 }
                 (removed.is_some(), 0)
             };
@@ -3174,6 +3548,62 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 let _ = ui.invalidate_local_new_draft_permission();
                 let _ = dispatch_core_command(ui, (**cmd).clone());
             }
+            UiCommand::ImportLocalSessions { .. } => {
+                let batch_seq = ui.allocate_import_dispatch_seq();
+                match dispatch_core_command_with_attempt(ui, (**cmd).clone(), None, Some(batch_seq))
+                {
+                    Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+                        let _ = ui.record_import_dispatch_receipt_with_seq(
+                            batch_seq,
+                            ImportDispatchOutcome::Accepted,
+                        );
+                    }
+                    Err(CommandSendError::Backpressure { .. }) => {
+                        let _ = ui.record_import_dispatch_receipt_with_seq(
+                            batch_seq,
+                            ImportDispatchOutcome::QueuedBackpressure,
+                        );
+                    }
+                    Err(CommandSendError::Disconnected) => {
+                        let _ = ui.record_import_dispatch_receipt_with_seq(
+                            batch_seq,
+                            ImportDispatchOutcome::Disconnected,
+                        );
+                        ui.record_import_terminal_failure(
+                            batch_seq,
+                            "后台核心通道已断开，导入请求未送达，请重连后重试".to_owned(),
+                        );
+                        dirty.overlay = true;
+                    }
+                }
+                dirty.transient = true;
+            }
+            UiCommand::MarkChangesRead { thread_id } => {
+                let prev_unread = ui
+                    .model
+                    .borrow()
+                    .threads
+                    .iter()
+                    .find(|t| t.id == *thread_id)
+                    .map(|t| t.has_unread_changes)
+                    .unwrap_or(false);
+                let changed = ui.model.borrow_mut().mark_thread_changes_read(thread_id);
+                let res = dispatch_core_command(ui, (**cmd).clone());
+                if matches!(res, Err(CommandSendError::Disconnected)) && changed && prev_unread {
+                    if let Some(thread) = ui
+                        .model
+                        .borrow_mut()
+                        .threads
+                        .iter_mut()
+                        .find(|t| t.id == *thread_id)
+                    {
+                        thread.has_unread_changes = true;
+                    }
+                } else if changed {
+                    dirty.workspace = true;
+                    dirty.sidebar = true;
+                }
+            }
             _ => {
                 let _ = dispatch_core_command(ui, (**cmd).clone());
             }
@@ -3184,7 +3614,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
 }
 
 fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut DirtyFlags) {
-    // 1. F2: run frozen preflight annotation review (fail-closed if annotations present & unverified).
+    // 1. F2 / P1-01: register immutable preflight identity context before invoking reviewers so
+    //    both live drafts and queued submissions carry stable `(draft_key, draft_version,
+    //    queue_item_id, annotations_fingerprint)` even after live composer input is cleared.
     let req = PreflightReviewRequest {
         request_id: ui.next_reveal_request_id(),
         draft_key: payload.draft_key.clone(),
@@ -3193,12 +3625,26 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
         thread_id: payload.thread_id.clone(),
         annotations: payload.annotations.clone(),
     };
+    let queue_item_id = match &payload.submit_source {
+        DraftSubmitSource::Queued { queue_item_id } => Some(queue_item_id.clone()),
+        DraftSubmitSource::Direct | DraftSubmitSource::Steer => None,
+    };
+    let registered_preflight_ctx = !payload.annotations.is_empty() || queue_item_id.is_some();
+    if registered_preflight_ctx {
+        ui.register_preflight_context(PreflightRequestContext {
+            request_id: req.request_id,
+            draft_key: req.draft_key.clone(),
+            draft_version: req.draft_version,
+            queue_item_id,
+            annotations_fingerprint: diff_annotations_fingerprint(&req.annotations),
+        });
+    }
     let reviewer: Rc<dyn crate::contracts::PreflightReviewPort> =
         Rc::clone(&*ui.preflight_review.borrow());
     let preflight = reviewer.review_before_submit(ui, &req);
     if !preflight.is_ready() {
         let reason = match &preflight {
-            PreflightReviewOutcome::Ready => unreachable!(),
+            PreflightReviewOutcome::Ready => String::new(),
             PreflightReviewOutcome::NeedPage { thread_id, .. } => {
                 format!("批注目标消息页尚未加载（{thread_id}），请加载后再发送")
             }
@@ -3208,6 +3654,12 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
             PreflightReviewOutcome::StaleLocked { reason, .. }
             | PreflightReviewOutcome::Blocked { reason } => reason.clone(),
         };
+        if matches!(
+            preflight,
+            PreflightReviewOutcome::StaleLocked { .. } | PreflightReviewOutcome::Blocked { .. }
+        ) {
+            let _ = ui.remove_preflight_context(req.request_id);
+        }
         {
             let mut tr = ui.transient.borrow_mut();
             tr.last_submit_rejection = Some(reason.clone());
@@ -3230,6 +3682,9 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
         dirty.toast = true;
         dirty.transient = true;
         return;
+    }
+    if registered_preflight_ctx {
+        let _ = ui.remove_preflight_context(req.request_id);
     }
     if ui.clear_pending_preflight_review() {
         dirty.transient = true;
@@ -3868,6 +4323,14 @@ fn enqueue_or_dispatch_search(
 ) {
     // R2-04: normalize `page_size == 0` -> `1` at shared coordinator entry to match Core's
     // `K/store/search.rs` so search replies can never fail parameter matching permanently.
+    // P1-14: clear ONLY the initiating consumer's error slot, never clearing sibling consumer errors.
+    {
+        let mut tr = ui.transient.borrow_mut();
+        match consumer {
+            SearchConsumer::Sidebar => tr.sidebar_search_error = None,
+            SearchConsumer::Palette => tr.palette_search_error = None,
+        }
+    }
     let page_size = page_size.max(1);
     let (cancelled_gen, to_send, trigger_resync) = {
         let mut coord = ui.search_coordinator.borrow_mut();

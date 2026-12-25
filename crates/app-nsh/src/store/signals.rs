@@ -128,8 +128,12 @@ pub struct DomainSignals {
     pub background_host_mode: Signal<bool>,
     /// Prompt anchor rail revision (only updated on message/turn boundaries).
     pub prompt_rail_rev: Signal<u64>,
-    /// `/btw` side-explain & scratchpad auxiliary revision.
+    /// Active target identity revision (bumped on every `active_thread_changed`, `P1-05`).
+    pub active_target_rev: Signal<u64>,
+    /// `/btw` side-explain & scratchpad auxiliary structural revision.
     pub aux_rev: Signal<u64>,
+    /// Fine-grained `/btw` streaming delta revision (decoupled from `aux_rev`, `P1-15`).
+    pub btw_stream_rev: Signal<u64>,
     /// Settings window non-streaming domain revision.
     pub settings_rev: Signal<u64>,
     /// Pending annotation reveal request preserved for `210` (`P1-8`).
@@ -192,7 +196,9 @@ impl DomainSignals {
             main_window_hidden: signal(false),
             background_host_mode: signal(background_host_mode),
             prompt_rail_rev: signal(0),
+            active_target_rev: signal(0),
             aux_rev: signal(0),
+            btw_stream_rev: signal(0),
             settings_rev: signal(0),
             pending_reveal_annotation: signal(None),
             active_focus_region: signal(None),
@@ -246,8 +252,14 @@ impl DomainSignals {
             if dirty.prompt_rail {
                 bump(self.prompt_rail_rev);
             }
+            if dirty.active_thread_changed {
+                bump(self.active_target_rev);
+            }
             if dirty.aux {
                 bump(self.aux_rev);
+            }
+            if dirty.btw_stream {
+                bump(self.btw_stream_rev);
             }
             if dirty.settings {
                 bump(self.settings_rev);
@@ -284,6 +296,7 @@ pub struct DirtyFlags {
     pub exhausted_commands: bool,
     pub prompt_rail: bool,
     pub aux: bool,
+    pub btw_stream: bool,
     pub settings: bool,
     pub transient: bool,
     pub needs_page_reload: bool,
@@ -318,6 +331,7 @@ impl DirtyFlags {
             || self.exhausted_commands
             || self.prompt_rail
             || self.aux
+            || self.btw_stream
             || self.settings
             || self.transient
             || self.needs_page_reload

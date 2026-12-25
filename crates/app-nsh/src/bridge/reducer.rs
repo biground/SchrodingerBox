@@ -607,22 +607,45 @@ pub fn reduce(
                     match req.consumer {
                         SearchConsumer::Palette => {
                             if ui.overlays.borrow().palette_open {
-                                ui.transient.borrow_mut().palette_search_results = Some(page);
+                                let mut tr = ui.transient.borrow_mut();
+                                tr.palette_search_results = Some(page);
+                                tr.palette_search_result_seq =
+                                    tr.palette_search_result_seq.saturating_add(1);
+                                tr.palette_search_result_generation = req.generation;
+                                tr.palette_search_error = None;
                                 dirty.overlay = true;
                                 dirty.transient = true;
                             }
                         }
                         SearchConsumer::Sidebar => {
+                            {
+                                let mut tr = ui.transient.borrow_mut();
+                                tr.sidebar_search_results = Some(page.clone());
+                                tr.sidebar_search_result_seq =
+                                    tr.sidebar_search_result_seq.saturating_add(1);
+                                tr.sidebar_search_result_generation = req.generation;
+                                tr.sidebar_search_error = None;
+                            }
                             let append = page.page > 0;
                             ui.model.borrow_mut().apply_search_page(page, append);
                             dirty.sidebar = true;
+                            dirty.transient = true;
                         }
                     }
                 }
             } else if unsolicited_fallback {
+                let sidebar_gen = ui.search_coordinator.borrow().sidebar_generation;
+                {
+                    let mut tr = ui.transient.borrow_mut();
+                    tr.sidebar_search_results = Some(page.clone());
+                    tr.sidebar_search_result_seq = tr.sidebar_search_result_seq.saturating_add(1);
+                    tr.sidebar_search_result_generation = sidebar_gen;
+                    tr.sidebar_search_error = None;
+                }
                 let append = page.page > 0;
                 ui.model.borrow_mut().apply_search_page(page, append);
                 dirty.sidebar = true;
+                dirty.transient = true;
             }
 
             if let Some(next) = next_queued {
@@ -1262,7 +1285,10 @@ pub fn reduce(
                 })
             };
             if let Some(item_id) = real_item_id {
-                dirty.mark_row_meta(RowKey::local(tid, item_id));
+                dirty.mark_row_meta(RowKey::local(tid.clone(), item_id));
+            }
+            if ui.clear_interaction_submissions_matching(None, None, &tid, &interaction_id) > 0 {
+                dirty.transient = true;
             }
             dirty.sidebar = true;
             dirty.workspace = true;
@@ -2425,6 +2451,7 @@ pub fn reduce(
                             dirty.session_tabs = true;
                             dirty.composer = true;
                             dirty.workspace = true;
+                            dirty.prompt_rail = true;
                             dirty.active_thread_changed = true;
                         }
                     }
@@ -2559,6 +2586,8 @@ pub fn reduce(
                 dirty.mark_refresh_mounted_thread(origin, thread_id);
                 dirty.sidebar = true;
                 dirty.workspace = true;
+                dirty.prompt_rail = true;
+                dirty.active_thread_changed = true;
             }
         }
         CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
@@ -2574,6 +2603,7 @@ pub fn reduce(
                 dirty.sidebar = true;
                 dirty.composer = true;
                 dirty.workspace = true;
+                dirty.prompt_rail = true;
                 dirty.active_thread_changed = true;
             }
         }
@@ -2733,7 +2763,16 @@ pub fn reduce(
                 })
             };
             if let Some(item_id) = real_item_id {
-                dirty.mark_row_meta(RowKey::remote(host_id, thread_id, item_id));
+                dirty.mark_row_meta(RowKey::remote(host_id.clone(), thread_id.clone(), item_id));
+            }
+            if ui.clear_interaction_submissions_matching(
+                Some(&host_id),
+                None,
+                &thread_id,
+                &interaction_id,
+            ) > 0
+            {
+                dirty.transient = true;
             }
             dirty.sidebar = true;
             dirty.workspace = true;
@@ -2886,13 +2925,17 @@ pub fn reduce(
             dirty.transient = true;
         }
         CoreEvent::LocalSessionsImported(outcome) => {
-            ui.transient.borrow_mut().last_local_sessions_import =
-                Some(LocalSessionsImportSummary {
+            {
+                let mut tr = ui.transient.borrow_mut();
+                tr.last_local_sessions_import = Some(LocalSessionsImportSummary {
                     imported_count: outcome.imported_count,
                     skipped_duplicate_count: outcome.skipped_duplicate_count,
                     failed_count: outcome.failed_count,
                     errors: outcome.errors,
                 });
+                tr.import_terminal_failure = None;
+                tr.last_import_dispatch_receipt = None;
+            }
             ui.model
                 .borrow_mut()
                 .apply_local_sessions_imported(outcome.workspaces, outcome.imported_threads);
@@ -2930,7 +2973,7 @@ pub fn reduce(
                     error: None,
                 });
             entry.content.push_str(&delta);
-            dirty.aux = true;
+            dirty.btw_stream = true;
         }
         CoreEvent::BtwExplainFinished {
             request_id,
@@ -2952,6 +2995,7 @@ pub fn reduce(
             entry.finished = true;
             entry.ok = ok;
             entry.error = error;
+            dirty.btw_stream = true;
             dirty.aux = true;
         }
         CoreEvent::McpBridgeStatusUpdated(status) => {
@@ -3137,14 +3181,66 @@ pub fn reduce(
                 dirty.composer = true;
                 dirty.transient = true;
             }
-            // R2-04: release failed single-flight search/page slot and pump next valid queued item
-            // through the same tracked read dispatch path!
+            // P1-2: clear active import receipt on terminal Core error so subsequent unrelated
+            // disconnects never fabricate spurious import terminal failures.
+            if base_op == "ImportLocalSessions" {
+                let mut tr = ui.transient.borrow_mut();
+                tr.import_terminal_failure = None;
+                tr.last_import_dispatch_receipt = None;
+                dirty.transient = true;
+            }
+            // P1-07: unlock uniquely matched in-flight shared approval submission on error.
+            if matches!(
+                base_op,
+                "ResolveApproval" | "ResolveApprovalForSession" | "ResolveRemoteInteraction"
+            ) && ui.fail_interaction_submissions_on_core_error(base_op, target_arg, &message) > 0
+            {
+                dirty.workspace = true;
+                dirty.transient = true;
+            }
+            // R2-04 / P1-14: release failed single-flight search/page slot, attribute search errors
+            // strictly to the failed consumer, and pump next valid queued item!
             if base_op == "SearchThreads" {
-                let next_search = {
+                let (failed_consumer, next_search) = {
                     let mut coord = ui.search_coordinator.borrow_mut();
-                    coord.in_flight = None;
+                    let failed_req = coord.in_flight.take().or_else(|| {
+                        let take_pending = coord.pending_dispatch.as_ref().is_some_and(|req| {
+                            !has_queued_read_backpressure(
+                                ui,
+                                &ReadTrackMeta::Search {
+                                    consumer: req.consumer,
+                                    generation: req.generation,
+                                },
+                            )
+                        });
+                        if take_pending {
+                            coord.pending_dispatch.take()
+                        } else {
+                            None
+                        }
+                    });
                     coord.fence_notice_active = false;
                     coord.last_error = Some(format!("{operation}: {message}"));
+                    let failed_consumer = if let Some(ref failed) = failed_req {
+                        let mut tr = ui.transient.borrow_mut();
+                        match failed.consumer {
+                            SearchConsumer::Palette => {
+                                if failed.generation == coord.palette_generation {
+                                    tr.palette_search_error =
+                                        Some((failed.generation, message.clone()));
+                                }
+                            }
+                            SearchConsumer::Sidebar => {
+                                if failed.generation == coord.sidebar_generation {
+                                    tr.sidebar_search_error =
+                                        Some((failed.generation, message.clone()));
+                                }
+                            }
+                        }
+                        Some(failed.consumer)
+                    } else {
+                        None
+                    };
                     let next = if !coord.is_busy() {
                         coord.take_next_queued()
                     } else {
@@ -3156,8 +3252,19 @@ pub fn reduce(
                     } else if !coord.is_busy() {
                         *ui.active_search.borrow_mut() = None;
                     }
-                    next
+                    (failed_consumer, next)
                 };
+                match failed_consumer {
+                    Some(SearchConsumer::Palette) => {
+                        dirty.overlay = true;
+                        dirty.transient = true;
+                    }
+                    Some(SearchConsumer::Sidebar) => {
+                        dirty.sidebar = true;
+                        dirty.transient = true;
+                    }
+                    None => {}
+                }
                 if let Some(next) = next_search {
                     let read_track = ReadTrackMeta::Search {
                         consumer: next.consumer,
@@ -3261,6 +3368,10 @@ pub fn reduce(
             effects.push(EffectRequest::StopPump);
             dirty.app = true;
         }
+    }
+
+    if dirty.active_thread_changed {
+        dirty.prompt_rail = true;
     }
 
     if let Some(ev) = observer_clone {

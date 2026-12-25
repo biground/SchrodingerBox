@@ -28,7 +28,7 @@ pub mod tree;
 mod tests;
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use nsh_core::prelude::*;
@@ -37,8 +37,46 @@ use workbench_core::command::CoreEvent;
 use crate::contracts::{FeatureCtx, OverlayDismissTarget, PaletteCommandSpec, UiIntent};
 use crate::shell::layout::{NARROW_DRAWER_BREAKPOINT, compute_shell_metrics};
 use crate::shell::shortcuts::ShellFocusRegion;
+use crate::store::UiStore;
 use crate::theme::{NshTheme, current_theme};
 use crate::window::SettingsSection;
+
+thread_local! {
+    /// Stores with a one-shot deferred `sidebar.focus_search` request waiting for the expanded
+    /// sidebar or narrow drawer search input to mount on the next frame (`P2-5`).
+    static PENDING_FOCUS_SEARCH: RefCell<Vec<Weak<UiStore>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Arms the one-shot deferred search-box focus request for `store` (`P2-5`).
+pub fn mark_pending_focus_search(store: &Rc<UiStore>) {
+    PENDING_FOCUS_SEARCH.with(|cell| {
+        let mut list = cell.borrow_mut();
+        list.retain(|w| w.strong_count() > 0);
+        if !list.iter().any(|w| w.as_ptr() == Rc::as_ptr(store)) {
+            list.push(Rc::downgrade(store));
+        }
+    });
+}
+
+/// Returns `true` when `store` has an unconsumed deferred `sidebar.focus_search` request (`P2-5`).
+pub fn has_pending_focus_search(store: &Rc<UiStore>) -> bool {
+    PENDING_FOCUS_SEARCH.with(|cell| {
+        let mut list = cell.borrow_mut();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().any(|w| w.as_ptr() == Rc::as_ptr(store))
+    })
+}
+
+/// Clears and returns whether `store` had a pending deferred `sidebar.focus_search` request (`P2-5`).
+pub fn take_pending_focus_search(store: &Rc<UiStore>) -> bool {
+    PENDING_FOCUS_SEARCH.with(|cell| {
+        let mut list = cell.borrow_mut();
+        list.retain(|w| w.strong_count() > 0);
+        let before = list.len();
+        list.retain(|w| w.as_ptr() != Rc::as_ptr(store));
+        list.len() != before
+    })
+}
 
 pub use menus::{open_workspace_menu_target_with, render_active_sidebar_menus};
 pub use modals::{
@@ -119,6 +157,7 @@ pub fn install(cx: &FeatureCtx) {
     // 3. Register intent handler for sidebar menus, modals, and Esc dismissals.
     {
         let handler_state = Rc::clone(&state);
+        let handler_store = Rc::downgrade(&cx.store);
         cx.register_intent_handler("sidebar-206", move |ui, intent| match intent {
             UiIntent::OpenNewThreadMenu => {
                 handler_state.open_new_thread_menu(ui);
@@ -191,9 +230,28 @@ pub fn install(cx: &FeatureCtx) {
                 action,
                 payload: _,
             } if *domain == "sidebar" => match action.as_str() {
-                "focus_search" => {
+                "focus_search" | "focus_filter" => {
+                    let narrow =
+                        ui.signals.viewport_width.get_untracked() < NARROW_DRAWER_BREAKPOINT;
+                    let was_hidden = if narrow {
+                        !ui.signals.narrow_sidebar_drawer_open.get_untracked()
+                    } else {
+                        ui.signals.sidebar_collapsed.get_untracked()
+                    };
+                    if narrow {
+                        ui.signals.narrow_sidebar_drawer_open.set(true);
+                    } else if ui.signals.sidebar_collapsed.get_untracked() {
+                        ui.layout.borrow_mut().sidebar_user_open = true;
+                        ui.signals.sidebar_collapsed.set(false);
+                    }
                     let narrow_open = ui.signals.narrow_sidebar_drawer_open.get_untracked();
-                    handler_state.focus_sidebar_landmark(narrow_open)
+                    if was_hidden || !handler_state.focus_sidebar_landmark(narrow_open) {
+                        if let Some(store_rc) = handler_store.upgrade() {
+                            mark_pending_focus_search(&store_rc);
+                        }
+                        handler_state.bump_local_rev();
+                    }
+                    true
                 }
                 "close_all_menus" => {
                     handler_state.close_all_menus(ui);
@@ -202,6 +260,78 @@ pub fn install(cx: &FeatureCtx) {
                 "toggle_active_filter" => {
                     let next = !handler_state.inbox_only.get_untracked();
                     handler_state.inbox_only.set(next);
+                    true
+                }
+                _ => false,
+            },
+            UiIntent::Custom {
+                domain,
+                action,
+                payload: _,
+            } if *domain == "palette" && action.starts_with("sidebar.") => match action.as_str() {
+                "sidebar.toggle" => {
+                    let vw = ui.signals.viewport_width.get_untracked();
+                    if vw < NARROW_DRAWER_BREAKPOINT {
+                        let next_open = !ui.signals.narrow_sidebar_drawer_open.get_untracked();
+                        ui.signals.narrow_sidebar_drawer_open.set(next_open);
+                    } else {
+                        let collapsed = !ui.signals.sidebar_collapsed.get_untracked();
+                        ui.layout.borrow_mut().sidebar_user_open = !collapsed;
+                        ui.signals.sidebar_collapsed.set(collapsed);
+                    }
+                    handler_state.bump_local_rev();
+                    true
+                }
+                "sidebar.focus_search" => {
+                    let narrow =
+                        ui.signals.viewport_width.get_untracked() < NARROW_DRAWER_BREAKPOINT;
+                    let was_hidden = if narrow {
+                        !ui.signals.narrow_sidebar_drawer_open.get_untracked()
+                    } else {
+                        ui.signals.sidebar_collapsed.get_untracked()
+                    };
+                    if narrow {
+                        ui.signals.narrow_sidebar_drawer_open.set(true);
+                    } else if ui.signals.sidebar_collapsed.get_untracked() {
+                        ui.layout.borrow_mut().sidebar_user_open = true;
+                        ui.signals.sidebar_collapsed.set(false);
+                    }
+                    let narrow_open = ui.signals.narrow_sidebar_drawer_open.get_untracked();
+                    if was_hidden || !handler_state.focus_sidebar_landmark(narrow_open) {
+                        if let Some(store_rc) = handler_store.upgrade() {
+                            mark_pending_focus_search(&store_rc);
+                        }
+                    }
+                    handler_state.bump_local_rev();
+                    true
+                }
+                "sidebar.new_thread_menu" => {
+                    let narrow =
+                        ui.signals.viewport_width.get_untracked() < NARROW_DRAWER_BREAKPOINT;
+                    if narrow {
+                        ui.signals.narrow_sidebar_drawer_open.set(true);
+                    } else if ui.signals.sidebar_collapsed.get_untracked() {
+                        ui.layout.borrow_mut().sidebar_user_open = true;
+                        ui.signals.sidebar_collapsed.set(false);
+                    }
+                    handler_state.open_new_thread_menu(ui);
+                    true
+                }
+                "sidebar.add_workspace" => {
+                    let narrow =
+                        ui.signals.viewport_width.get_untracked() < NARROW_DRAWER_BREAKPOINT;
+                    if narrow {
+                        ui.signals.narrow_sidebar_drawer_open.set(true);
+                    } else if ui.signals.sidebar_collapsed.get_untracked() {
+                        ui.layout.borrow_mut().sidebar_user_open = true;
+                        ui.signals.sidebar_collapsed.set(false);
+                    }
+                    handler_state.open_add_workspace_menu(ui);
+                    true
+                }
+                "sidebar.open_peers" => {
+                    ui.signals.settings_section.set(SettingsSection::Peers);
+                    ui.signals.settings_open.set(true);
                     true
                 }
                 _ => false,
@@ -228,30 +358,40 @@ pub fn install(cx: &FeatureCtx) {
             }
             CoreEvent::SearchResults(page) => {
                 let landed_on_sidebar = {
-                    let model = ui.model.borrow();
-                    let ids_match = model.sqlite_search_result_ids.as_ref().is_some_and(|ids| {
-                        page.threads
-                            .iter()
-                            .all(|t| ids.iter().any(|id| id == &t.id))
-                    });
-                    let meta_matches = model.search_page == page.page
-                        && model.search_total_matches == page.total_matches
-                        && model.search_has_more == page.has_more;
-                    let is_sidebar_page_size =
-                        page.page_size == workbench_core::model::DEFAULT_THREAD_SEARCH_PAGE_SIZE;
-                    let matches_palette_slot = ui
-                        .transient
-                        .borrow()
-                        .palette_search_results
-                        .as_ref()
-                        .is_some_and(|p| {
-                            p.query == page.query
-                                && p.inbox_only == page.inbox_only
-                                && p.page == page.page
-                                && p.page_size == page.page_size
-                                && p.total_matches == page.total_matches
+                    let tr = ui.transient.borrow();
+                    let matches_sidebar_slot =
+                        tr.sidebar_search_results.as_ref().is_some_and(|s| {
+                            s.query == page.query
+                                && s.inbox_only == page.inbox_only
+                                && s.page == page.page
+                                && s.page_size == page.page_size
+                                && s.total_matches == page.total_matches
                         });
-                    ids_match && meta_matches && (is_sidebar_page_size || !matches_palette_slot)
+                    if matches_sidebar_slot {
+                        true
+                    } else {
+                        let model = ui.model.borrow();
+                        let ids_match =
+                            model.sqlite_search_result_ids.as_ref().is_some_and(|ids| {
+                                page.threads
+                                    .iter()
+                                    .all(|t| ids.iter().any(|id| id == &t.id))
+                            });
+                        let meta_matches = model.search_page == page.page
+                            && model.search_total_matches == page.total_matches
+                            && model.search_has_more == page.has_more;
+                        let is_sidebar_page_size = page.page_size
+                            == workbench_core::model::DEFAULT_THREAD_SEARCH_PAGE_SIZE;
+                        let matches_palette_slot =
+                            tr.palette_search_results.as_ref().is_some_and(|p| {
+                                p.query == page.query
+                                    && p.inbox_only == page.inbox_only
+                                    && p.page == page.page
+                                    && p.page_size == page.page_size
+                                    && p.total_matches == page.total_matches
+                            });
+                        ids_match && meta_matches && (is_sidebar_page_size || !matches_palette_slot)
+                    }
                 };
                 if landed_on_sidebar {
                     obs_state.record_confirmed_sqlite_search(&page.query, page.inbox_only);
@@ -271,9 +411,78 @@ pub fn install(cx: &FeatureCtx) {
         });
     }
 
-    // 5. Register sidebar palette commands (`213` consumes).
+    // 5. Register executable sidebar palette commands (`213` consumes, `P1-12`).
     for spec in sidebar_palette_commands() {
-        cx.ports.palette_commands.register(spec);
+        let cmd_id = spec.id;
+        cx.ports
+            .palette_commands
+            .register_with_handler(spec, move |exec_cx| {
+                execute_sidebar_palette_command(exec_cx, cmd_id);
+            });
+    }
+}
+
+/// Executes one of the 5 registered `sidebar.*` command palette actions (`P1-12`).
+pub fn execute_sidebar_palette_command(cx: &FeatureCtx, id: &str) -> bool {
+    let state = sidebar_state_for(&cx.store);
+    let narrow = cx.store.signals.viewport_width.get_untracked() < NARROW_DRAWER_BREAKPOINT;
+    let ensure_sidebar_visible = || {
+        if narrow {
+            if !cx.store.signals.narrow_sidebar_drawer_open.get_untracked() {
+                cx.dispatch(UiIntent::ToggleSidebar);
+            }
+        } else if cx.store.signals.sidebar_collapsed.get_untracked() {
+            cx.dispatch(UiIntent::ToggleSidebar);
+        }
+    };
+    match id {
+        "sidebar.toggle" => {
+            cx.dispatch(UiIntent::ToggleSidebar);
+            true
+        }
+        "sidebar.focus_search" => {
+            let was_hidden = if narrow {
+                !cx.store.signals.narrow_sidebar_drawer_open.get_untracked()
+            } else {
+                cx.store.signals.sidebar_collapsed.get_untracked()
+            };
+            ensure_sidebar_visible();
+            let narrow_open = cx.store.signals.narrow_sidebar_drawer_open.get_untracked();
+            if was_hidden {
+                // P2-5: search input mounts on the next frame after expanding collapsed rail or
+                // opening the narrow drawer; arm a one-shot deferred focus flag and trigger refresh.
+                mark_pending_focus_search(&cx.store);
+                state.bump_local_rev();
+                if try_os().is_none() {
+                    let _ = cx
+                        .ports
+                        .focus_consumers
+                        .focus_region(ShellFocusRegion::Sidebar);
+                }
+            } else if !state.focus_sidebar_landmark(narrow_open) {
+                mark_pending_focus_search(&cx.store);
+                let _ = cx
+                    .ports
+                    .focus_consumers
+                    .focus_region(ShellFocusRegion::Sidebar);
+            }
+            true
+        }
+        "sidebar.new_thread_menu" => {
+            ensure_sidebar_visible();
+            cx.dispatch(UiIntent::OpenNewThreadMenu);
+            true
+        }
+        "sidebar.add_workspace" => {
+            ensure_sidebar_visible();
+            cx.dispatch(UiIntent::OpenWorkspacePicker);
+            true
+        }
+        "sidebar.open_peers" => {
+            cx.dispatch(UiIntent::OpenSettings(SettingsSection::Peers));
+            true
+        }
+        _ => false,
     }
 }
 
@@ -342,7 +551,13 @@ pub fn render_sidebar_full_content(
     let inbox_only = state.inbox_only.get();
     let use_sqlite_results = state.sqlite_search_matches(&query_str, inbox_only);
     let descendant_counts = cx.store.transient.borrow().thread_descendant_counts.clone();
-    let search_error = cx.store.search_coordinator.borrow().last_error.clone();
+    let search_error = cx
+        .store
+        .transient
+        .borrow()
+        .sidebar_search_error
+        .as_ref()
+        .map(|(_, msg)| msg.clone());
 
     let (
         search_bar,
@@ -462,6 +677,48 @@ pub fn render_sidebar_full_content(
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
     let hover_bg = theme.hover;
     let cx_peers = cx.clone();
+
+    // P2-5 / P2-2: in live OS sessions (`try_os().is_some()`), never consume `pending_focus_search`
+    // synchronously during render construction (when `focus_target` may still reference the old
+    // collapsed rail button); wait one frame until the newly mounted search input attaches, and
+    // never fall back from narrow drawer to the main rail `focus_target`.
+    if has_pending_focus_search(&cx.store) {
+        if try_os().is_some() {
+            let store_f = Rc::clone(&cx.store);
+            let state_f = Rc::clone(state);
+            let ports_f = Rc::clone(&cx.ports);
+            cx.store.app_owner.run(move || {
+                spawn(async move {
+                    timer(Duration::from_millis(16)).await;
+                    if !take_pending_focus_search(&store_f) {
+                        return;
+                    }
+                    let focused = if in_narrow_drawer {
+                        if let Some(narrow_ref) = *state_f.narrow_focus_target.borrow()
+                            && narrow_ref.node().is_some()
+                        {
+                            narrow_ref.focus();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        state_f.focus_sidebar_landmark(false)
+                    };
+                    if !focused && !in_narrow_drawer {
+                        let _ = ports_f
+                            .focus_consumers
+                            .focus_region(ShellFocusRegion::Sidebar);
+                    }
+                });
+            });
+        } else if take_pending_focus_search(&cx.store) {
+            let _ = cx
+                .ports
+                .focus_consumers
+                .focus_region(ShellFocusRegion::Sidebar);
+        }
+    }
 
     let footer = view()
         .test_id("sidebar-footer")

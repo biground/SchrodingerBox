@@ -20,16 +20,58 @@ use nsh_core::prelude::*;
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DiscoveredLocalSession, HarnessKind, LocalSessionImportItem, LocalSessionImportOutcome,
-    LocalSessionScanSummary, normalize_local_workspace_path, split_search_terms,
+    LocalSessionScanSummary, WorkbenchStore, normalize_local_workspace_path, split_search_terms,
 };
 
 use crate::contracts::{FeatureCtx, OverlayDismissTarget, UiIntent};
+use crate::store::ImportDispatchOutcome;
 use crate::theme::{NshTheme, ToastTone, current_theme};
 
 use super::{
     CommandsFeatureState, code_font_px, show_local_toast, sync_overlay_composing_flag, ui_font_px,
     ui_primary_font_px,
 };
+
+/// Complete target identity snapshot captured when submitting an import batch (`P2-04`).
+///
+/// Accurately distinguishes blank local new-thread drafts, specific local threads, and remote
+/// threads across hosts/shared workspaces so late outcomes never hijack a switched target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportOriginTarget {
+    pub is_remote: bool,
+    pub host_id: Option<String>,
+    pub shared_workspace_id: Option<String>,
+    pub local_thread_id: Option<String>,
+    pub batch_seq: u64,
+}
+
+impl ImportOriginTarget {
+    /// Captures the exact active display target from `model` for batch `batch_seq`.
+    pub fn capture(model: &WorkbenchStore, batch_seq: u64) -> Self {
+        if let Some(remote) = model.active_remote_thread.as_ref() {
+            Self {
+                is_remote: true,
+                host_id: Some(remote.host_id.clone()),
+                shared_workspace_id: Some(remote.shared_workspace_id.clone()),
+                local_thread_id: Some(remote.summary.thread_id.clone()),
+                batch_seq,
+            }
+        } else {
+            Self {
+                is_remote: false,
+                host_id: None,
+                shared_workspace_id: None,
+                local_thread_id: model.active_thread_id.clone(),
+                batch_seq,
+            }
+        }
+    }
+
+    /// Returns `true` strictly when the active display target in `model` still equals `self`.
+    pub fn matches_current(&self, model: &WorkbenchStore) -> bool {
+        Self::capture(model, self.batch_seq) == *self
+    }
+}
 
 /// View-model state for the "扫描并导入本地会话" modal (`WO-213`).
 #[derive(Debug, Clone, Default)]
@@ -48,9 +90,12 @@ pub struct ImportSessionsModalState {
     pub current_workspace_path: Option<String>,
     pub error_message: Option<String>,
     pub last_import_summary: Option<String>,
-    /// Active thread snapshot captured when submitting an import batch so late responses
-    /// never hijack a thread the user manually switched to in the meantime.
+    /// Legacy local active-thread mirror kept in sync with [`Self::import_origin_target`].
     pub import_origin_thread_id: Option<String>,
+    /// Full local/remote/blank target identity + batch sequence captured at submit (`P2-04`).
+    pub import_origin_target: Option<ImportOriginTarget>,
+    /// Last terminal import failure sequence already consumed by this modal (`P1-13`).
+    pub last_consumed_terminal_failure_seq: u64,
 }
 
 /// Normalizes a workspace path for equality comparison with platform semantics.
@@ -160,6 +205,7 @@ impl ImportSessionsModalState {
         self.error_message = None;
         self.last_import_summary = None;
         self.import_origin_thread_id = None;
+        self.import_origin_target = None;
         self.selected_keys.clear();
         self.engine_filter = None;
         self.query.clear();
@@ -168,12 +214,22 @@ impl ImportSessionsModalState {
             only_current_workspace && self.current_workspace_path.is_some();
     }
 
-    /// Resets transient modal flags upon close.
+    /// Resets transient modal flags and clears any pending import origin upon close (`P2-04`).
     pub fn on_closed(&mut self) {
         self.open = false;
         self.scanning = false;
         self.importing = false;
         self.is_composing = false;
+        self.import_origin_thread_id = None;
+        self.import_origin_target = None;
+    }
+
+    /// Clears import lock and origin snapshot upon terminal failure (disconnect / cancel / error).
+    pub fn fail_import_batch(&mut self, reason: String) {
+        self.importing = false;
+        self.import_origin_thread_id = None;
+        self.import_origin_target = None;
+        self.error_message = Some(reason);
     }
 
     /// Applies a read-only scan summary while preserving selections only for still-importable items.
@@ -356,6 +412,9 @@ pub fn rescan_local_sessions(cx: &FeatureCtx, state: &CommandsFeatureState) {
 }
 
 /// Submits the deduplicated batch of selected importable sessions to `CoreRuntime`.
+///
+/// Inspects the authoritative parent-layer [`crate::store::ImportDispatchReceipt`] immediately
+/// after dispatch (`P1-13`): never latches `importing = true` on `Disconnected` / `Rejected`.
 pub fn submit_import_selected_sessions(cx: &FeatureCtx, state: &CommandsFeatureState) {
     let items = {
         let imp = state.import_sessions.borrow();
@@ -369,20 +428,79 @@ pub fn submit_import_selected_sessions(cx: &FeatureCtx, state: &CommandsFeatureS
         return;
     }
 
-    let origin_tid = cx.store.model.borrow().active_thread_id.clone();
+    let prev_seq = cx.store.transient.borrow().import_dispatch_seq;
+    let (origin_tid, origin_target) = {
+        let model = cx.store.model.borrow();
+        let tid = if model.active_remote_thread.is_some() {
+            None
+        } else {
+            model.active_thread_id.clone()
+        };
+        let target = ImportOriginTarget::capture(&model, prev_seq.saturating_add(1));
+        (tid, target)
+    };
+
     {
         let mut imp = state.import_sessions.borrow_mut();
         imp.error_message = None;
         imp.last_import_summary = None;
-        imp.import_origin_thread_id = origin_tid;
-        if cx.store.core.is_some() {
-            imp.importing = true;
-        }
     }
-    state.bump_ui();
+
     cx.dispatch(UiIntent::DispatchCore(Box::new(
         UiCommand::ImportLocalSessions { items, roots: None },
     )));
+
+    let receipt = {
+        let tr = cx.store.transient.borrow();
+        if tr.import_dispatch_seq > prev_seq {
+            tr.last_import_dispatch_receipt.clone()
+        } else {
+            None
+        }
+    };
+
+    match receipt {
+        Some(r) => match r.outcome {
+            ImportDispatchOutcome::Accepted | ImportDispatchOutcome::QueuedBackpressure => {
+                let mut imp = state.import_sessions.borrow_mut();
+                imp.importing = true;
+                imp.import_origin_thread_id = origin_tid;
+                imp.import_origin_target = Some(ImportOriginTarget {
+                    batch_seq: r.seq,
+                    ..origin_target
+                });
+            }
+            ImportDispatchOutcome::Disconnected => {
+                let msg = "后台核心通道已断开，未能提交导入请求，请重连后重试".to_owned();
+                {
+                    let mut imp = state.import_sessions.borrow_mut();
+                    imp.last_consumed_terminal_failure_seq =
+                        imp.last_consumed_terminal_failure_seq.max(r.seq);
+                    imp.fail_import_batch(msg.clone());
+                }
+                show_local_toast(&cx.store, ToastTone::Error, msg);
+            }
+            ImportDispatchOutcome::Rejected(reason) => {
+                {
+                    let mut imp = state.import_sessions.borrow_mut();
+                    imp.last_consumed_terminal_failure_seq =
+                        imp.last_consumed_terminal_failure_seq.max(r.seq);
+                    imp.fail_import_batch(reason.clone());
+                }
+                show_local_toast(&cx.store, ToastTone::Error, reason);
+            }
+        },
+        None => {
+            // Mock `cx.emit` path without `bridge::dispatch`: keep historical fallback behavior.
+            let mut imp = state.import_sessions.borrow_mut();
+            imp.import_origin_thread_id = origin_tid;
+            imp.import_origin_target = Some(origin_target);
+            if cx.store.core.is_some() {
+                imp.importing = true;
+            }
+        }
+    }
+    state.bump_ui();
 }
 
 /// Opens an already-imported local thread from the import modal, guarding archived sessions.
@@ -800,11 +918,28 @@ pub fn render_import_sessions_overlay(
                     .gap(px(4.))
                     .child(top_bar)
                     .child(
-                        text(SharedString::from(format!("当前工作区过滤：{ws_path}")))
-                            .truncate()
-                            .text_size(code_font_px(&theme))
-                            .font_family(theme.fonts.mono_stack.clone())
-                            .text_color(theme.text_muted),
+                        view()
+                            .test_id("import-current-workspace-filter-row")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .min_w(px(0.))
+                            .child(
+                                text("当前工作区过滤：")
+                                    .flex_shrink_0()
+                                    .text_size(ui_font_px(&theme))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                text(SharedString::from(ws_path))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(code_font_px(&theme))
+                                    .font_family(theme.fonts.mono_stack.clone())
+                                    .text_color(theme.text_muted),
+                            ),
                     )
                     .into_element()
             } else {
@@ -1177,7 +1312,7 @@ fn render_import_body(
     let scanning = imp.scanning;
     let importing = imp.importing;
     let skipped_count = imp.skipped_count;
-    let skipped_samples_preview: Option<String> = if imp.skipped_samples.is_empty() {
+    let skipped_samples_preview: Option<(String, bool)> = if imp.skipped_samples.is_empty() {
         None
     } else {
         let preview = imp
@@ -1187,11 +1322,7 @@ fn render_import_body(
             .cloned()
             .collect::<Vec<_>>()
             .join(" · ");
-        Some(if imp.skipped_samples.len() > 2 {
-            format!("样本：{preview} 等")
-        } else {
-            format!("样本：{preview}")
-        })
+        Some((preview, imp.skipped_samples.len() > 2))
     };
     let hover_bg = theme.hover;
     let store_list_h = Rc::clone(&cx.store);
@@ -1233,13 +1364,38 @@ fn render_import_body(
                             .text_color(theme.caution_ink),
                         ),
                 )
-                .when_some(skipped_samples_preview, |el, sample| {
+                .when_some(skipped_samples_preview, |el, (sample_paths, has_more)| {
                     el.child(
-                        text(SharedString::from(sample))
-                            .truncate()
-                            .text_size(code_font_px(theme))
-                            .font_family(theme.fonts.mono_stack.clone())
-                            .text_color(theme.text_faint),
+                        view()
+                            .test_id("import-skipped-samples-row")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .min_w(px(0.))
+                            .child(
+                                text("样本：")
+                                    .flex_shrink_0()
+                                    .text_size(ui_font_px(theme))
+                                    .text_color(theme.text_faint),
+                            )
+                            .child(
+                                text(SharedString::from(sample_paths))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(code_font_px(theme))
+                                    .font_family(theme.fonts.mono_stack.clone())
+                                    .text_color(theme.text_faint),
+                            )
+                            .when(has_more, |row| {
+                                row.child(
+                                    text("等")
+                                        .flex_shrink_0()
+                                        .text_size(ui_font_px(theme))
+                                        .text_color(theme.text_faint),
+                                )
+                            }),
                     )
                 }),
         );
@@ -1407,13 +1563,20 @@ fn render_import_body(
                                     theme.text
                                 }),
                         )
-                        .child(
+                        .child(if session.workspace_path.is_empty() {
+                            text(SharedString::from(ws_display))
+                                .truncate()
+                                .text_size(ui_font_px(theme))
+                                .text_color(theme.text_faint)
+                                .into_element()
+                        } else {
                             text(SharedString::from(ws_display))
                                 .truncate()
                                 .text_size(code_font_px(theme))
                                 .font_family(theme.fonts.mono_stack.clone())
-                                .text_color(theme.text_faint),
-                        ),
+                                .text_color(theme.text_faint)
+                                .into_element()
+                        }),
                 )
                 .child(
                     view()

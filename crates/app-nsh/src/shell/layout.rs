@@ -306,6 +306,7 @@ pub fn render_workbench_shell(cx: FeatureCtx) -> AnyElement {
         let cx_rail = cx.clone();
         dynamic(move || {
             let _ = store_rail.signals.prompt_rail_rev.get();
+            let _ = store_rail.signals.active_target_rev.get();
             let metrics = current_shell_metrics(&store_rail);
             let vw = store_rail.signals.viewport_width.get();
             let cx_jump = cx_rail.clone();

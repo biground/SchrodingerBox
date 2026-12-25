@@ -6,6 +6,8 @@
 //! Settings close interceptors (`214`), F6 focus consumers, and every typed slot factory.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
 use std::rc::Rc;
 
 use nsh_base::{TableScrollContext, TextViewAnnotations};
@@ -13,7 +15,9 @@ use nsh_core::element::Scroll;
 use nsh_core::prelude::*;
 use workbench_core::command::CoreEvent;
 use workbench_core::layout::RightPanelTab;
-use workbench_core::model::{DraftAnnotation, InteractionCard, TranscriptItem};
+use workbench_core::model::{
+    DraftAnnotation, InteractionCard, TranscriptItem, parse_file_preview_annotation_target,
+};
 
 use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::{RowKey, UiStore};
@@ -198,6 +202,193 @@ pub fn is_diff_annotation(annotation: &DraftAnnotation) -> bool {
     annotation
         .target_item_id
         .starts_with(DIFF_ANNOTATION_TARGET_PREFIX)
+}
+
+/// Standard synthetic quote target ID for `/btw` conclusion citations (`212` / `P1-02`).
+pub const SYNTHETIC_QUOTE_BTW_CONCLUSION: &str = "btw-conclusion";
+
+/// Legacy synthetic quote target ID for `/btw` conclusion citations (`210` / `P1-02`).
+pub const SYNTHETIC_QUOTE_BTW_CONCLUSION_LEGACY: &str = "workbench-btw-conclusion";
+
+/// Standard synthetic quote target ID for Scratchpad note citations (`212` / `P1-02`).
+pub const SYNTHETIC_QUOTE_SCRATCHPAD_NOTE: &str = "scratchpad-note";
+
+const SYNTHETIC_QUOTE_FILE_PREVIEW_LEGACY_PREFIX: &str = "workbench-file-preview|";
+
+fn is_known_synthetic_quote_target_id(target_item_id: &str) -> bool {
+    target_item_id == SYNTHETIC_QUOTE_BTW_CONCLUSION
+        || target_item_id == SYNTHETIC_QUOTE_BTW_CONCLUSION_LEGACY
+        || target_item_id == SYNTHETIC_QUOTE_SCRATCHPAD_NOTE
+        || parse_file_preview_annotation_target(target_item_id).is_some()
+        || target_item_id
+            .strip_prefix(SYNTHETIC_QUOTE_FILE_PREVIEW_LEGACY_PREFIX)
+            .is_some_and(|rest| !rest.trim().is_empty())
+}
+
+/// Validates whether `ann` is a structurally sound known synthetic quote (`P1-02`).
+///
+/// Strictly rejects any unknown `target_item_id` or malformed span so real corrupted transcript
+/// annotations are NEVER silently allowed through preflight.
+pub fn is_known_synthetic_quote_annotation(ann: &DraftAnnotation) -> bool {
+    if ann.id.trim().is_empty() || ann.source_start >= ann.source_end || ann.quote.trim().is_empty()
+    {
+        return false;
+    }
+    if !is_known_synthetic_quote_target_id(&ann.target_item_id) {
+        return false;
+    }
+    ann.all_spans().all(|(span_tid, span_range)| {
+        !span_tid.trim().is_empty()
+            && span_range.start < span_range.end
+            && is_known_synthetic_quote_target_id(span_tid)
+    })
+}
+
+/// Shared custom-intent domain for `212` (`features/auxiliary`, `P1-04`).
+pub const ACTION_DOMAIN_AUXILIARY: &str = "auxiliary";
+
+/// Shared custom-intent action routing a real transcript selection into `/btw` (`207/210 -> 212`, `P1-04`).
+pub const ACTION_ENQUEUE_BTW_SELECTION: &str = "enqueue_btw_selection";
+
+/// Structured payload for `UiIntent::Custom { domain: ACTION_DOMAIN_AUXILIARY, action: ACTION_ENQUEUE_BTW_SELECTION }` (`P1-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtwSelectionPayload {
+    pub host_id: Option<String>,
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub item_id: String,
+    pub item_seq: Option<i64>,
+    pub start_utf16: usize,
+    pub end_utf16: usize,
+    pub selected_text: String,
+}
+
+impl BtwSelectionPayload {
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "host_id": self.host_id,
+            "shared_workspace_id": self.shared_workspace_id,
+            "thread_id": self.thread_id,
+            "item_id": self.item_id,
+            "item_seq": self.item_seq,
+            "start_utf16": self.start_utf16,
+            "end_utf16": self.end_utf16,
+            "selected_text": self.selected_text,
+        })
+    }
+
+    pub fn from_json_value(val: &serde_json::Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let opt_str = |key: &str| -> Option<Option<String>> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Some(None),
+                Some(serde_json::Value::String(s)) => Some(Some(s.clone())),
+                _ => None,
+            }
+        };
+        let host_id = opt_str("host_id")?;
+        let shared_workspace_id = opt_str("shared_workspace_id")?;
+        let thread_id = opt_str("thread_id")?;
+        let item_id = obj.get("item_id")?.as_str()?.to_owned();
+        let item_seq = match obj.get("item_seq") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_i64()?),
+        };
+        let start_utf16 = usize::try_from(obj.get("start_utf16")?.as_u64()?).ok()?;
+        let end_utf16 = usize::try_from(obj.get("end_utf16")?.as_u64()?).ok()?;
+        let selected_text = obj.get("selected_text")?.as_str()?.to_owned();
+        Some(Self {
+            host_id,
+            shared_workspace_id,
+            thread_id,
+            item_id,
+            item_seq,
+            start_utf16,
+            end_utf16,
+            selected_text,
+        })
+    }
+
+    pub fn encode(&self) -> Option<String> {
+        serde_json::to_string(&self.to_json_value()).ok()
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        Self::from_json_value(&val)
+    }
+}
+
+/// Shared custom-intent domain for `211` (`features/workspace`, `P1-06`).
+pub const ACTION_DOMAIN_WORKSPACE: &str = "workspace";
+
+/// Shared custom-intent action selecting an exact approval inside `211` Pending (`207 -> 211`, `P1-06`).
+pub const ACTION_INSPECT_APPROVAL: &str = "inspect_approval";
+
+/// Structured payload for `UiIntent::Custom { domain: ACTION_DOMAIN_WORKSPACE, action: ACTION_INSPECT_APPROVAL }` (`P1-06`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectApprovalPayload {
+    pub host_id: Option<String>,
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    pub interaction_id: String,
+}
+
+impl InspectApprovalPayload {
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "host_id": self.host_id,
+            "shared_workspace_id": self.shared_workspace_id,
+            "thread_id": self.thread_id,
+            "interaction_id": self.interaction_id,
+        })
+    }
+
+    pub fn from_json_value(val: &serde_json::Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let opt_str = |key: &str| -> Option<Option<String>> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Some(None),
+                Some(serde_json::Value::String(s)) => Some(Some(s.clone())),
+                _ => None,
+            }
+        };
+        let host_id = opt_str("host_id")?;
+        let shared_workspace_id = opt_str("shared_workspace_id")?;
+        let thread_id = obj.get("thread_id")?.as_str()?.to_owned();
+        let interaction_id = obj.get("interaction_id")?.as_str()?.to_owned();
+        Some(Self {
+            host_id,
+            shared_workspace_id,
+            thread_id,
+            interaction_id,
+        })
+    }
+
+    pub fn encode(&self) -> Option<String> {
+        serde_json::to_string(&self.to_json_value()).ok()
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        Self::from_json_value(&val)
+    }
+}
+
+/// Read-only snapshot of composer-local draft extras (confirmed slash command & config override)
+/// exposed by `208` and consumed by `212` Scratchpad before replacing a draft (`P1-11`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComposerExtraSnapshot {
+    pub has_confirmed_slash: bool,
+    pub confirmed_slash_label: Option<String>,
+    pub has_config_override: bool,
+}
+
+/// Cross-domain bridge port implemented by `208` (`features/composer`) so `212` Scratchpad can
+/// inspect and clear confirmed slash commands / scoped overrides for a target draft key (`P1-11`).
+pub trait ComposerDraftBridgePort {
+    fn snapshot_for(&self, ui: &UiStore, draft_key: &str) -> ComposerExtraSnapshot;
+    fn clear_extras_for(&self, ui: &UiStore, draft_key: &str);
 }
 
 /// Deterministic merge of two [`PreflightReviewOutcome`] results using priority:
@@ -487,10 +678,23 @@ pub struct PaletteCommandSpec {
     pub keywords: &'static [&'static str],
 }
 
+/// Executable callback bound to a registered command palette entry (`P1-12`).
+pub type PaletteCommandExecutor = Rc<dyn Fn(&FeatureCtx)>;
+
 /// Shared registry of [`PaletteCommandSpec`] entries kept inside [`FeaturePorts`].
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct PaletteCommandRegistry {
     commands: RefCell<Vec<PaletteCommandSpec>>,
+    executors: RefCell<HashMap<&'static str, PaletteCommandExecutor>>,
+}
+
+impl fmt::Debug for PaletteCommandRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PaletteCommandRegistry")
+            .field("commands", &self.commands.borrow())
+            .field("executor_count", &self.executors.borrow().len())
+            .finish()
+    }
 }
 
 impl PaletteCommandRegistry {
@@ -504,6 +708,33 @@ impl PaletteCommandRegistry {
         if !cmds.iter().any(|existing| existing.id == spec.id) {
             cmds.push(spec);
         }
+    }
+
+    /// Registers a command alongside an executable handler (`P1-12`).
+    pub fn register_with_handler(
+        &self,
+        spec: PaletteCommandSpec,
+        handler: impl Fn(&FeatureCtx) + 'static,
+    ) {
+        let id = spec.id;
+        self.register(spec);
+        self.executors.borrow_mut().insert(id, Rc::new(handler));
+    }
+
+    /// Executes the registered handler for `id` without holding any `RefCell` borrow (`P1-12`).
+    pub fn execute(&self, cx: &FeatureCtx, id: &str) -> bool {
+        let handler = self.executors.borrow().get(id).cloned();
+        if let Some(cb) = handler {
+            cb(cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when `id` has a registered executable handler (`P1-12`).
+    pub fn has_handler(&self, id: &str) -> bool {
+        self.executors.borrow().contains_key(id)
     }
 
     /// Returns a cloned snapshot of all registered palette commands.
@@ -957,6 +1188,21 @@ impl FeatureCtx {
         *self.store.narrow_sidebar_overlay.borrow_mut() = port;
     }
 
+    /// Registers `208`'s [`ComposerDraftBridgePort`] on the shared [`UiStore`] (`P1-11`).
+    pub fn set_composer_draft_bridge(&self, port: Rc<dyn ComposerDraftBridgePort>) {
+        self.store.set_composer_draft_bridge(port);
+    }
+
+    /// Reads composer-local draft extras (confirmed slash / config override) for `draft_key` (`P1-11`).
+    pub fn composer_extra_snapshot(&self, draft_key: &str) -> ComposerExtraSnapshot {
+        self.store.composer_extra_snapshot(draft_key)
+    }
+
+    /// Clears composer-local draft extras (confirmed slash / config override) for `draft_key` (`P1-11`).
+    pub fn clear_composer_extras(&self, draft_key: &str) {
+        self.store.clear_composer_extras(draft_key);
+    }
+
     /// Registers a Settings window `Esc`/`mod+w` close interceptor (`214`, call inside `install(cx)`).
     pub fn register_settings_close_interceptor(
         &self,
@@ -986,5 +1232,224 @@ impl FeatureCtx {
             ports: Rc::clone(&self.ports),
             window_scope,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::element::{Runtime, create_root};
+    use std::cell::Cell;
+    use workbench_core::layout::WindowChromeMode;
+    use workbench_core::model::{AnnotationSourceSpan, WorkbenchStore};
+    use workbench_core::theme::ThemeMode;
+
+    use crate::features::build_feature_ports;
+    use crate::theme::UiPreferences;
+
+    #[test]
+    fn p1_02_known_synthetic_quote_validator_accepts_known_and_rejects_unknown_or_corrupt() {
+        let valid_targets = [
+            SYNTHETIC_QUOTE_BTW_CONCLUSION,
+            SYNTHETIC_QUOTE_BTW_CONCLUSION_LEGACY,
+            SYNTHETIC_QUOTE_SCRATCHPAD_NOTE,
+            "file-preview:src/main.rs",
+            "workbench-file-preview|src/lib.rs",
+        ];
+        for target in valid_targets {
+            let ann = DraftAnnotation::new("ann-1", target, 0..12, "valid excerpt", "");
+            assert!(
+                is_known_synthetic_quote_annotation(&ann),
+                "expected valid synthetic target `{target}` to pass"
+            );
+        }
+
+        // Unknown target ID must be strictly rejected so corrupted message anchors never bypass.
+        let unknown = DraftAnnotation::new("ann-u", "msg-unknown-42", 0..10, "quote", "note");
+        assert!(!is_known_synthetic_quote_annotation(&unknown));
+
+        // Empty file-preview target suffix rejected.
+        let empty_preview = DraftAnnotation::new("ann-ep", "file-preview:   ", 0..5, "q", "");
+        assert!(!is_known_synthetic_quote_annotation(&empty_preview));
+        let empty_legacy_preview =
+            DraftAnnotation::new("ann-elp", "workbench-file-preview|  ", 0..5, "q", "");
+        assert!(!is_known_synthetic_quote_annotation(&empty_legacy_preview));
+
+        // Corrupt structural fields rejected even on known target IDs.
+        let empty_id = DraftAnnotation::new("   ", SYNTHETIC_QUOTE_BTW_CONCLUSION, 0..5, "q", "");
+        assert!(!is_known_synthetic_quote_annotation(&empty_id));
+        let empty_range =
+            DraftAnnotation::new("ann-r", SYNTHETIC_QUOTE_SCRATCHPAD_NOTE, 5..5, "q", "");
+        assert!(!is_known_synthetic_quote_annotation(&empty_range));
+        let blank_quote =
+            DraftAnnotation::new("ann-q", SYNTHETIC_QUOTE_BTW_CONCLUSION, 0..5, "   ", "");
+        assert!(!is_known_synthetic_quote_annotation(&blank_quote));
+
+        // Bad extra_ranges span rejected.
+        let bad_extra =
+            DraftAnnotation::new("ann-x", SYNTHETIC_QUOTE_BTW_CONCLUSION, 0..5, "q", "")
+                .with_extra_ranges(vec![AnnotationSourceSpan {
+                    target_item_id: "unknown-msg".to_owned(),
+                    source_start: 0,
+                    source_end: 3,
+                }]);
+        assert!(!is_known_synthetic_quote_annotation(&bad_extra));
+    }
+
+    #[test]
+    fn p1_04_and_p1_06_custom_payload_json_round_trip() {
+        let btw = BtwSelectionPayload {
+            host_id: Some("peer-1".to_owned()),
+            shared_workspace_id: Some("sw-alpha".to_owned()),
+            thread_id: Some("thr-42".to_owned()),
+            item_id: "item-7".to_owned(),
+            item_seq: Some(19),
+            start_utf16: 4,
+            end_utf16: 22,
+            selected_text: "selected 中文 excerpt".to_owned(),
+        };
+        let encoded_btw = btw.encode().expect("encode BtwSelectionPayload");
+        assert_eq!(BtwSelectionPayload::decode(&encoded_btw), Some(btw.clone()));
+        let btw_val: serde_json::Value =
+            serde_json::from_str(&encoded_btw).expect("valid JSON value");
+        assert_eq!(btw.to_json_value(), btw_val);
+        assert_eq!(BtwSelectionPayload::from_json_value(&btw_val), Some(btw));
+
+        let btw_local = BtwSelectionPayload {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: None,
+            item_id: "item-1".to_owned(),
+            item_seq: None,
+            start_utf16: 0,
+            end_utf16: 5,
+            selected_text: "hello".to_owned(),
+        };
+        let encoded_local = btw_local
+            .encode()
+            .expect("encode local BtwSelectionPayload");
+        assert_eq!(BtwSelectionPayload::decode(&encoded_local), Some(btw_local));
+        assert_eq!(BtwSelectionPayload::decode("{not-json"), None);
+
+        let inspect = InspectApprovalPayload {
+            host_id: Some("peer-2".to_owned()),
+            shared_workspace_id: Some("sw-beta".to_owned()),
+            thread_id: "thr-9".to_owned(),
+            interaction_id: "ia-99".to_owned(),
+        };
+        let encoded_inspect = inspect.encode().expect("encode InspectApprovalPayload");
+        assert_eq!(
+            InspectApprovalPayload::decode(&encoded_inspect),
+            Some(inspect.clone())
+        );
+        let inspect_val: serde_json::Value =
+            serde_json::from_str(&encoded_inspect).expect("valid inspect JSON value");
+        assert_eq!(inspect.to_json_value(), inspect_val);
+        assert_eq!(
+            InspectApprovalPayload::from_json_value(&inspect_val),
+            Some(inspect)
+        );
+        assert_eq!(InspectApprovalPayload::decode("{\"thread_id\": 123}"), None);
+    }
+
+    #[test]
+    fn p1_11_composer_draft_bridge_port_default_and_registered_lifecycle() {
+        struct StubComposerBridge {
+            cleared: RefCell<Vec<String>>,
+        }
+        impl ComposerDraftBridgePort for StubComposerBridge {
+            fn snapshot_for(&self, _ui: &UiStore, draft_key: &str) -> ComposerExtraSnapshot {
+                if draft_key == "thr-slash" {
+                    ComposerExtraSnapshot {
+                        has_confirmed_slash: true,
+                        confirmed_slash_label: Some("/review".to_owned()),
+                        has_config_override: true,
+                    }
+                } else {
+                    ComposerExtraSnapshot::default()
+                }
+            }
+
+            fn clear_extras_for(&self, _ui: &UiStore, draft_key: &str) {
+                self.cleared.borrow_mut().push(draft_key.to_owned());
+            }
+        }
+
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, ()) = create_root(|| {
+            let ui = Rc::new(UiStore::new(
+                WorkbenchStore::empty_state(),
+                None,
+                UiPreferences::default(),
+                ThemeMode::Dark,
+                WindowChromeMode::Native,
+                1280.0,
+                800.0,
+                false,
+                None,
+                false,
+                false,
+            ));
+            let ports = Rc::new(build_feature_ports(
+                Rc::clone(&ui.event_observers),
+                Rc::clone(&ui.intent_handlers),
+                Rc::clone(&*ui.preflight_review.borrow()),
+                Rc::clone(&ui.settings_close_interceptors),
+                Rc::clone(&ui.focus_consumers),
+            ));
+            let cx = FeatureCtx {
+                store: Rc::clone(&ui),
+                emit: Rc::new(|_| {}),
+                ports,
+                window_scope: WindowScope::Workbench,
+            };
+
+            // Default snapshot before registration is empty/false.
+            assert_eq!(
+                cx.composer_extra_snapshot("thr-slash"),
+                ComposerExtraSnapshot::default()
+            );
+
+            let stub = Rc::new(StubComposerBridge {
+                cleared: RefCell::new(Vec::new()),
+            });
+            cx.set_composer_draft_bridge(Rc::clone(&stub) as Rc<dyn ComposerDraftBridgePort>);
+
+            let snap = cx.composer_extra_snapshot("thr-slash");
+            assert!(snap.has_confirmed_slash);
+            assert_eq!(snap.confirmed_slash_label.as_deref(), Some("/review"));
+            assert!(snap.has_config_override);
+            assert_eq!(
+                cx.composer_extra_snapshot("other"),
+                ComposerExtraSnapshot::default()
+            );
+
+            cx.clear_composer_extras("thr-slash");
+            assert_eq!(*stub.cleared.borrow(), vec!["thr-slash".to_owned()]);
+
+            // PaletteCommandRegistry register_with_handler & execute sanity check.
+            let executed = Rc::new(Cell::new(0usize));
+            let ex_c = Rc::clone(&executed);
+            cx.ports.palette_commands.register_with_handler(
+                PaletteCommandSpec {
+                    id: "test.exec_cmd",
+                    title: "测试可执行命令",
+                    subtitle: "验证回调执行",
+                    category: "测试",
+                    shortcut_hint: None,
+                    keywords: &["test"],
+                },
+                move |_| {
+                    ex_c.set(ex_c.get() + 1);
+                },
+            );
+            assert!(cx.ports.palette_commands.has_handler("test.exec_cmd"));
+            assert!(!cx.ports.palette_commands.has_handler("test.missing"));
+            assert!(cx.ports.palette_commands.execute(&cx, "test.exec_cmd"));
+            assert_eq!(executed.get(), 1);
+            assert!(!cx.ports.palette_commands.execute(&cx, "test.missing"));
+        });
+        owner.dispose();
     }
 }

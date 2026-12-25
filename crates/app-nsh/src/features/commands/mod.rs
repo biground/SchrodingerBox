@@ -188,8 +188,92 @@ pub(crate) fn sync_overlay_composing_flag(store: &UiStore, state: &CommandsFeatu
     }
 }
 
+/// Reconciles any parent-recorded terminal import failure (`Disconnected` or backpressure
+/// exhaustion/cancellation) so the import modal never stays locked (`P1-13`).
+pub(crate) fn consume_import_terminal_failure(ui: &UiStore, state: &CommandsFeatureState) -> bool {
+    let failure = ui.transient.borrow().import_terminal_failure.clone();
+    let Some((fail_seq, reason)) = failure else {
+        return false;
+    };
+    let should_apply = {
+        let imp = state.import_sessions.borrow();
+        imp.importing
+            && fail_seq > imp.last_consumed_terminal_failure_seq
+            && imp
+                .import_origin_target
+                .as_ref()
+                .is_none_or(|origin| fail_seq == origin.batch_seq)
+    };
+    if !should_apply {
+        return false;
+    }
+    {
+        let mut imp = state.import_sessions.borrow_mut();
+        imp.last_consumed_terminal_failure_seq = fail_seq;
+        imp.fail_import_batch(reason.clone());
+    }
+    show_local_toast(ui, ToastTone::Error, reason);
+    state.bump_ui();
+    true
+}
+
+/// Attempts to consume a freshly landed `SearchConsumer::Palette` page at most once (`P1-14`).
+fn try_consume_palette_search_result(ui: &UiStore, state: &CommandsFeatureState) -> bool {
+    let (page_opt, result_seq, result_gen) = {
+        let tr = ui.transient.borrow();
+        (
+            tr.palette_search_results.clone(),
+            tr.palette_search_result_seq,
+            tr.palette_search_result_generation,
+        )
+    };
+    let Some(page) = page_opt else {
+        return false;
+    };
+    let current_coord_gen = ui.search_coordinator.borrow().palette_generation;
+    let applied = state.palette.borrow_mut().apply_search_page_with_receipt(
+        &page,
+        result_seq,
+        result_gen,
+        current_coord_gen,
+    );
+    if applied {
+        state.bump_ui();
+    }
+    applied
+}
+
+/// Consumes a consumer-isolated `palette_search_error` (whether emitted by `CoreEvent::Error`
+/// or recorded directly by transport disconnect / unconfirmed recovery abort, `P2-4`).
+fn try_consume_palette_search_error(ui: &UiStore, state: &CommandsFeatureState) -> bool {
+    let palette_err = ui.transient.borrow().palette_search_error.clone();
+    let Some((err_gen, err_msg)) = palette_err else {
+        return false;
+    };
+    let should_clear = {
+        let pal = state.palette.borrow();
+        let coord = ui.search_coordinator.borrow();
+        let matches_palette_err = pal
+            .awaiting_request
+            .as_ref()
+            .and_then(|r| r.coordinator_generation)
+            .is_none_or(|g| g == err_gen);
+        matches_palette_err && should_clear_palette_awaiting_on_search_error(&pal, &coord)
+    };
+    if !should_clear {
+        return false;
+    }
+    {
+        let mut pal = state.palette.borrow_mut();
+        pal.awaiting_request = None;
+        pal.search_error = Some(err_msg);
+    }
+    state.bump_ui();
+    true
+}
+
 /// Synchronizes open/close transitions and transient Core replies between `UiStore` and
-/// [`CommandsFeatureState`] (called on `overlay_rev` effect and at the top of [`mount`]).
+/// [`CommandsFeatureState`] (called on `overlay_rev`/`transient_rev` effect and at [`mount`]).
 pub fn sync_overlay_transitions(cx: &FeatureCtx, state: &CommandsFeatureState) {
     let overlays = cx.store.overlays.borrow().clone();
 
@@ -203,6 +287,8 @@ pub fn sync_overlay_transitions(cx: &FeatureCtx, state: &CommandsFeatureState) {
             .unwrap_or(palette::Scope::All);
         let initial_query = overlays.palette_initial_query.clone().unwrap_or_default();
         state.palette_query_sig.set(initial_query.clone());
+        let current_result_seq = cx.store.transient.borrow().palette_search_result_seq;
+        let base_coord_gen = cx.store.search_coordinator.borrow().palette_generation;
         let (should_dispatch_search, search_query) = {
             let model = cx.store.model.borrow();
             let mut pal = state.palette.borrow_mut();
@@ -212,12 +298,13 @@ pub fn sync_overlay_transitions(cx: &FeatureCtx, state: &CommandsFeatureState) {
                 initial_query.clone(),
                 initial_scope,
             );
+            pal.last_consumed_result_seq = current_result_seq;
             let has_core = cx.store.core.is_some();
             if palette::is_palette_command_mode(&pal.query) {
                 (false, String::new())
             } else if has_core && (!pal.query.trim().is_empty() || model.filter.is_active()) {
                 let query = pal.query.clone();
-                pal.mark_awaiting(query.clone(), 0);
+                pal.mark_awaiting_with_base(query.clone(), 0, base_coord_gen);
                 (true, query)
             } else if !has_core && !pal.query.trim().is_empty() {
                 let (threads, results) = palette::search_store_threads_in_memory(
@@ -246,14 +333,10 @@ pub fn sync_overlay_transitions(cx: &FeatureCtx, state: &CommandsFeatureState) {
         sync_overlay_composing_flag(&cx.store, state);
     }
 
-    // Consume any freshly landed Palette search page stored in `transient.palette_search_results`.
-    if overlays.palette_open
-        && let Some(page) = cx.store.transient.borrow().palette_search_results.clone()
-    {
-        let mut pal = state.palette.borrow_mut();
-        if pal.apply_search_page(&page) {
-            state.bump_ui();
-        }
+    // Consume any freshly landed Palette search page or disconnect/abort error (`P1-14` / `P2-4`).
+    if overlays.palette_open {
+        let _ = try_consume_palette_search_result(&cx.store, state);
+        let _ = try_consume_palette_search_error(&cx.store, state);
     }
 
     // Always keep registered external commands synchronized with `PaletteCommandRegistry`.
@@ -303,6 +386,11 @@ pub fn sync_overlay_transitions(cx: &FeatureCtx, state: &CommandsFeatureState) {
         state.import_query_sig.set(String::new());
         sync_overlay_composing_flag(&cx.store, state);
     }
+
+    // Reconcile disconnect / backpressure terminal import failure so modal never stays locked (`P1-13`).
+    if overlays.import_sessions_open {
+        let _ = consume_import_terminal_failure(&cx.store, state);
+    }
 }
 
 /// One-time root installation hook for WO-213 (`features/commands`).
@@ -339,13 +427,8 @@ pub fn install(cx: &FeatureCtx) {
         };
         match event {
             CoreEvent::SearchResults(_) => {
-                if ui.overlays.borrow().palette_open
-                    && let Some(page) = ui.transient.borrow().palette_search_results.clone()
-                {
-                    let applied = state.palette.borrow_mut().apply_search_page(&page);
-                    if applied {
-                        state.bump_ui();
-                    }
+                if ui.overlays.borrow().palette_open {
+                    let _ = try_consume_palette_search_result(ui, &state);
                 }
             }
             CoreEvent::LocalSessionsScanned(summary) => {
@@ -357,12 +440,21 @@ pub fn install(cx: &FeatureCtx) {
             }
             CoreEvent::LocalSessionsImported(outcome) => {
                 let first_imported_tid = outcome.imported_threads.first().map(|t| t.id.clone());
-                let origin_tid = state
-                    .import_sessions
-                    .borrow_mut()
-                    .import_origin_thread_id
-                    .take();
-                let user_stayed_on_origin = ui.model.borrow().active_thread_id == origin_tid;
+                let (origin_target, origin_tid) = {
+                    let mut imp = state.import_sessions.borrow_mut();
+                    (
+                        imp.import_origin_target.take(),
+                        imp.import_origin_thread_id.take(),
+                    )
+                };
+                let user_stayed_on_origin = {
+                    let model = ui.model.borrow();
+                    if let Some(origin) = origin_target {
+                        origin.matches_current(&model)
+                    } else {
+                        model.active_remote_thread.is_none() && model.active_thread_id == origin_tid
+                    }
+                };
                 state
                     .import_sessions
                     .borrow_mut()
@@ -393,24 +485,13 @@ pub fn install(cx: &FeatureCtx) {
                     drop(imp);
                     state.bump_ui();
                 } else if op.starts_with("ImportLocalSessions") {
-                    let mut imp = state.import_sessions.borrow_mut();
-                    imp.importing = false;
-                    imp.error_message = Some(format!("导入本地会话失败：{message}"));
-                    drop(imp);
+                    state
+                        .import_sessions
+                        .borrow_mut()
+                        .fail_import_batch(format!("导入本地会话失败：{message}"));
                     state.bump_ui();
                 } else if op.starts_with("SearchThreads") && ui.overlays.borrow().palette_open {
-                    let should_clear = {
-                        let pal = state.palette.borrow();
-                        let coord = ui.search_coordinator.borrow();
-                        should_clear_palette_awaiting_on_search_error(&pal, &coord)
-                    };
-                    if should_clear {
-                        let mut pal = state.palette.borrow_mut();
-                        pal.awaiting_request = None;
-                        pal.search_error = Some(message.clone());
-                        drop(pal);
-                        state.bump_ui();
-                    }
+                    let _ = try_consume_palette_search_error(ui, &state);
                 }
             }
             _ => {}
@@ -497,13 +578,14 @@ pub fn install(cx: &FeatureCtx) {
         }
     });
 
-    // 3. Reactive effect synchronizing `overlay_rev` transitions even before `mount()` runs.
+    // 3. Reactive effect synchronizing `overlay_rev` & `transient_rev` transitions even before `mount()`.
     {
         let cx_eff = cx.clone();
         let state_eff = Rc::clone(&state);
         cx.store.app_owner.run(move || {
             effect(move || {
                 let _ = cx_eff.store.signals.overlay_rev.get();
+                let _ = cx_eff.store.signals.transient_rev.get();
                 sync_overlay_transitions(&cx_eff, &state_eff);
             });
         });

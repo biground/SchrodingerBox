@@ -777,6 +777,10 @@ pub struct PaletteAwaitingSearch {
     /// `false` while waiting inside the debounce timer; flipped to `true` only once
     /// [`dispatch_palette_search`] actually sends `UiIntent::SearchThreads`.
     pub dispatched: bool,
+    /// Exact `SearchCoordinatorState::palette_generation` assigned when dispatched (`P1-14`).
+    pub coordinator_generation: Option<u64>,
+    /// `SearchCoordinatorState::palette_generation` observed when this wait started (`P1-14`).
+    pub base_coordinator_generation: u64,
 }
 
 /// Complete state for the independent `Ctrl+K` five-domain command palette (`WO-213`).
@@ -785,6 +789,8 @@ pub struct CommandPaletteState {
     pub scope: Scope,
     pub open_generation: u64,
     pub search_generation: u64,
+    /// Monotonic `palette_search_result_seq` last consumed by this palette (`P1-14`).
+    pub last_consumed_result_seq: u64,
     pub workspaces: Vec<WorkspaceProject>,
     pub source_key: Option<String>,
     pub prompts: Vec<ThreadPromptAnchor>,
@@ -877,6 +883,17 @@ impl CommandPaletteState {
 
     /// Marks `(query, page)` as the sole awaited `SearchConsumer::Palette` reply.
     pub fn mark_awaiting(&mut self, query: String, page: usize) -> u64 {
+        self.mark_awaiting_with_base(query, page, 0)
+    }
+
+    /// Marks `(query, page)` as awaiting a fresh `SearchConsumer::Palette` reply strictly newer
+    /// than `base_coordinator_generation` (`P1-14`).
+    pub fn mark_awaiting_with_base(
+        &mut self,
+        query: String,
+        page: usize,
+        base_coordinator_generation: u64,
+    ) -> u64 {
         self.search_generation = self.search_generation.saturating_add(1);
         let gen_id = self.search_generation;
         self.search_error = None;
@@ -885,6 +902,8 @@ impl CommandPaletteState {
             page,
             generation: gen_id,
             dispatched: false,
+            coordinator_generation: None,
+            base_coordinator_generation,
         });
         gen_id
     }
@@ -896,6 +915,64 @@ impl CommandPaletteState {
             && req.page == page
         {
             req.dispatched = true;
+        }
+    }
+
+    /// Binds the exact `SearchCoordinatorState::palette_generation` assigned on dispatch (`P1-14`).
+    pub fn bind_awaiting_coordinator_generation(
+        &mut self,
+        query: &str,
+        page: usize,
+        coordinator_generation: u64,
+    ) {
+        if let Some(req) = self.awaiting_request.as_mut()
+            && req.query == query
+            && req.page == page
+        {
+            req.dispatched = true;
+            req.coordinator_generation = Some(coordinator_generation);
+        }
+    }
+
+    /// Consumes a freshly landed `SearchConsumer::Palette` page AT MOST ONCE by requiring a
+    /// strictly newer `result_seq` and matching `result_generation` (`P1-14`).
+    pub fn apply_search_page_with_receipt(
+        &mut self,
+        page: &ThreadSearchPage,
+        result_seq: u64,
+        result_generation: u64,
+        current_coord_generation: u64,
+    ) -> bool {
+        if !self.open || page.inbox_only || is_palette_command_mode(&self.query) {
+            return false;
+        }
+        if result_seq == 0 || result_seq <= self.last_consumed_result_seq {
+            return false;
+        }
+        let Some(ref awaiting) = self.awaiting_request else {
+            return false;
+        };
+        if awaiting.query != page.query || awaiting.page != page.page || page.query != self.query {
+            return false;
+        }
+        if result_generation != current_coord_generation {
+            return false;
+        }
+        // P2-3: strictly require `awaiting.dispatched == true` before consuming any result page.
+        if !awaiting.dispatched {
+            return false;
+        }
+        if let Some(expected_gen) = awaiting.coordinator_generation
+            && expected_gen != result_generation
+        {
+            return false;
+        }
+
+        if self.apply_search_page(page) {
+            self.last_consumed_result_seq = result_seq;
+            true
+        } else {
+            false
         }
     }
 
@@ -1153,17 +1230,18 @@ impl CommandPaletteState {
 }
 
 /// Dispatches an isolated `SearchConsumer::Palette` thread search intent and marks the
-/// matching `awaiting_request` as dispatched for fail-closed error attribution (`P1-2`).
+/// matching `awaiting_request` as dispatched with its exact coordinator generation (`P1-2` / `P1-14`).
 pub fn dispatch_palette_search(
     cx: &FeatureCtx,
     state: &CommandsFeatureState,
     query: String,
     page: usize,
 ) {
+    let query_key = query.clone();
     state
         .palette
         .borrow_mut()
-        .mark_awaiting_dispatched(&query, page);
+        .mark_awaiting_dispatched(&query_key, page);
     cx.dispatch(UiIntent::SearchThreads {
         consumer: SearchConsumer::Palette,
         query,
@@ -1171,6 +1249,11 @@ pub fn dispatch_palette_search(
         page,
         page_size: PALETTE_SEARCH_PAGE_SIZE,
     });
+    let coord_gen = cx.store.search_coordinator.borrow().palette_generation;
+    state
+        .palette
+        .borrow_mut()
+        .bind_awaiting_coordinator_generation(&query_key, page, coord_gen);
 }
 
 /// Handles a live query edit from the palette search box (supports debounced Core FTS5 search,
@@ -1213,13 +1296,14 @@ pub fn on_palette_query_changed(
                     return;
                 }
                 let target_query = query.clone();
+                let base_coord_gen = cx.store.search_coordinator.borrow().palette_generation;
                 let open_gen = {
                     let mut pal = state.palette.borrow_mut();
                     pal.query = query;
                     pal.selected_index = 0;
                     pal.loaded_page = 0;
                     pal.has_more = false;
-                    pal.mark_awaiting(target_query.clone(), 0);
+                    pal.mark_awaiting_with_base(target_query.clone(), 0, base_coord_gen);
                     pal.open_generation
                 };
                 state.bump_ui();
@@ -1273,6 +1357,7 @@ pub fn on_palette_query_changed(
 
 /// Requests the next page of `SearchConsumer::Palette` results (`loaded_page + 1`).
 pub fn request_next_palette_page(cx: &FeatureCtx, state: &CommandsFeatureState) {
+    let base_coord_gen = cx.store.search_coordinator.borrow().palette_generation;
     let next_req = {
         let mut pal = state.palette.borrow_mut();
         if !pal.open
@@ -1284,7 +1369,7 @@ pub fn request_next_palette_page(cx: &FeatureCtx, state: &CommandsFeatureState) 
         }
         let next_page = pal.loaded_page.saturating_add(1);
         let query = pal.query.clone();
-        pal.mark_awaiting(query.clone(), next_page);
+        pal.mark_awaiting_with_base(query.clone(), next_page, base_coord_gen);
         (query, next_page)
     };
     state.bump_ui();
@@ -1421,7 +1506,7 @@ pub fn execute_builtin_command(
                 FilesSubTab::Library,
             )));
         }
-        PaletteCommandKind::OpenSessionPrompts => unreachable!(),
+        PaletteCommandKind::OpenSessionPrompts => {}
         PaletteCommandKind::OpenSettings => {
             cx.dispatch(UiIntent::OpenSettings(SettingsSection::Appearance));
         }
@@ -1526,7 +1611,9 @@ pub fn accept_palette_row(
                 .get(reg_idx)
                 .cloned();
             cx.dispatch(UiIntent::ClosePalette);
-            if let Some(spec) = spec {
+            if let Some(spec) = spec
+                && !cx.ports.palette_commands.execute(cx, spec.id)
+            {
                 cx.dispatch(UiIntent::Custom {
                     domain: "palette",
                     action: spec.id.to_owned(),
@@ -1603,7 +1690,7 @@ pub fn accept_palette_row(
                 )));
                 cx.dispatch(UiIntent::Custom {
                     domain: "workspace",
-                    action: "open_file_preview".to_owned(),
+                    action: "preview_artifact".to_owned(),
                     payload: Some(file_path),
                 });
             }
@@ -1799,7 +1886,10 @@ pub fn handle_palette_key_input(
             } else {
                 state.bump_ui();
             }
-            if let Some(r) = input_ref {
+            if state.palette.borrow().open
+                && cx.store.overlays.borrow().palette_open
+                && let Some(r) = input_ref
+            {
                 r.focus();
             }
         }
@@ -1810,7 +1900,10 @@ pub fn handle_palette_key_input(
             } else {
                 state.bump_ui();
             }
-            if let Some(r) = input_ref {
+            if state.palette.borrow().open
+                && cx.store.overlays.borrow().palette_open
+                && let Some(r) = input_ref
+            {
                 r.focus();
             }
         }
@@ -1823,21 +1916,78 @@ pub fn handle_palette_key_input(
             state.bump_ui();
         }
         PaletteKeyAction::AcceptSelected => {
+            let manages_own_focus = {
+                let pal = state.palette.borrow();
+                pal.rows()
+                    .get(pal.selected_index)
+                    .copied()
+                    .is_some_and(|row| palette_row_manages_own_focus(&pal, row))
+            };
             accept_palette_row(cx, state, None);
-            if state.palette.borrow().open
-                && let Some(r) = input_ref
-            {
-                r.focus();
+            // P2-04 / P2-6: never refocus an input belonging to an overlay that has already closed;
+            // restore workbench focus when the action closed the palette without targeting another focus region.
+            if state.palette.borrow().open && cx.store.overlays.borrow().palette_open {
+                if let Some(r) = input_ref {
+                    r.focus();
+                }
+            } else if !manages_own_focus {
+                restore_focus_after_palette_close(cx);
             }
         }
         PaletteKeyAction::Dismiss => {
             cx.dispatch(UiIntent::DismissOverlay(
                 OverlayDismissTarget::CommandPalette,
             ));
+            restore_focus_after_palette_close(cx);
         }
         PaletteKeyAction::PassThrough => {}
     }
     action
+}
+
+fn palette_row_manages_own_focus(pal: &CommandPaletteState, row: PaletteRow) -> bool {
+    match row {
+        PaletteRow::Command(
+            PaletteCommandKind::FilterSidebar
+            | PaletteCommandKind::FocusComposer
+            | PaletteCommandKind::OpenSettings
+            | PaletteCommandKind::OpenWorkspaces
+            | PaletteCommandKind::OpenPeers
+            | PaletteCommandKind::OpenMonitor
+            | PaletteCommandKind::ImportLocalSessions,
+        )
+        | PaletteRow::SettingsSection(_) => true,
+        PaletteRow::RegisteredCommand(reg_idx) => pal
+            .registered_commands
+            .get(reg_idx)
+            .is_some_and(|spec| matches!(spec.id, "sidebar.focus_search" | "sidebar.open_peers")),
+        _ => false,
+    }
+}
+
+/// Restores keyboard focus to a live workbench landmark when the command palette dismisses (`P2-04` / `P2-6`).
+pub(crate) fn restore_focus_after_palette_close(cx: &FeatureCtx) {
+    let overlays = cx.store.overlays.borrow();
+    if overlays.palette_open || overlays.import_sessions_open {
+        return;
+    }
+    drop(overlays);
+    if cx.store.signals.settings_open.get_untracked() {
+        return;
+    }
+    let preferred = cx
+        .store
+        .signals
+        .active_focus_region
+        .get_untracked()
+        .unwrap_or(ShellFocusRegion::Composer);
+    if !cx.ports.focus_consumers.focus_region(preferred) && preferred != ShellFocusRegion::Composer
+    {
+        let _ = cx
+            .ports
+            .focus_consumers
+            .focus_region(ShellFocusRegion::Composer);
+    }
 }
 
 /// Installs modal-scoped `When::Always` keyboard bindings (`up`/`down`/`enter`/`escape`) that
@@ -2367,6 +2517,7 @@ pub fn render_command_palette_overlay(
                     let composing = state_backdrop.palette.borrow().is_composing;
                     if !composing {
                         cx_backdrop.dispatch(UiIntent::ClosePalette);
+                        restore_focus_after_palette_close(&cx_backdrop);
                     }
                 }),
         )
@@ -2651,11 +2802,17 @@ fn render_palette_results_inner(
                                 && pal.rows().get(idx) == Some(&row)
                         };
                         if still_same {
+                            let manages_own_focus =
+                                palette_row_manages_own_focus(&state_click.palette.borrow(), row);
                             accept_palette_row(&cx_click, &state_click, Some(idx));
                             if state_click.palette.borrow().open
-                                && let Some(r) = input_ref
+                                && cx_click.store.overlays.borrow().palette_open
                             {
-                                r.focus();
+                                if let Some(r) = input_ref {
+                                    r.focus();
+                                }
+                            } else if !manages_own_focus {
+                                restore_focus_after_palette_close(&cx_click);
                             }
                         }
                     })

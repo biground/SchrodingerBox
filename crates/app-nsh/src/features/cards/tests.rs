@@ -1340,3 +1340,368 @@ fn direct_render_approval_and_question_bodies_and_tool_group_without_lazy_noop()
         Rc::new(|| {}),
     );
 }
+
+#[test]
+fn p1_07_shared_interaction_lock_unifies_cards_209_and_pending_211_across_directions() {
+    use workbench_core::command::{CommandSendError, SendDisposition, UiCommand};
+
+    use crate::bridge::{handle_intent, reduce};
+    use crate::contracts::ApprovalDecision;
+    use crate::store::{
+        ApprovalDispatchOutcome, DirtyFlags, SharedInteractionKey, SharedSubmissionState,
+    };
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model
+        .threads
+        .push(make_thread("thr-shared", HarnessKind::Codex));
+    let store = Rc::new(UiStore::new(
+        model,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1440.0,
+        900.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+    let sent_cmds: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    let disconnected_mode = Rc::new(std::cell::Cell::new(false));
+    {
+        let cmds_c = Rc::clone(&sent_cmds);
+        let dc_c = Rc::clone(&disconnected_mode);
+        *store.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            if dc_c.get() {
+                return Err(CommandSendError::Disconnected);
+            }
+            cmds_c.borrow_mut().push(cmd);
+            Ok(SendDisposition::Queued)
+        }));
+    }
+    let ports = Rc::new(build_feature_ports(
+        Rc::clone(&store.event_observers),
+        Rc::clone(&store.intent_handlers),
+        store.preflight_review.borrow().clone(),
+        Rc::clone(&store.settings_close_interceptors),
+        Rc::clone(&store.focus_consumers),
+    ));
+    let ui_emit = Rc::clone(&store);
+    let cx = FeatureCtx {
+        store: Rc::clone(&store),
+        emit: Rc::new(move |intent| handle_intent(&ui_emit, intent)),
+        ports,
+        window_scope: WindowScope::Workbench,
+    };
+    install(&cx);
+
+    let target = CardTargetContext::local("thr-shared");
+    let card_1 = sample_approval_card("ia-lock-1", None);
+    let card_2 = sample_approval_card("ia-lock-2", None);
+    let key_1 = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-shared".to_owned(),
+        interaction_id: "ia-lock-1".to_owned(),
+    };
+
+    // Direction 1: 209 card submits Approve first -> 211 Pending tries Reject -> blocked!
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card_1, true, false),
+        SubmitAttempt::Dispatched
+    );
+    assert_eq!(sent_cmds.borrow().len(), 1);
+    assert!(store.is_interaction_submitting(&key_1));
+
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-shared".to_owned(),
+            interaction_id: "ia-lock-1".to_owned(),
+            approved: false,
+            for_session: false,
+            note: None,
+        }),
+    );
+    assert_eq!(
+        sent_cmds.borrow().len(),
+        1,
+        "211 duplicate ResolveApproval must be dropped while 209 submission is InFlight"
+    );
+    assert!(matches!(
+        store
+            .transient
+            .borrow()
+            .last_approval_dispatch_receipt
+            .as_ref()
+            .map(|r| &r.outcome),
+        Some(ApprovalDispatchOutcome::Rejected(_))
+    ));
+
+    // Direction 2: 211 Pending submits card_2 first -> 209 card tries opposite decision -> blocked!
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-shared".to_owned(),
+            interaction_id: "ia-lock-2".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    assert_eq!(
+        sent_cmds.borrow().len(),
+        2,
+        "distinct interaction_id must proceed independently"
+    );
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card_2, false, false),
+        SubmitAttempt::AlreadyInFlight,
+        "209 card must see shared InFlight lock acquired by 211 Pending"
+    );
+    assert_eq!(sent_cmds.borrow().len(), 2);
+
+    // Resolution receipt clears the shared lock for card_1.
+    let mut dirty = DirtyFlags::default();
+    let mut effects = Vec::new();
+    reduce(
+        &store,
+        CoreEvent::InteractionResolved {
+            updated_thread: make_thread("thr-shared", HarnessKind::Codex),
+            interaction_id: "ia-lock-1".to_owned(),
+            resolution: InteractionResolution::Approved { note: None },
+        },
+        &mut dirty,
+        &mut effects,
+    );
+    assert!(!store.is_interaction_submitting(&key_1));
+    assert!(store.interaction_submission_state(&key_1).is_none());
+
+    // Transport disconnect immediately marks Failed and permits retry after reconnect.
+    let card_3 = sample_approval_card("ia-lock-3", None);
+    let key_3 = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-shared".to_owned(),
+        interaction_id: "ia-lock-3".to_owned(),
+    };
+    disconnected_mode.set(true);
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card_3, true, false),
+        SubmitAttempt::FailedImmediate
+    );
+    assert!(matches!(
+        store.interaction_submission_state(&key_3),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+    assert_eq!(sent_cmds.borrow().len(), 2);
+
+    disconnected_mode.set(false);
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card_3, true, false),
+        SubmitAttempt::Dispatched
+    );
+    assert_eq!(sent_cmds.borrow().len(), 3);
+    assert!(store.is_interaction_submitting(&key_3));
+}
+
+#[test]
+fn p1_1_approval_backpressure_disconnect_atomic_removal_exhausted_cancel_and_remote_core_error() {
+    use workbench_core::command::{CommandSendError, SendDisposition, UiCommand};
+
+    use crate::bridge::{
+        MAX_MUTATING_BACKPRESSURE_RETRIES, handle_intent, reduce, retry_backpressured_commands,
+    };
+    use crate::store::{DirtyFlags, SharedInteractionKey, SharedSubmissionState};
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model
+        .threads
+        .push(make_thread("thr-bp", HarnessKind::Codex));
+    let store = Rc::new(UiStore::new(
+        model,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1440.0,
+        900.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+
+    // Mode: 0 = Ok(Queued), 1 = Backpressure, 2 = Disconnected
+    let mode = Rc::new(std::cell::Cell::new(1u8));
+    let sent_cmds: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let mode_c = Rc::clone(&mode);
+        let cmds_c = Rc::clone(&sent_cmds);
+        *store.command_sink.borrow_mut() = Some(Rc::new(move |cmd| match mode_c.get() {
+            0 => {
+                cmds_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }
+            1 => Err(CommandSendError::Backpressure {
+                command: Box::new(cmd),
+                capacity: 1,
+            }),
+            _ => Err(CommandSendError::Disconnected),
+        }));
+    }
+
+    let ports = Rc::new(build_feature_ports(
+        Rc::clone(&store.event_observers),
+        Rc::clone(&store.intent_handlers),
+        store.preflight_review.borrow().clone(),
+        Rc::clone(&store.settings_close_interceptors),
+        Rc::clone(&store.focus_consumers),
+    ));
+    let ui_emit = Rc::clone(&store);
+    let cx = FeatureCtx {
+        store: Rc::clone(&store),
+        emit: Rc::new(move |intent| handle_intent(&ui_emit, intent)),
+        ports,
+        window_scope: WindowScope::Workbench,
+    };
+    install(&cx);
+
+    let target = CardTargetContext::local("thr-bp");
+    let card = sample_approval_card("ia-bp-1", None);
+    let key = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-bp".to_owned(),
+        interaction_id: "ia-bp-1".to_owned(),
+    };
+
+    // Case A: Backpressure -> Disconnect must atomically REMOVE queued approval AND unlock lock,
+    // so retrying with opposite decision sends ONLY 1 command (never replays old Approve!).
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card, true, false),
+        SubmitAttempt::Dispatched
+    );
+    assert_eq!(store.pending_backpressure.borrow().len(), 1);
+    assert!(store.is_interaction_submitting(&key));
+
+    // Trigger disconnect during retry -> must atomically remove queued Approve + transition to Failed!
+    mode.set(2);
+    let _ = retry_backpressured_commands(&store);
+    assert!(
+        store.pending_backpressure.borrow().is_empty(),
+        "disconnect must atomically remove undelivered ResolveApproval from pending_backpressure"
+    );
+    assert!(
+        store.exhausted_backpressure.borrow().is_empty(),
+        "disconnect must leave zero undelivered ResolveApproval in exhausted_backpressure"
+    );
+    assert!(matches!(
+        store.interaction_submission_state(&key),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+
+    // Reconnect and retry via REAL 209 card entrypoint `try_submit_approval` with opposite
+    // decision (Reject): must reconcile CardDomainStore, return Dispatched, and deliver ONLY 1 Reject!
+    mode.set(0);
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card, false, false),
+        SubmitAttempt::Dispatched,
+        "209 card try_submit_approval must reconcile CardDomainStore after async disconnect failure"
+    );
+    assert_eq!(retry_backpressured_commands(&store), 0);
+    assert_eq!(sent_cmds.borrow().len(), 1);
+    assert!(matches!(
+        &sent_cmds.borrow()[0],
+        UiCommand::ResolveApproval {
+            approved: false,
+            ..
+        }
+    ));
+
+    // Case B (P1-B): Remote approval hits backpressure exhaustion -> atomically dropped (NEVER
+    // trapped in exhausted_backpressure), shared lock immediately transitions to Failed, and
+    // retrying via REAL `try_submit_approval` returns Dispatched and sends ONLY 1 new decision!
+    let remote_target = CardTargetContext::remote("peer-r", Some("sw-r".to_owned()), "thr-rem");
+    let remote_card = sample_approval_card("ia-rem-1", None);
+    let remote_key = SharedInteractionKey {
+        host_id: Some("peer-r".to_owned()),
+        shared_workspace_id: Some("sw-r".to_owned()),
+        thread_id: "thr-rem".to_owned(),
+        interaction_id: "ia-rem-1".to_owned(),
+    };
+    mode.set(1);
+    assert_eq!(
+        try_submit_approval(&cx, &remote_target, &remote_card, true, false),
+        SubmitAttempt::Dispatched
+    );
+    let first_attempt_token = store
+        .interaction_submission_attempt_token(&remote_key)
+        .expect("InFlight approval must record attempt token");
+    for _ in 0..=MAX_MUTATING_BACKPRESSURE_RETRIES {
+        let _ = retry_backpressured_commands(&store);
+    }
+    assert!(
+        store.exhausted_backpressure.borrow().is_empty(),
+        "exhausted approval must be atomically dropped rather than stranded in exhausted_backpressure"
+    );
+    assert!(
+        matches!(
+            store.interaction_submission_state(&remote_key),
+            Some(SharedSubmissionState::Failed(_))
+        ),
+        "exhausted approval must immediately transition shared lock to Failed"
+    );
+    assert!(store.toast.borrow().is_visible());
+
+    // Retry via REAL 209 card entrypoint with opposite decision on healthy transport -> succeeds
+    // and sends ONLY 1 remote decision; old attempt token cannot clobber the new InFlight lock!
+    mode.set(0);
+    assert_eq!(
+        try_submit_approval(&cx, &remote_target, &remote_card, false, false),
+        SubmitAttempt::Dispatched,
+        "209 card try_submit_approval must succeed immediately after backpressure exhaustion"
+    );
+    assert_eq!(sent_cmds.borrow().len(), 2);
+    assert!(store.is_interaction_submitting(&remote_key));
+    assert!(!store.fail_interaction_submission_if_attempt(
+        &remote_key,
+        first_attempt_token,
+        "stale".to_owned(),
+    ));
+    assert!(store.is_interaction_submitting(&remote_key));
+
+    // Case C: CoreEvent::Error unlocks remote shared lock and allows another real card retry.
+    let mut dirty = DirtyFlags::default();
+    let mut effects = Vec::new();
+    reduce(
+        &store,
+        CoreEvent::Error {
+            operation: "ResolveRemoteInteraction(peer-r/thr-rem)".to_owned(),
+            message: "remote peer timeout".to_owned(),
+        },
+        &mut dirty,
+        &mut effects,
+    );
+    assert!(matches!(
+        store.interaction_submission_state(&remote_key),
+        Some(SharedSubmissionState::Failed(ref msg)) if msg == "remote peer timeout"
+    ));
+    assert_eq!(
+        try_submit_approval(&cx, &remote_target, &remote_card, true, false),
+        SubmitAttempt::Dispatched
+    );
+    assert_eq!(sent_cmds.borrow().len(), 3);
+}

@@ -12,6 +12,7 @@ use workbench_core::model::{
 use workbench_core::theme::SignalPriority;
 
 use crate::contracts::{ApprovalDecision, CardTargetContext, FeatureCtx, UiIntent};
+use crate::store::{ApprovalDispatchOutcome, SharedInteractionKey, SharedSubmissionState};
 use crate::theme::{
     APPROVAL_PRIMARY_BTN_WIDTH, MIN_DANGEROUS_HIT_SIZE, NshTheme, ToastTone, with_neutral_focus,
 };
@@ -99,9 +100,19 @@ pub fn build_approval_decision(
     }
 }
 
+fn shared_key_for(target: &CardTargetContext, interaction_id: &str) -> SharedInteractionKey {
+    SharedInteractionKey {
+        host_id: target.host_id.clone(),
+        shared_workspace_id: target.shared_workspace_id.clone(),
+        thread_id: target.thread_id.clone(),
+        interaction_id: interaction_id.to_owned(),
+    }
+}
+
 /// Attempts to dispatch an approval decision for `(target, card)` with strict idempotency:
 /// - Already resolved cards are rejected without dispatching.
-/// - Already accepted / in-flight submissions are blocked without re-sending.
+/// - Already accepted / in-flight submissions across BOTH `209` cards and `211` Pending
+///   (via `UiStore::shared_interaction_submissions`) are blocked without re-sending (`P1-07`).
 /// - Immediate transport disconnect or backpressure exhaustion transitions to `Failed` so the
 ///   user can retry once healthy, and emits a deduplicated global Toast via `cx.store.toast`.
 pub fn try_submit_approval(
@@ -116,6 +127,25 @@ pub fn try_submit_approval(
     }
     let domain = card_domain_store(&cx.store);
     let key = InteractionSubmissionKey::from_target(target, &card.id);
+    let shared_key = shared_key_for(target, &card.id);
+    match cx.store.interaction_submission_state(&shared_key) {
+        Some(SharedSubmissionState::InFlight) => {
+            return SubmitAttempt::AlreadyInFlight;
+        }
+        Some(SharedSubmissionState::Failed(msg)) => {
+            if matches!(domain.submission_status(&key), SubmissionStatus::Submitting) {
+                domain.reconcile_failed_from_shared(&key, msg);
+            }
+        }
+        None => {
+            if matches!(domain.submission_status(&key), SubmissionStatus::Submitting) {
+                domain.reconcile_failed_from_shared(
+                    &key,
+                    "原审批提交状态已重置，请重新提交".to_owned(),
+                );
+            }
+        }
+    }
     if !domain.begin_submission(key.clone(), SubmissionKind::Approval) {
         return SubmitAttempt::AlreadyInFlight;
     }
@@ -129,11 +159,55 @@ pub fn try_submit_approval(
         (!draft_note.trim().is_empty()).then_some(draft_note.as_str()),
     );
 
+    let prev_receipt_seq = cx.store.transient.borrow().approval_dispatch_seq;
     let prev_disconnected = *cx.store.transport_disconnected.borrow();
     let prev_exhausted_len = cx.store.exhausted_backpressure.borrow().len();
 
     cx.dispatch(UiIntent::ResolveApproval(decision));
 
+    let latest_receipt = {
+        let tr = cx.store.transient.borrow();
+        if tr.approval_dispatch_seq > prev_receipt_seq {
+            tr.last_approval_dispatch_receipt.clone()
+        } else {
+            None
+        }
+    };
+
+    if let Some(receipt) = latest_receipt {
+        match receipt.outcome {
+            ApprovalDispatchOutcome::Accepted | ApprovalDispatchOutcome::QueuedBackpressure => {
+                return SubmitAttempt::Dispatched;
+            }
+            ApprovalDispatchOutcome::Rejected(reason) => {
+                if cx.store.is_interaction_submitting(&shared_key) {
+                    return SubmitAttempt::AlreadyInFlight;
+                }
+                domain.fail_submission(&key, reason.clone());
+                push_card_toast(
+                    &cx.store,
+                    &format!("card-approval-fail:{}", card.id),
+                    ToastTone::Error,
+                    reason,
+                );
+                return SubmitAttempt::FailedImmediate;
+            }
+            ApprovalDispatchOutcome::Disconnected => {
+                let reason = "后台核心通道已断开，审批未送达，请重连后重试".to_owned();
+                domain.fail_submission(&key, reason.clone());
+                push_card_toast(
+                    &cx.store,
+                    &format!("card-approval-fail:{}", card.id),
+                    ToastTone::Error,
+                    reason,
+                );
+                return SubmitAttempt::FailedImmediate;
+            }
+        }
+    }
+
+    // Fallback path for isolated unit tests whose mock `cx.emit` does not route through
+    // `bridge::dispatch::handle_intent`: keep `UiStore` shared lock and `domain` strictly aligned.
     let now_disconnected = *cx.store.transport_disconnected.borrow();
     let now_exhausted_len = cx.store.exhausted_backpressure.borrow().len();
     let immediate_failure = if now_exhausted_len > prev_exhausted_len {
@@ -145,6 +219,9 @@ pub fn try_submit_approval(
     };
 
     if let Some(reason) = immediate_failure {
+        let _ = cx
+            .store
+            .fail_interaction_submission(&shared_key, reason.clone());
         domain.fail_submission(&key, reason.clone());
         push_card_toast(
             &cx.store,
@@ -155,6 +232,7 @@ pub fn try_submit_approval(
         return SubmitAttempt::FailedImmediate;
     }
 
+    let _ = cx.store.begin_interaction_submission(shared_key);
     SubmitAttempt::Dispatched
 }
 
@@ -172,10 +250,21 @@ pub fn render_approval_body(
 ) -> AnyElement {
     let domain = card_domain_store(&cx.store);
     let key = InteractionSubmissionKey::from_target(target, &card.id);
+    let shared_key = shared_key_for(target, &card.id);
     let sub_status = if card.is_resolved() {
         SubmissionStatus::Settled
     } else {
-        domain.submission_status(&key)
+        match cx.store.interaction_submission_state(&shared_key) {
+            Some(SharedSubmissionState::InFlight) => SubmissionStatus::Submitting,
+            Some(SharedSubmissionState::Failed(msg)) => match domain.submission_status(&key) {
+                SubmissionStatus::Settled => SubmissionStatus::Settled,
+                SubmissionStatus::Failed(local_msg) => SubmissionStatus::Failed(local_msg),
+                SubmissionStatus::Idle | SubmissionStatus::Submitting => {
+                    SubmissionStatus::Failed(msg)
+                }
+            },
+            None => domain.submission_status(&key),
+        }
     };
     let is_submitting = matches!(sub_status, SubmissionStatus::Submitting);
     let error_msg = match &sub_status {
