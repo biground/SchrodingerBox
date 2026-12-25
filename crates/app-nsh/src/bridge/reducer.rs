@@ -12,7 +12,9 @@ use std::time::Instant;
 
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
-use workbench_core::model::{DEFAULT_TRANSCRIPT_PAGE_SIZE, StreamApplyResult, SubmitOrigin};
+use workbench_core::model::{
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, SequencedTranscriptItem, StreamApplyResult, SubmitOrigin,
+};
 use workbench_core::peer::{RemoteResyncReason, RemoteThreadViewUpdate};
 
 use crate::contracts::ports::{PageOutcomeKind, PageOutcomeNotice};
@@ -191,7 +193,7 @@ pub fn reduce(
     effects: &mut Vec<EffectRequest>,
 ) {
     ui.page_coordinator.borrow_mut().last_page_event_isolated = false;
-    let observer_clone = (!ui.event_observers.is_empty()).then(|| event.clone());
+    let mut observer_clone = (!ui.event_observers.is_empty()).then(|| event.clone());
     let mut emitted_transition: Option<ThreadTransitionRecord> = None;
     let mut suppress_isolated_page_observer = false;
 
@@ -346,11 +348,12 @@ pub fn reduce(
             dirty.active_thread_changed = true;
         }
         CoreEvent::PinnedThreadsHydrated { threads } => {
-            let (pump_matched, is_partial_recovery, recovery_absent_ids) = {
+            let (pump_matched, is_partial_recovery, is_unconfirmed_exit, recovery_absent_ids) = {
                 let mut tr = ui.transient.borrow_mut();
                 (
                     tr.current_frame_matched_hydrate_permit.take(),
                     std::mem::take(&mut tr.current_frame_partial_recovery_hydrate),
+                    std::mem::take(&mut tr.current_frame_recovery_unconfirmed_exit),
                     std::mem::take(&mut tr.current_frame_recovery_absent_ids),
                 )
             };
@@ -365,10 +368,10 @@ pub fn reduce(
                 model.apply_hydrated_pinned_threads(threads);
                 !model.threads.is_empty() || !model.archived_threads.is_empty()
             };
-            // G03: when completing recovery hydration confirms expected off-page thread(s) are
-            // absent/archived (not in page 0 and not returned by hydration), evict any pre-`Lagged`
-            // ghost cache entry from `model.threads` BEFORE interaction lock cleanup and tab
-            // reconciliation so archived threads never retain stale locks!
+            // G03 + I02: when completing recovery hydration confirms expected off-page thread(s)
+            // are absent/archived (strictly via empty chunk proof, never unconfirmed exit), evict
+            // any pre-`Lagged` ghost cache entry from `model.threads` BEFORE interaction lock
+            // cleanup and tab reconciliation so archived threads never retain stale locks!
             if !is_partial_recovery && !recovery_absent_ids.is_empty() {
                 let page0_ids = ui
                     .transient
@@ -398,10 +401,10 @@ pub fn reduce(
                     has_authoritative_store = true;
                 }
             }
-            // C04 + C06 + E04 + G03: prefer the exact classifier-matched `(ticket, covered_ids)`
-            // from `PumpDriver`; fall back to target-scoped permit matching (direct `reduce()`
-            // tests) or post-`Lagged` hydration ticket. During partial recovery hydration, ONLY
-            // borrow (never `.take()`) `pending_lag_hydrate_reconcile_ticket`!
+            // C04 + C06 + E04 + G03 + I02: prefer the exact classifier-matched
+            // `(ticket, covered_ids)` from `PumpDriver`; fall back to target-scoped permit
+            // matching (direct `reduce()` tests) or post-`Lagged` hydration ticket. During partial
+            // recovery hydration, ONLY borrow (never `.take()`) `pending_lag_hydrate_reconcile_ticket`!
             let (reconcile_ids, confirmed_ticket) = if let Some((ticket, covered)) = pump_matched {
                 ui.sync_consume_solicited_hydrate_permit(ticket, &covered);
                 (covered.into_iter().collect(), Some(ticket))
@@ -423,7 +426,7 @@ pub fn reduce(
             let mut reconciled =
                 ui.reconcile_local_threads_interactions(&reconcile_ids, confirmed_ticket);
             if !is_partial_recovery && confirmed_ticket.is_some() {
-                if hydrated_ids.is_empty() {
+                if !is_unconfirmed_exit && hydrated_ids.is_empty() {
                     reconciled += ui.clear_absent_local_thread_interactions(&reconcile_ids);
                 }
                 if !recovery_absent_ids.is_empty() {
@@ -434,7 +437,7 @@ pub fn reduce(
                 dirty.workspace = true;
                 dirty.transient = true;
             }
-            let pruned_tabs: Option<Vec<String>> = if is_partial_recovery {
+            let pruned_tabs: Option<Vec<String>> = if is_partial_recovery || is_unconfirmed_exit {
                 None
             } else {
                 let model = ui.model.borrow();
@@ -2455,6 +2458,21 @@ pub fn reduce(
             let from_known_open =
                 explicitly_selected_remote || was_accepted_open || was_evicted_open;
             let currently_viewing_remote = ui.is_currently_viewing_remote_thread(&host_id, &tid);
+            // I01 + J12: fresh `RemoteThreadOpened` replaces the remote window, so clear any
+            // prior isolated history seq shield and consume the temporary cold-start reopen marker.
+            ui.page_coordinator
+                .borrow_mut()
+                .clear_isolated_remote_history_seqs(&host_id, &tid);
+            {
+                let mut tr = ui.transient.borrow_mut();
+                if tr
+                    .reopening_active_remote_without_selection
+                    .as_ref()
+                    .is_some_and(|(h, t)| h == &host_id && t == &tid)
+                {
+                    tr.reopening_active_remote_without_selection = None;
+                }
+            }
 
             // R2-03: a reply from a known explicit/tab/recovery `OpenRemoteThread` MUST NEVER
             // clear `ExpiredAwaitingVerification`, pop `unresolved_expired_remote_creates`,
@@ -2954,9 +2972,6 @@ pub fn reduce(
             let origin = Origin::Remote {
                 host: host_id.clone(),
             };
-            let items_count = items.len();
-            let earliest_seq = items.first().map(|i| i.item_seq);
-            let latest_seq_in_page = items.last().map(|i| i.item_seq);
             let remote_page_meta = match reason {
                 RemoteResyncReason::OlderHistoryPage { has_more } => {
                     Some((PageDirection::Older, has_more))
@@ -2966,70 +2981,34 @@ pub fn reduce(
                 }
                 _ => None,
             };
-            let before_len = ui
-                .model
-                .borrow()
-                .active_remote_thread
-                .as_ref()
-                .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
-                .map(|v| v.thread.transcript.len())
-                .unwrap_or(0);
-            let applied = ui
-                .model
-                .borrow_mut()
-                .apply_remote_thread_resynced_with_meta(
-                    &host_id,
-                    &thread_id,
-                    items,
-                    thread,
-                    Some(pending_interactions),
-                    reason,
-                );
-            let (after_len, active_sw) = ui
-                .model
-                .borrow()
-                .active_remote_thread
-                .as_ref()
-                .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
-                .map(|v| {
-                    let sw =
-                        (!v.shared_workspace_id.is_empty()).then(|| v.shared_workspace_id.clone());
-                    (v.thread.transcript.len(), sw)
-                })
-                .unwrap_or((0, None));
-            if applied {
-                let _ = ui.clear_thread_needs_page_reload(&origin, &thread_id);
-                dirty.mark_thread_list_rebuild(origin.clone(), thread_id.clone());
-                dirty.mark_refresh_mounted_thread(origin, thread_id.clone());
-                dirty.sidebar = true;
-                dirty.workspace = true;
-                dirty.prompt_rail = true;
-                dirty.active_thread_changed = true;
-            }
-            // C06: NEVER reconcile interactions when `!applied` or when `reason` is a cached
-            // history page (`OlderHistoryPage` / `NewerHistoryPage`, which reuses cached
-            // `pending_interactions` in Core)! For applied full resyncs, clear disappeared
-            // interactions only without unlocking uncertain entries lacking a confirmation ticket.
-            if applied && remote_page_meta.is_none() {
-                if ui.reconcile_remote_thread_interactions(
-                    &host_id,
-                    active_sw.as_deref(),
-                    &thread_id,
-                    None,
-                ) > 0
-                {
-                    dirty.workspace = true;
-                    dirty.transient = true;
-                    if !ui.has_accepted_remote_interaction_in_flight(&host_id, &thread_id) {
-                        effects.push(EffectRequest::PumpSerializedRemoteInteraction {
-                            host_id: host_id.clone(),
-                            thread_id: thread_id.clone(),
-                        });
-                    }
-                }
-            }
             if let Some((dir, has_more)) = remote_page_meta {
-                let (matched_remote, prune_confirm_bp, next_remote_cmd) = {
+                // I01: verify adjacency & cross-view gap isolation STRICTLY BEFORE mutating
+                // `ui.model` so a late non-adjacent page (e.g. `1..=40, has_more=false` arriving
+                // while waiting for `before_seq=121`) NEVER corrupts `earliest_loaded_seq` or
+                // `has_older_history`, and shield isolated seqs out of subsequent cumulative replies!
+                let (has_active_remote_view, ui_existing_seqs, prev_total) = {
+                    let model = ui.model.borrow();
+                    model
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+                        .map(|v| {
+                            (
+                                true,
+                                v.items_by_seq.keys().copied().collect::<BTreeSet<i64>>(),
+                                v.thread.total_transcript_items,
+                            )
+                        })
+                        .unwrap_or_else(|| (false, BTreeSet::new(), 0))
+                };
+                let before_len = ui_existing_seqs.len();
+                let event_total = thread
+                    .as_ref()
+                    .map(|s| s.total_transcript_items)
+                    .unwrap_or(0);
+                let reported_total = prev_total.max(event_total).max(items.len());
+
+                let (matched_remote, prune_confirm_bp, next_remote_cmd, effective_isolated) = {
                     let mut coord = ui.page_coordinator.borrow_mut();
                     let active_slot = coord
                         .peek_remote_in_flight(&host_id, &thread_id)
@@ -3041,11 +3020,66 @@ pub fn reduce(
                                 .cloned()
                                 .map(|pair| (pair, true))
                         });
+                    let current_isolated =
+                        coord.isolated_remote_history_seqs_for(&host_id, &thread_id);
+                    let adjacent_unblocked: BTreeSet<i64> = if let Some(((p_req, _), _)) =
+                        active_slot.as_ref()
+                        && p_req.direction == dir
+                        && !current_isolated.is_empty()
+                    {
+                        let mut unblocked = BTreeSet::new();
+                        match dir {
+                            PageDirection::Older => {
+                                let mut probe = p_req.cursor_seq.checked_sub(1);
+                                while let Some(seq) = probe {
+                                    if current_isolated.contains(&seq) {
+                                        unblocked.insert(seq);
+                                        probe = seq.checked_sub(1);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            PageDirection::Newer => {
+                                let mut probe = p_req.cursor_seq.checked_add(1);
+                                while let Some(seq) = probe {
+                                    if current_isolated.contains(&seq) {
+                                        unblocked.insert(seq);
+                                        probe = seq.checked_add(1);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        unblocked
+                    } else {
+                        BTreeSet::new()
+                    };
+                    let effective_isolated: BTreeSet<i64> = current_isolated
+                        .difference(&adjacent_unblocked)
+                        .copied()
+                        .collect();
+                    let candidate_new: Vec<i64> = items
+                        .iter()
+                        .map(|it| it.item_seq)
+                        .filter(|s| {
+                            !ui_existing_seqs.contains(s) && !effective_isolated.contains(s)
+                        })
+                        .collect::<BTreeSet<i64>>()
+                        .into_iter()
+                        .collect();
+
                     let (decision, prune_bp) = if let Some(((p_req, _), from_disambig_pending)) =
                         active_slot
                     {
                         if p_req.direction != dir {
-                            // E02: opposite-direction history page can NEVER satisfy `p_req`.
+                            // E02 + I01: opposite-direction history page can NEVER satisfy `p_req`.
+                            coord.record_isolated_remote_history_seqs(
+                                &host_id,
+                                &thread_id,
+                                &candidate_new,
+                            );
                             if coord.abandoned_remote_count(&host_id, &thread_id) > 0 {
                                 let _ =
                                     coord.consume_abandoned_remote_in_flight(&host_id, &thread_id);
@@ -3055,38 +3089,104 @@ pub fn reduce(
                             coord.last_page_event_isolated = true;
                             (None, None)
                         } else {
-                            // E02: check strictly whether THIS arriving page pushed past
-                            // `p_req.cursor_seq` (never rely on previously merged model bounds,
-                            // which would let a duplicate confirmation reply for P1 claim P2!).
-                            let this_page_satisfies_cursor = match dir {
-                                PageDirection::Older => {
-                                    !has_more || earliest_seq.is_some_and(|s| s < p_req.cursor_seq)
-                                }
-                                PageDirection::Newer => {
-                                    !has_more
-                                        || latest_seq_in_page.is_some_and(|s| s > p_req.cursor_seq)
-                                }
-                            };
                             let has_abandoned =
                                 coord.abandoned_remote_count(&host_id, &thread_id) > 0;
                             let has_twin =
                                 coord.remote_duplicate_twin_count(&host_id, &thread_id) > 0;
-                            let duplicate_noop = applied && after_len == before_len && has_more;
-                            if !this_page_satisfies_cursor
-                                && (has_abandoned || has_twin || duplicate_noop)
-                            {
-                                // Late or duplicate confirmation reply for an earlier cursor;
-                                // consume twin/abandoned budget and keep waiting for successor!
-                                if has_twin {
+                            let (
+                                this_page_satisfies_cursor,
+                                total_conservation_gap,
+                                abandoned_boundary_gap,
+                            ) = match dir {
+                                PageDirection::Older => {
+                                    let below_cursor: Vec<i64> = candidate_new
+                                        .iter()
+                                        .copied()
+                                        .filter(|&s| s < p_req.cursor_seq)
+                                        .collect();
+                                    let has_boundary_gap =
+                                        below_cursor.last().copied().is_some_and(|max_new| {
+                                            max_new.saturating_add(1) < p_req.cursor_seq
+                                        });
+                                    let satisfies = !has_more
+                                        || below_cursor
+                                            .first()
+                                            .is_some_and(|&s| s < p_req.cursor_seq);
+                                    let total_gap = has_active_remote_view
+                                        && !has_more
+                                        && (has_boundary_gap
+                                            || (below_cursor.is_empty()
+                                                && !effective_isolated.is_empty()))
+                                        && ui_existing_seqs
+                                            .len()
+                                            .saturating_add(below_cursor.len())
+                                            < reported_total;
+                                    let abandoned_gap = has_active_remote_view
+                                        && (has_abandoned || has_twin)
+                                        && has_boundary_gap;
+                                    (satisfies, total_gap, abandoned_gap)
+                                }
+                                PageDirection::Newer => {
+                                    let above_cursor: Vec<i64> = candidate_new
+                                        .iter()
+                                        .copied()
+                                        .filter(|&s| s > p_req.cursor_seq)
+                                        .collect();
+                                    let has_boundary_gap =
+                                        above_cursor.first().copied().is_some_and(|min_new| {
+                                            min_new > p_req.cursor_seq.saturating_add(1)
+                                        });
+                                    let satisfies = !has_more
+                                        || above_cursor
+                                            .last()
+                                            .is_some_and(|&s| s > p_req.cursor_seq);
+                                    let total_gap = has_active_remote_view
+                                        && !has_more
+                                        && (has_boundary_gap
+                                            || (above_cursor.is_empty()
+                                                && !effective_isolated.is_empty()))
+                                        && ui_existing_seqs
+                                            .len()
+                                            .saturating_add(above_cursor.len())
+                                            < reported_total;
+                                    let abandoned_gap = has_active_remote_view
+                                        && (has_abandoned || has_twin)
+                                        && has_boundary_gap;
+                                    (satisfies, total_gap, abandoned_gap)
+                                }
+                            };
+                            let duplicate_noop =
+                                has_active_remote_view && candidate_new.is_empty() && has_more;
+                            let should_isolate = total_conservation_gap
+                                || abandoned_boundary_gap
+                                || (!this_page_satisfies_cursor
+                                    && (has_abandoned || has_twin || duplicate_noop));
+                            if should_isolate {
+                                coord.record_isolated_remote_history_seqs(
+                                    &host_id,
+                                    &thread_id,
+                                    &candidate_new,
+                                );
+                                if has_twin && !total_conservation_gap && !abandoned_boundary_gap {
                                     let _ =
                                         coord.consume_remote_duplicate_twin(&host_id, &thread_id);
                                 } else if has_abandoned {
                                     let _ = coord
                                         .consume_abandoned_remote_in_flight(&host_id, &thread_id);
+                                } else if has_twin {
+                                    let _ =
+                                        coord.consume_remote_duplicate_twin(&host_id, &thread_id);
                                 }
                                 coord.last_page_event_isolated = true;
                                 (None, None)
                             } else {
+                                if !adjacent_unblocked.is_empty() {
+                                    coord.remove_isolated_remote_history_seqs(
+                                        &host_id,
+                                        &thread_id,
+                                        &adjacent_unblocked,
+                                    );
+                                }
                                 let popped = if from_disambig_pending {
                                     coord.take_remote_disambiguating_pending(
                                         &host_id,
@@ -3115,6 +3215,11 @@ pub fn reduce(
                             }
                         }
                     } else {
+                        coord.record_isolated_remote_history_seqs(
+                            &host_id,
+                            &thread_id,
+                            &candidate_new,
+                        );
                         if coord.abandoned_remote_count(&host_id, &thread_id) > 0 {
                             let _ = coord.consume_abandoned_remote_in_flight(&host_id, &thread_id);
                         } else if coord.remote_duplicate_twin_count(&host_id, &thread_id) > 0 {
@@ -3135,8 +3240,9 @@ pub fn reduce(
                     } else {
                         None
                     };
-                    (decision, prune_bp, next_cmd)
+                    (decision, prune_bp, next_cmd, effective_isolated)
                 };
+
                 if let Some((ph, pt, pdir, pcursor)) = prune_confirm_bp {
                     prune_remote_page_effects(ui, effects);
                     ui.pending_backpressure.borrow_mut().retain(|entry| {
@@ -3157,8 +3263,86 @@ pub fn reduce(
                         )
                     });
                 }
+
                 if let Some((req, sw_id)) = matched_remote {
+                    let filtered_items: Vec<SequencedTranscriptItem> =
+                        if effective_isolated.is_empty() {
+                            items
+                        } else {
+                            items
+                                .into_iter()
+                                .filter(|it| !effective_isolated.contains(&it.item_seq))
+                                .collect()
+                        };
+                    let filtered_count = filtered_items.len();
+                    let filtered_earliest_seq = filtered_items.iter().map(|i| i.item_seq).min();
+                    let filtered_latest_seq = filtered_items.iter().map(|i| i.item_seq).max();
+                    let remaining_isolated_in_dir = match dir {
+                        PageDirection::Older => {
+                            let new_earliest = filtered_earliest_seq
+                                .into_iter()
+                                .chain(ui_existing_seqs.first().copied())
+                                .min();
+                            new_earliest
+                                .is_some_and(|e| effective_isolated.range(..e).next().is_some())
+                        }
+                        PageDirection::Newer => {
+                            let new_latest = filtered_latest_seq
+                                .into_iter()
+                                .chain(ui_existing_seqs.last().copied())
+                                .max();
+                            new_latest.is_some_and(|l| {
+                                l.checked_add(1).is_some_and(|next_seq| {
+                                    effective_isolated.range(next_seq..).next().is_some()
+                                })
+                            })
+                        }
+                    };
+                    let effective_has_more = has_more || remaining_isolated_in_dir;
+                    let effective_reason = match dir {
+                        PageDirection::Older => RemoteResyncReason::OlderHistoryPage {
+                            has_more: effective_has_more,
+                        },
+                        PageDirection::Newer => RemoteResyncReason::NewerHistoryPage {
+                            has_more: effective_has_more,
+                        },
+                    };
+                    if let Some(CoreEvent::RemoteThreadResynced {
+                        items: obs_items,
+                        reason: obs_reason,
+                        ..
+                    }) = observer_clone.as_mut()
+                    {
+                        *obs_items = filtered_items.clone();
+                        *obs_reason = effective_reason.clone();
+                    }
+                    let applied = ui
+                        .model
+                        .borrow_mut()
+                        .apply_remote_thread_resynced_with_meta(
+                            &host_id,
+                            &thread_id,
+                            filtered_items,
+                            thread,
+                            Some(pending_interactions),
+                            effective_reason,
+                        );
+                    let after_len = ui
+                        .model
+                        .borrow()
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+                        .map(|v| v.thread.transcript.len())
+                        .unwrap_or(0);
                     if applied {
+                        let _ = ui.clear_thread_needs_page_reload(&origin, &thread_id);
+                        dirty.mark_thread_list_rebuild(origin.clone(), thread_id.clone());
+                        dirty.mark_refresh_mounted_thread(origin, thread_id.clone());
+                        dirty.sidebar = true;
+                        dirty.workspace = true;
+                        dirty.prompt_rail = true;
+                        dirty.active_thread_changed = true;
                         effects.push(EffectRequest::EmitPageOutcome(PageOutcomeNotice {
                             consumer: req.consumer,
                             host_id: req.host_id,
@@ -3168,11 +3352,11 @@ pub fn reduce(
                             cursor_seq: req.cursor_seq,
                             generation: req.generation,
                             outcome: PageOutcomeKind::Landed {
-                                items_count,
+                                items_count: filtered_count,
                                 applied_count: after_len.saturating_sub(before_len),
-                                has_more,
-                                earliest_seq,
-                                latest_seq: latest_seq_in_page,
+                                has_more: effective_has_more,
+                                earliest_seq: filtered_earliest_seq,
+                                latest_seq: filtered_latest_seq,
                             },
                         }));
                     } else {
@@ -3183,19 +3367,72 @@ pub fn reduce(
                         )));
                     }
                 } else {
-                    // G02: isolated opposite-direction or unadvancing late/duplicate remote page
-                    // reply must NOT reach raw event observers after same-batch reduction.
+                    // G02 + I01: isolated opposite-direction, non-adjacent cross-view, or
+                    // unadvancing late/duplicate remote page reply MUST NEVER mutate `ui.model`
+                    // or reach raw event observers after same-batch reduction.
                     suppress_isolated_page_observer = true;
                 }
                 if let Some(cmd) = next_remote_cmd {
                     effects.push(EffectRequest::DispatchCommand(Box::new(cmd)));
+                }
+            } else {
+                // Full resync (`Reconnected` / `Lagged`): clear any isolated remote page shield.
+                ui.page_coordinator
+                    .borrow_mut()
+                    .clear_isolated_remote_history_seqs(&host_id, &thread_id);
+                let applied = ui
+                    .model
+                    .borrow_mut()
+                    .apply_remote_thread_resynced_with_meta(
+                        &host_id,
+                        &thread_id,
+                        items,
+                        thread,
+                        Some(pending_interactions),
+                        reason,
+                    );
+                let active_sw = ui
+                    .model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+                    .and_then(|v| {
+                        (!v.shared_workspace_id.is_empty()).then(|| v.shared_workspace_id.clone())
+                    });
+                if applied {
+                    let _ = ui.clear_thread_needs_page_reload(&origin, &thread_id);
+                    dirty.mark_thread_list_rebuild(origin.clone(), thread_id.clone());
+                    dirty.mark_refresh_mounted_thread(origin, thread_id.clone());
+                    dirty.sidebar = true;
+                    dirty.workspace = true;
+                    dirty.prompt_rail = true;
+                    dirty.active_thread_changed = true;
+                    // C06: for applied full resyncs, clear disappeared interactions only without
+                    // unlocking uncertain entries lacking a confirmation ticket.
+                    if ui.reconcile_remote_thread_interactions(
+                        &host_id,
+                        active_sw.as_deref(),
+                        &thread_id,
+                        None,
+                    ) > 0
+                    {
+                        dirty.workspace = true;
+                        dirty.transient = true;
+                        if !ui.has_accepted_remote_interaction_in_flight(&host_id, &thread_id) {
+                            effects.push(EffectRequest::PumpSerializedRemoteInteraction {
+                                host_id: host_id.clone(),
+                                thread_id: thread_id.clone(),
+                            });
+                        }
+                    }
                 }
             }
         }
         CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
             let _ = ui.consume_opened_remote_stream(&host_id, &thread_id);
             let _ = ui.consume_uncertain_opened_stream(&host_id, &thread_id);
-            // C01 + G01: always drain any tracked remote pagination waits and prune pending
+            // C01 + G01 + I01: always drain any tracked remote pagination waits and prune pending
             // remote page / disambiguation confirm effects for the closed view.
             for (req, sw_id) in
                 drain_remote_pages_for_target_and_prune_backpressure(ui, &host_id, &thread_id, true)
@@ -3207,11 +3444,39 @@ pub fn reduce(
                 )));
             }
             prune_remote_page_effects(ui, effects);
+            // J12: if Core emits `Closed` right before `Opened` for the currently active remote
+            // thread while `latest_selection` is `None` (cold-start without explicit selection)
+            // and an accepted reopen is already in flight, preserve active-view ownership until
+            // `RemoteThreadOpened` (or `Error("OpenRemoteThread")`) completes.
+            let was_active_remote = ui
+                .model
+                .borrow()
+                .active_remote_thread
+                .as_ref()
+                .is_some_and(|v| v.host_id == host_id && v.summary.thread_id == thread_id);
+            let reopening_same_without_selection = was_active_remote
+                && ui.latest_selection.borrow().is_none()
+                && ui.accepted_remote_opens_count(&host_id, &thread_id) > 0;
             if ui
                 .model
                 .borrow_mut()
                 .apply_remote_thread_closed(&host_id, &thread_id)
             {
+                if reopening_same_without_selection {
+                    ui.transient
+                        .borrow_mut()
+                        .reopening_active_remote_without_selection =
+                        Some((host_id.clone(), thread_id.clone()));
+                } else {
+                    let mut tr = ui.transient.borrow_mut();
+                    if tr
+                        .reopening_active_remote_without_selection
+                        .as_ref()
+                        .is_some_and(|(h, t)| h == &host_id && t == &thread_id)
+                    {
+                        tr.reopening_active_remote_without_selection = None;
+                    }
+                }
                 effects.push(EffectRequest::ClearRemoteStreamScope);
                 dirty.mark_dispose_thread(Origin::Remote { host: host_id }, thread_id);
                 dirty.sidebar = true;
@@ -3971,6 +4236,16 @@ pub fn reduce(
                         local_thread_ids: attr.local_thread_ids,
                         remote_targets: attr.remote_targets,
                     });
+                } else if base_op == "ResolveRemoteInteraction"
+                    && let Some((err_host, err_tid)) = target_arg
+                        .and_then(|arg| arg.split_once('/'))
+                        .filter(|(h, t)| !h.trim().is_empty() && !t.trim().is_empty())
+                    && ui.has_uncertain_remote_interaction(err_host, err_tid)
+                {
+                    // I03 + I04: absorbing an ambiguous late error flips `Q` to `uncertain`, so
+                    // refresh workspace/transient signals immediately for card manual-refresh UI.
+                    dirty.workspace = true;
+                    dirty.transient = true;
                 }
             }
             // R2-04 / P1-14: release failed single-flight search/page slot, attribute search errors

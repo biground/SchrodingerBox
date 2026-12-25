@@ -1098,15 +1098,18 @@ impl PumpDriver {
                     _ => None,
                 };
                 if matches!(&other, CoreEvent::PinnedThreadsHydrated { .. }) {
-                    // E04 + G03: hand the exact classifier-matched `(ticket, covered_thread_ids)`
-                    // and partial/absent recovery hydration metadata to `reduce()` so reducer and
-                    // RecoveryCoordinator share one authoritative owner.
+                    // E04 + G03 + I02: hand the exact classifier-matched `(ticket, covered_thread_ids)`
+                    // and partial/absent/unconfirmed recovery hydration metadata to `reduce()` so
+                    // reducer and RecoveryCoordinator share one authoritative owner.
                     let matched_permit = self.recovery.take_last_matched_hydrate_permit();
                     let is_partial_recovery = self.recovery.is_last_recovery_hydrate_partial();
+                    let is_unconfirmed_exit =
+                        self.recovery.is_last_recovery_hydrate_unconfirmed_exit();
                     let recovery_absent_ids = self.recovery.take_last_recovery_hydrate_absent_ids();
                     let mut tr = ui.transient.borrow_mut();
                     tr.current_frame_matched_hydrate_permit = matched_permit;
                     tr.current_frame_partial_recovery_hydrate = is_partial_recovery;
+                    tr.current_frame_recovery_unconfirmed_exit = is_unconfirmed_exit;
                     tr.current_frame_recovery_absent_ids = recovery_absent_ids;
                 }
                 let effects_before = effects.len();
@@ -1160,20 +1163,24 @@ impl PumpDriver {
                                 if let UiCommand::HydratePinnedThreads { ref mut thread_ids } =
                                     rcmd.command
                                 {
+                                    let mut all_ids = super::ingress::collect_local_hydration_ids(
+                                        &prefs_snapshot,
+                                    );
                                     for tid in &missing_uncertain_locals {
-                                        if !thread_ids.iter().any(|existing| existing == tid) {
-                                            thread_ids.push(tid.clone());
+                                        if !all_ids.iter().any(|existing| existing == tid) {
+                                            all_ids.push(tid.clone());
                                         }
                                     }
-                                    self.recovery.add_expected_recovery_hydrate_ids(
-                                        &missing_uncertain_locals,
-                                    );
                                     let page0_covered = ui
                                         .transient
                                         .borrow()
                                         .last_initial_state_page0_local_ids
                                         .clone();
-                                    self.recovery.mark_initial_page0_covered(&page0_covered);
+                                    *thread_ids =
+                                        self.recovery.prepare_initial_recovery_hydrate_batch(
+                                            &all_ids,
+                                            &page0_covered,
+                                        );
                                     let _ = ui.arm_hydration_guard(&prefs_snapshot);
                                 } else if !missing_uncertain_locals.is_empty() {
                                     let reload_local = self
@@ -1652,6 +1659,7 @@ fn reset_in_flight_reads_on_lagged(
             }
             lost_pages.extend(coord.remote_queued_pages.drain(..));
             coord.remote_duplicate_twin_counts.clear();
+            coord.isolated_remote_history_seqs.clear();
             coord.last_error =
                 Some("事件通道 Lagged 溢出，已暂停读后继直至恢复快照确认".to_owned());
             coord.fence_notice_active = true;
@@ -6101,6 +6109,35 @@ mod wave2b_r2_tests {
                         300
                     )),
                     "H10: newest invalidated generations must be preserved when evicting oldest"
+                );
+                // J11: inserting a new invalidated generation from a DIFFERENT consumer/direction
+                // into a full 256-entry table MUST NEVER evict the newly inserted entry itself!
+                coord.inspector_older_generation = 10;
+                coord.record_invalidated_generation(
+                    PageConsumer::LibraryInspector,
+                    PageDirection::Older,
+                    1,
+                );
+                assert_eq!(
+                    coord.invalidated_generations.len(),
+                    256,
+                    "J11: invalidated_generations stays strictly <= 256"
+                );
+                assert!(
+                    coord.invalidated_generations.contains(&(
+                        PageConsumer::LibraryInspector,
+                        PageDirection::Older,
+                        1
+                    )),
+                    "J11: newly inserted cross-consumer invalidated generation must NOT be self-evicted"
+                );
+                assert!(
+                    !coord.is_generation_valid(
+                        PageConsumer::LibraryInspector,
+                        PageDirection::Older,
+                        1
+                    ),
+                    "J11: newly invalidated generation must still be rejected as invalid"
                 );
                 for idx in 0..40usize {
                     let h = format!("peer-h10-{idx:02}");

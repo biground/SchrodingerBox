@@ -501,7 +501,10 @@ pub(crate) fn dispatch_solicited_interaction_reconcile(
                     .or_default()
                     .push_back(ticket);
             }
-            Err(CommandSendError::Disconnected) => {}
+            Err(CommandSendError::Disconnected) => {
+                // J09: release any manual refresh ticket when dispatch fails due to disconnect.
+                ui.remove_manual_reconcile_ticket(ticket);
+            }
         }
     }
 }
@@ -521,8 +524,10 @@ pub fn request_manual_interaction_reconcile(ui: &UiStore, key: &SharedInteractio
         return false;
     }
     let ticket = ui.next_reconcile_ticket();
-    ui.record_manual_reconcile_ticket(ticket);
     if let Some(ref host_id) = key.host_id {
+        // J09: record `manual_reconcile_tickets` strictly for remote keys (local hydration does
+        // not consume `manual_reconcile_tickets`).
+        ui.record_manual_reconcile_ticket(ticket);
         // E05 + H11: when manually refreshing a remote card that is not the currently viewed remote
         // thread, explicitly switch `latest_selection` to `(host_id, thread_id)` and invalidate
         // both stale local Transcript pagination and remote pagination cleanly.
@@ -2227,7 +2232,7 @@ where
                         let deferred_ticket =
                             ui.take_deferred_remote_reconcile_ticket(host_id, thread_id);
                         let effective_ticket = match (queued_ticket, deferred_ticket) {
-                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (Some(a), Some(b)) => Some(ui.merge_remote_reconcile_tickets(a, b)),
                             (Some(a), None) => Some(a),
                             (None, Some(b)) => Some(b),
                             (None, None) => None,

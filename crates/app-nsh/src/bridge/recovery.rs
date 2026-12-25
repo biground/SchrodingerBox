@@ -34,6 +34,10 @@ pub const MAX_STALE_DRAIN_PER_STAGE: usize = 16;
 /// Maximum bounded confirmation re-fetches allowed per recovery stage after dropping an ambiguous
 /// post-`Lagged` reply (`R2-05`, `P2-03`).
 pub const MAX_CONFIRM_REFETCHES_PER_STAGE: usize = MAX_STALE_DRAIN_PER_STAGE;
+/// Maximum root IDs queried per `HydratePinnedThreads` call in Core (`K/store/search.rs:572`, `I02`).
+pub const MAX_CORE_HYDRATE_ROOT_BATCH: usize = 256;
+/// Bounded maximum partial non-empty recovery hydration refetches before conservative exit (`I02`).
+pub const MAX_PARTIAL_HYDRATE_REFETCHES: usize = 16;
 
 /// Per-subscription bridge metrics required by `WO-200 §6.3`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -323,14 +327,21 @@ pub struct RecoveryCoordinator {
     /// command (retaining page-0-covered IDs so a reply containing active page-0 targets while
     /// remaining off-page targets are archived is never misclassified as unrelated by E04, `P1-2`).
     requested_recovery_hydrate_ids: BTreeSet<String>,
-    /// True after `AwaitingPinnedHydration` has emitted its single bounded refetch for remaining
-    /// uncovered target IDs following a partial `PinnedThreadsHydrated` summary (`G03`).
-    recovery_hydrate_partial_refetched: bool,
+    /// Exact `<= MAX_CORE_HYDRATE_ROOT_BATCH` subset actually sent in the current in-flight
+    /// `HydratePinnedThreads` command so an empty reply ONLY marks queried IDs absent (`I02`).
+    queried_recovery_hydrate_batch: BTreeSet<String>,
+    /// Cross-chunk list of expected local IDs provably confirmed absent/archived by `threads.is_empty()` (`I02`).
+    accumulated_recovery_absent_ids: Vec<String>,
+    /// Number of bounded partial non-empty recovery hydration refetches issued in this stage (`I02`).
+    recovery_hydrate_partial_refetch_count: usize,
     /// Set by `classify_incoming_event_with_context` when the accepted `PinnedThreadsHydrated`
-    /// frame only partially covered `expected_recovery_hydrate_ids` (`G03`).
+    /// frame only partially covered `expected_recovery_hydrate_ids` (`G03`, `I02`).
     last_recovery_hydrate_partial: bool,
+    /// Set when `AwaitingPinnedHydration` reached `MAX_PARTIAL_HYDRATE_REFETCHES` without proving
+    /// remaining expected targets absent (`I02`: preserve unconfirmed caches, tabs, and locks).
+    last_recovery_hydrate_unconfirmed_exit: bool,
     /// Remaining expected recovery thread IDs confirmed absent/archived by the completing
-    /// `AwaitingPinnedHydration` frame (`G03`).
+    /// `AwaitingPinnedHydration` frame (`G03`, `I02`).
     last_recovery_hydrate_absent_ids: Vec<String>,
     /// Timestamp when the active recovery cycle began (`R2-P2-04`).
     recovery_started_at: Option<Instant>,
@@ -370,8 +381,11 @@ impl Default for RecoveryCoordinator {
             last_matched_hydrate_permit: None,
             expected_recovery_hydrate_ids: BTreeSet::new(),
             requested_recovery_hydrate_ids: BTreeSet::new(),
-            recovery_hydrate_partial_refetched: false,
+            queried_recovery_hydrate_batch: BTreeSet::new(),
+            accumulated_recovery_absent_ids: Vec::new(),
+            recovery_hydrate_partial_refetch_count: 0,
             last_recovery_hydrate_partial: false,
+            last_recovery_hydrate_unconfirmed_exit: false,
             last_recovery_hydrate_absent_ids: Vec::new(),
             recovery_started_at: None,
             last_finished_recovery_started_at: None,
@@ -616,10 +630,58 @@ impl RecoveryCoordinator {
         }
     }
 
+    /// Builds the initial `<= MAX_CORE_HYDRATE_ROOT_BATCH` hydration batch prioritizing off-page
+    /// `expected_recovery_hydrate_ids`, updates `queried_recovery_hydrate_batch` and
+    /// `requested_recovery_hydrate_ids`, and returns the bounded batch to dispatch (`I02`).
+    pub fn prepare_initial_recovery_hydrate_batch(
+        &mut self,
+        all_hydrate_ids: &[String],
+        page0_ids: &BTreeSet<String>,
+    ) -> Vec<String> {
+        for id in all_hydrate_ids {
+            self.expected_recovery_hydrate_ids.insert(id.clone());
+        }
+        for id in page0_ids {
+            self.expected_recovery_hydrate_ids.remove(id);
+        }
+        let mut batch = Vec::with_capacity(all_hydrate_ids.len().min(MAX_CORE_HYDRATE_ROOT_BATCH));
+        for id in &self.expected_recovery_hydrate_ids {
+            if batch.len() >= MAX_CORE_HYDRATE_ROOT_BATCH {
+                break;
+            }
+            batch.push(id.clone());
+        }
+        if batch.len() < MAX_CORE_HYDRATE_ROOT_BATCH {
+            for id in all_hydrate_ids {
+                if batch.len() >= MAX_CORE_HYDRATE_ROOT_BATCH {
+                    break;
+                }
+                if !self.expected_recovery_hydrate_ids.contains(id)
+                    && !batch.iter().any(|existing| existing == id)
+                {
+                    batch.push(id.clone());
+                }
+            }
+        }
+        self.queried_recovery_hydrate_batch = batch.iter().cloned().collect();
+        self.requested_recovery_hydrate_ids = self
+            .queried_recovery_hydrate_batch
+            .union(&self.expected_recovery_hydrate_ids)
+            .cloned()
+            .collect();
+        batch
+    }
+
     /// Returns `true` when the most recently accepted `AwaitingPinnedHydration` frame only
-    /// partially covered `expected_recovery_hydrate_ids` (`G03`).
+    /// partially covered `expected_recovery_hydrate_ids` (`G03`, `I02`).
     pub fn is_last_recovery_hydrate_partial(&self) -> bool {
         self.last_recovery_hydrate_partial
+    }
+
+    /// Returns `true` when `AwaitingPinnedHydration` exited conservatively after reaching
+    /// `MAX_PARTIAL_HYDRATE_REFETCHES` without proving remaining targets absent (`I02`).
+    pub fn is_last_recovery_hydrate_unconfirmed_exit(&self) -> bool {
+        self.last_recovery_hydrate_unconfirmed_exit
     }
 
     /// Consumes the remaining expected recovery thread IDs confirmed absent/archived by the
@@ -974,6 +1036,7 @@ impl RecoveryCoordinator {
                     return RecoveryEventDisposition::DropStale;
                 };
                 self.last_recovery_hydrate_partial = false;
+                self.last_recovery_hydrate_unconfirmed_exit = false;
                 self.last_recovery_hydrate_absent_ids.clear();
                 // E04 + R-213m P1-2: during `AwaitingPinnedHydration`, ignore unrelated unsolicited
                 // delegated child summaries whose thread IDs intersect NEITHER the requested
@@ -1000,11 +1063,20 @@ impl RecoveryCoordinator {
                     {
                         let hydrate_ids: Vec<String> =
                             if !self.expected_recovery_hydrate_ids.is_empty() {
-                                self.expected_recovery_hydrate_ids.iter().cloned().collect()
+                                self.expected_recovery_hydrate_ids
+                                    .iter()
+                                    .take(MAX_CORE_HYDRATE_ROOT_BATCH)
+                                    .cloned()
+                                    .collect()
                             } else {
                                 collect_local_hydration_ids(prefs)
+                                    .into_iter()
+                                    .take(MAX_CORE_HYDRATE_ROOT_BATCH)
+                                    .collect()
                             };
                         if !hydrate_ids.is_empty() {
+                            self.queried_recovery_hydrate_batch =
+                                hydrate_ids.iter().cloned().collect();
                             self.confirm_refetch_count =
                                 self.confirm_refetch_count.saturating_add(1);
                             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
@@ -1021,30 +1093,65 @@ impl RecoveryCoordinator {
                     }
                     return RecoveryEventDisposition::DropStale;
                 }
-                // G03: progressively subtract actually covered thread IDs; if uncovered targets
-                // remain on a non-empty reply, perform at most 1 bounded refetch instead of
-                // prematurely completing `AwaitingPinnedHydration` and dropping target `B`.
+                // G03 + I02: NEVER classify uncovered targets as archived/absent on a non-empty
+                // partial reply (which may be a delegated child summary `[A]` or `[B]`). ONLY an
+                // empty reply `threads.is_empty()` proves the currently queried `<= 256` batch is
+                // archived/absent; remaining unqueried targets (`> 256`) continue chunking!
                 if !self.expected_recovery_hydrate_ids.is_empty() {
                     if threads.is_empty() {
-                        self.last_recovery_hydrate_absent_ids =
-                            self.expected_recovery_hydrate_ids.iter().cloned().collect();
-                        self.expected_recovery_hydrate_ids.clear();
-                        self.last_recovery_hydrate_partial = false;
+                        let confirmed_batch: Vec<String> = self
+                            .expected_recovery_hydrate_ids
+                            .iter()
+                            .filter(|id| {
+                                self.queried_recovery_hydrate_batch.is_empty()
+                                    || self.queried_recovery_hydrate_batch.contains(*id)
+                            })
+                            .cloned()
+                            .collect();
+                        for id in confirmed_batch {
+                            self.expected_recovery_hydrate_ids.remove(&id);
+                            self.requested_recovery_hydrate_ids.remove(&id);
+                            self.accumulated_recovery_absent_ids.push(id);
+                        }
+                        if self.expected_recovery_hydrate_ids.is_empty() {
+                            self.last_recovery_hydrate_absent_ids =
+                                std::mem::take(&mut self.accumulated_recovery_absent_ids);
+                            self.last_recovery_hydrate_partial = false;
+                        } else {
+                            self.last_recovery_hydrate_partial = true;
+                        }
                     } else {
                         for t in threads {
                             self.expected_recovery_hydrate_ids.remove(&t.id);
+                            self.requested_recovery_hydrate_ids.remove(&t.id);
                         }
-                        if !self.expected_recovery_hydrate_ids.is_empty() {
-                            if !self.recovery_hydrate_partial_refetched {
-                                self.last_recovery_hydrate_partial = true;
-                            } else {
-                                self.last_recovery_hydrate_absent_ids =
-                                    self.expected_recovery_hydrate_ids.iter().cloned().collect();
-                                self.expected_recovery_hydrate_ids.clear();
-                                self.last_recovery_hydrate_partial = false;
-                            }
+                        if self.expected_recovery_hydrate_ids.is_empty() {
+                            self.last_recovery_hydrate_absent_ids =
+                                std::mem::take(&mut self.accumulated_recovery_absent_ids);
+                            self.last_recovery_hydrate_partial = false;
+                        } else if self.recovery_hydrate_partial_refetch_count
+                            < MAX_PARTIAL_HYDRATE_REFETCHES
+                        {
+                            self.recovery_hydrate_partial_refetch_count = self
+                                .recovery_hydrate_partial_refetch_count
+                                .saturating_add(1);
+                            self.last_recovery_hydrate_partial = true;
+                        } else {
+                            // I02: bounded refetch cap reached without proving remaining targets
+                            // absent — exit conservatively while keeping unconfirmed caches, tabs,
+                            // and uncertain locks intact (flush ONLY previously empty-confirmed IDs).
+                            self.last_recovery_hydrate_absent_ids =
+                                std::mem::take(&mut self.accumulated_recovery_absent_ids);
+                            self.expected_recovery_hydrate_ids.clear();
+                            self.requested_recovery_hydrate_ids.clear();
+                            self.queried_recovery_hydrate_batch.clear();
+                            self.last_recovery_hydrate_partial = false;
+                            self.last_recovery_hydrate_unconfirmed_exit = true;
                         }
                     }
+                } else if !self.accumulated_recovery_absent_ids.is_empty() {
+                    self.last_recovery_hydrate_absent_ids =
+                        std::mem::take(&mut self.accumulated_recovery_absent_ids);
                 }
                 RecoveryEventDisposition::Accept
             }
@@ -1299,8 +1406,11 @@ impl RecoveryCoordinator {
         self.clear_solicited_idle_hydrate_tickets();
         self.expected_recovery_hydrate_ids.clear();
         self.requested_recovery_hydrate_ids.clear();
-        self.recovery_hydrate_partial_refetched = false;
+        self.queried_recovery_hydrate_batch.clear();
+        self.accumulated_recovery_absent_ids.clear();
+        self.recovery_hydrate_partial_refetch_count = 0;
         self.last_recovery_hydrate_partial = false;
+        self.last_recovery_hydrate_unconfirmed_exit = false;
         self.last_recovery_hydrate_absent_ids.clear();
         self.recovery_started_at = Some(now);
         self.stage_deadline = Some(now + self.stage_timeout);
@@ -1344,12 +1454,24 @@ impl RecoveryCoordinator {
         // Remote `stale_remote_to_drain` is NEVER cleared here because remote RPC is asynchronous!
         self.stale_local_to_drain.clear();
         let hydrate_ids = collect_local_hydration_ids(prefs);
-        self.recovery_hydrate_partial_refetched = false;
+        self.queried_recovery_hydrate_batch.clear();
+        self.accumulated_recovery_absent_ids.clear();
+        self.recovery_hydrate_partial_refetch_count = 0;
         self.last_recovery_hydrate_partial = false;
+        self.last_recovery_hydrate_unconfirmed_exit = false;
         self.last_recovery_hydrate_absent_ids.clear();
         if !hydrate_ids.is_empty() {
             self.expected_recovery_hydrate_ids = hydrate_ids.iter().cloned().collect();
-            self.requested_recovery_hydrate_ids = hydrate_ids.iter().cloned().collect();
+            let first_batch: Vec<String> = hydrate_ids
+                .into_iter()
+                .take(MAX_CORE_HYDRATE_ROOT_BATCH)
+                .collect();
+            self.queried_recovery_hydrate_batch = first_batch.iter().cloned().collect();
+            self.requested_recovery_hydrate_ids = self
+                .queried_recovery_hydrate_batch
+                .union(&self.expected_recovery_hydrate_ids)
+                .cloned()
+                .collect();
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
             self.stage = RecoveryStage::AwaitingPinnedHydration {
                 generation,
@@ -1359,7 +1481,7 @@ impl RecoveryCoordinator {
                 generation,
                 target: RecoveryTarget::PinnedHydration,
                 command: UiCommand::HydratePinnedThreads {
-                    thread_ids: hydrate_ids,
+                    thread_ids: first_batch,
                 },
             });
         }
@@ -1369,8 +1491,8 @@ impl RecoveryCoordinator {
     }
 
     /// Advances single-flight recovery once `CoreEvent::PinnedThreadsHydrated` arrives for the
-    /// active `generation` (`G03`: emits 1 bounded refetch for remaining uncovered targets when
-    /// only a partial summary arrived instead of prematurely leaving `AwaitingPinnedHydration`).
+    /// active `generation` (`G03`, `I02`: emits bounded `<= 256` chunk/refetch for remaining
+    /// uncovered targets instead of prematurely leaving `AwaitingPinnedHydration`).
     pub fn on_pinned_threads_hydrated(
         &mut self,
         expected_generation: u64,
@@ -1383,26 +1505,33 @@ impl RecoveryCoordinator {
         }
         if self.last_recovery_hydrate_partial {
             self.last_recovery_hydrate_partial = false;
-            self.recovery_hydrate_partial_refetched = true;
             self.stage_command_state = StageCommandState::PendingDispatch;
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
-            let uncovered: Vec<String> =
-                self.expected_recovery_hydrate_ids.iter().cloned().collect();
+            let next_batch: Vec<String> = self
+                .expected_recovery_hydrate_ids
+                .iter()
+                .take(MAX_CORE_HYDRATE_ROOT_BATCH)
+                .cloned()
+                .collect();
+            self.queried_recovery_hydrate_batch = next_batch.iter().cloned().collect();
             self.requested_recovery_hydrate_ids = self.expected_recovery_hydrate_ids.clone();
-            if !uncovered.is_empty() {
+            if !next_batch.is_empty() {
                 return Some(RecoveryCommand {
                     generation,
                     target: RecoveryTarget::PinnedHydration,
                     command: UiCommand::HydratePinnedThreads {
-                        thread_ids: uncovered,
+                        thread_ids: next_batch,
                     },
                 });
             }
         }
         self.expected_recovery_hydrate_ids.clear();
         self.requested_recovery_hydrate_ids.clear();
-        self.recovery_hydrate_partial_refetched = false;
+        self.queried_recovery_hydrate_batch.clear();
+        self.accumulated_recovery_absent_ids.clear();
+        self.recovery_hydrate_partial_refetch_count = 0;
         self.last_recovery_hydrate_partial = false;
+        self.last_recovery_hydrate_unconfirmed_exit = false;
         self.stage_command_state = StageCommandState::PendingDispatch;
         self.confirm_refetch_count = 0;
         self.advance_to_active_thread_reload(generation)
@@ -1625,8 +1754,11 @@ impl RecoveryCoordinator {
         self.stale_remote_to_drain.clear();
         self.expected_recovery_hydrate_ids.clear();
         self.requested_recovery_hydrate_ids.clear();
-        self.recovery_hydrate_partial_refetched = false;
+        self.queried_recovery_hydrate_batch.clear();
+        self.accumulated_recovery_absent_ids.clear();
+        self.recovery_hydrate_partial_refetch_count = 0;
         self.last_recovery_hydrate_partial = false;
+        self.last_recovery_hydrate_unconfirmed_exit = false;
         self.last_recovery_hydrate_absent_ids.clear();
     }
 }

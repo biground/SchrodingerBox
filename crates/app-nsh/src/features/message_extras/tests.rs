@@ -5760,3 +5760,398 @@ fn g02_same_batch_isolated_error_before_partial_page_keeps_207_208_210_rail_cont
         "G02: 208 must dispatch SendRemoteAnnotatedPrompt EXACTLY once"
     );
 }
+
+#[test]
+fn i01_remote_cross_view_non_adjacent_old_success_isolated_and_target_seq60_reachable() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
+    use crate::contracts::{DraftSubmitSource, SendDraftPayload};
+    use crate::features::composer::preflight::{ComposerSubmitDecision, submit_with_preflight};
+    use crate::features::composer::state::runtime_for_store as composer_runtime_for_store;
+    use workbench_core::command::{SendDisposition, SequencedEvent};
+    use workbench_core::control::SubscriberFrame;
+    use workbench_core::model::ThinkingLevel;
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let make_seq_item = |s: i64| -> SequencedTranscriptItem {
+        let item = match s {
+            59 => TranscriptItem::assistant("tool-60", "工具目标 60", "09:59", false),
+            60 => TranscriptItem::assistant("m-60", "深层目标批注正文", "10:00", false),
+            61 => TranscriptItem::user("u-60", "深层远端提问 60", "10:00"),
+            _ => {
+                TranscriptItem::assistant(format!("r-{s}"), format!("远端历史 {s}"), "09:00", false)
+            }
+        };
+        SequencedTranscriptItem { item_seq: s, item }
+    };
+    let make_range = |start: i64, end: i64| -> Vec<SequencedTranscriptItem> {
+        (start..=end).map(make_seq_item).collect()
+    };
+
+    let remote_summary = RemoteThreadSummary {
+        host_id: "peer-i01".to_owned(),
+        shared_workspace_id: "sw-i01".to_owned(),
+        thread_id: "thr-i01".to_owned(),
+        title: "Remote I01".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1_700_000_000_000,
+        total_transcript_items: 160,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    let make_remote_tail = || TranscriptPage {
+        thread_id: "thr-i01".to_owned(),
+        items: make_range(121, 160),
+        earliest_seq: Some(121),
+        latest_seq: Some(160),
+        total_items: 160,
+        has_more: true,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+
+    let mut model = WorkbenchStore::empty_state();
+    model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-i01".to_owned(),
+        "Peer I01".to_owned(),
+        remote_summary.clone(),
+        make_remote_tail(),
+        1,
+    ));
+    let remote_draft_key = WorkbenchStore::remote_draft_key("peer-i01", "thr-i01");
+    let ann = DraftAnnotation::new(
+        "ann-i01",
+        "m-60",
+        0.."深层目标批注正文".len(),
+        "深层目标批注正文",
+        "核对 60",
+    );
+    let _ = model.upsert_draft_annotation(Some(&remote_draft_key), ann.clone());
+    let draft_version = model.draft_version_for(Some(&remote_draft_key));
+
+    // Mount REAL 207 + 208 + 210 + PromptRail + PumpDriver!
+    let cx = make_real_dispatch_ctx(model);
+    crate::features::composer::install(&cx);
+    let ui = Rc::clone(&cx.store);
+    let extras_ctrl = ensure_controller(&ui);
+    let transcript_ctrl = crate::features::transcript::stream::ensure_controller(&cx);
+    let composer_rt = composer_runtime_for_store(&ui);
+
+    let sent_cmds: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let cmds_c = Rc::clone(&sent_cmds);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            cmds_c.borrow_mut().push(cmd);
+            Ok(SendDisposition::Queued)
+        }));
+    }
+
+    let revalidate_notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let rn_c = Rc::clone(&revalidate_notices);
+    cx.register_preflight_revalidate_listener("test_i01_observer", move |_, n| {
+        rn_c.borrow_mut().push(n.clone());
+    });
+
+    // 1. Organically produce `abandoned_remote_count == 1` from an old view requesting `before_seq = 41`.
+    cx.dispatch(UiIntent::DispatchCore(Box::new(
+        UiCommand::LoadRemoteTranscriptPage {
+            host_id: "peer-i01".to_owned(),
+            shared_workspace_id: Some("sw-i01".to_owned()),
+            thread_id: "thr-i01".to_owned(),
+            before_seq: Some(41),
+            after_seq: None,
+            limit: 40,
+        },
+    )));
+    cx.dispatch(UiIntent::DispatchCore(Box::new(
+        UiCommand::CloseRemoteThread,
+    )));
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .abandoned_remote_count("peer-i01", "thr-i01"),
+        1
+    );
+
+    // Reopen tail `121..=160` (`total_items = 160, has_more = true`).
+    ui.model.borrow_mut().active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-i01".to_owned(),
+        "Peer I01".to_owned(),
+        remote_summary.clone(),
+        make_remote_tail(),
+        2,
+    ));
+    sent_cmds.borrow_mut().clear();
+
+    // 2. Arm 208+210 preflight (`P1(before=121)`), PromptRail jump (`u-60`), and 207 tool reveal (`tool-60`).
+    let payload = SendDraftPayload {
+        workspace_id: "sw-i01".to_owned(),
+        thread_id: Some("thr-i01".to_owned()),
+        remote_host_id: Some("peer-i01".to_owned()),
+        remote_shared_workspace_id: Some("sw-i01".to_owned()),
+        content: "核对 seq=60 目标正文".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: Some("gpt-5.3-codex".to_owned()),
+        thinking_level: Some(ThinkingLevel::High),
+        references: Vec::new(),
+        annotations: vec![ann],
+        images: Vec::new(),
+        files: Vec::new(),
+        request_next_prompts: false,
+        draft_key: remote_draft_key,
+        draft_version,
+        submit_source: DraftSubmitSource::Direct,
+    };
+    let submit_req_id = match submit_with_preflight(&ui, &composer_rt, payload, None) {
+        ComposerSubmitDecision::AwaitingPage { request_id, .. } => request_id,
+        other => panic!("I01: expected AwaitingPage from 208+210 preflight, got {other:?}"),
+    };
+    let unloaded_anchor = ThreadPromptAnchor {
+        item_seq: 61,
+        item_id: "u-60".to_owned(),
+        turn_index: 1,
+        prompt_preview: "深层远端提问 60".to_owned(),
+        reply_preview: None,
+        timestamp: "10:00".to_owned(),
+    };
+    let rail_host = PromptRailHostContext {
+        viewport_width: 1440.0,
+        main_width: 960.0,
+        scroll_to_anchor: Rc::new(|_, _| {}),
+    };
+    assert!(dispatch_prompt_anchor_jump(
+        &cx,
+        &extras_ctrl,
+        &rail_host,
+        CardTargetContext::remote("peer-i01", Some("sw-i01".to_owned()), "thr-i01"),
+        &unloaded_anchor,
+        false,
+    ));
+    assert!(transcript_ctrl.handle_jump_tool_item(&cx, &ui, Some("thr-i01|tool-60")));
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .peek_remote_in_flight("peer-i01", "thr-i01")
+            .map(|(r, _)| r.cursor_seq),
+        Some(121)
+    );
+    sent_cmds.borrow_mut().clear();
+
+    // 3. Old cross-view reply arrives FIRST as Core's cumulative set `[1..=40, 121..=160]` with
+    //    `has_more = false`: MUST be isolated BEFORE mutating `ui.model`!
+    let mut drv = crate::bridge::pump::PumpDriver::new();
+    let mut old_cumulative = make_range(1, 40);
+    old_cumulative.extend(make_range(121, 160));
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 1,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-i01".to_owned(),
+                thread_id: "thr-i01".to_owned(),
+                items: old_cumulative,
+                latest_seq: Some(160),
+                thread: Some(remote_summary.clone()),
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: false },
+            },
+        })],
+        1,
+    );
+    assert!(
+        ui.page_coordinator.borrow().last_page_event_isolated,
+        "I01: non-adjacent old cumulative page [1..=40, 121..=160] must be isolated"
+    );
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .peek_remote_in_flight("peer-i01", "thr-i01")
+            .map(|(r, _)| r.cursor_seq),
+        Some(121),
+        "I01: P1(before=121) must NOT be settled by non-adjacent old page"
+    );
+    {
+        let model = ui.model.borrow();
+        let active = model
+            .active_remote_thread
+            .as_ref()
+            .expect("active remote thread present");
+        assert_eq!(
+            active.thread.earliest_loaded_seq,
+            Some(121),
+            "I01: earliest_loaded_seq must stay Some(121), NEVER corrupted to Some(1)"
+        );
+        assert!(
+            active.thread.has_older_history,
+            "I01: has_older_history must stay true, NEVER corrupted to false"
+        );
+    }
+    assert!(
+        revalidate_notices.borrow().is_empty(),
+        "I01: 210 must emit 0 NoMoreHistory notices on isolated old page"
+    );
+    assert_eq!(extras_ctrl.pending_preflights.borrow().len(), 1);
+    assert_eq!(extras_ctrl.pending_preflights.borrow()[0].pages_loaded, 1);
+    assert!(transcript_ctrl.active_reveal.borrow().is_some());
+    assert_eq!(
+        extras_ctrl
+            .prompt_rail
+            .borrow()
+            .pending_jump_item_id
+            .as_deref(),
+        Some("u-60")
+    );
+    assert!(
+        sent_cmds.borrow().is_empty(),
+        "I01: isolated old page must trigger 0 commands"
+    );
+
+    // 4. Real P1 cumulative reply `[1..=40, 81..=120, 121..=160], has_more = true` arrives:
+    //    shielded `1..=40` MUST be filtered out so `earliest_loaded_seq == Some(81)` and `P2(before=81)` dispatches!
+    let mut p1_cumulative = make_range(1, 40);
+    p1_cumulative.extend(make_range(81, 160));
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 2,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-i01".to_owned(),
+                thread_id: "thr-i01".to_owned(),
+                items: p1_cumulative,
+                latest_seq: Some(160),
+                thread: Some(remote_summary.clone()),
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+            },
+        })],
+        2,
+    );
+    {
+        let model = ui.model.borrow();
+        let active = model
+            .active_remote_thread
+            .as_ref()
+            .expect("active remote thread present");
+        assert_eq!(
+            active.thread.earliest_loaded_seq,
+            Some(81),
+            "I01: shielded 1..=40 must stay hidden so earliest_loaded_seq advances cleanly to Some(81)"
+        );
+        assert!(active.thread.has_older_history);
+    }
+    assert!(revalidate_notices.borrow().is_empty());
+    assert_eq!(extras_ctrl.pending_preflights.borrow()[0].pages_loaded, 2);
+    let p2_cursors: Vec<Option<i64>> = sent_cmds
+        .borrow()
+        .iter()
+        .filter_map(|c| match c {
+            UiCommand::LoadRemoteTranscriptPage { before_seq, .. } => Some(*before_seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        p2_cursors,
+        vec![Some(81)],
+        "I01: must automatically request continuation P2(before_seq = 81)"
+    );
+
+    // 5. Real P2 cumulative reply `[1..=40, 41..=80 (with seq=60 target), 81..=120, 121..=160]` arrives:
+    //    target `seq=60` is located, 210 revalidates ONCE, 208 sends ONCE, 207 & Rail settle cleanly!
+    let p2_cumulative = make_range(1, 160);
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 3,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-i01".to_owned(),
+                thread_id: "thr-i01".to_owned(),
+                items: p2_cumulative,
+                latest_seq: Some(160),
+                thread: Some(remote_summary.clone()),
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+            },
+        })],
+        3,
+    );
+    {
+        let model = ui.model.borrow();
+        let active = model
+            .active_remote_thread
+            .as_ref()
+            .expect("active remote thread present");
+        assert_eq!(
+            active.thread.earliest_loaded_seq,
+            Some(41),
+            "I01: 1..=40 remains shielded until before_seq=41 is requested"
+        );
+        assert!(active.thread.has_older_history);
+    }
+    assert_eq!(
+        revalidate_notices.borrow().len(),
+        1,
+        "I01: 210 must revalidate EXACTLY once when seq=60 lands"
+    );
+    assert_eq!(revalidate_notices.borrow()[0].request_id, submit_req_id);
+    assert!(extras_ctrl.pending_preflights.borrow().is_empty());
+    assert!(transcript_ctrl.pagination.borrow().pending_older.is_none());
+    assert!(
+        extras_ctrl
+            .prompt_rail
+            .borrow()
+            .pending_jump_item_id
+            .is_none()
+    );
+    let remote_send_count = sent_cmds
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, UiCommand::SendRemoteAnnotatedPrompt { .. }))
+        .count();
+    assert_eq!(
+        remote_send_count, 1,
+        "I01: 208 must send SendRemoteAnnotatedPrompt EXACTLY once"
+    );
+
+    // 6. Requesting `before_seq = 41` now unblocks adjacent `1..=40` cleanly!
+    cx.dispatch(UiIntent::DispatchCore(Box::new(
+        UiCommand::LoadRemoteTranscriptPage {
+            host_id: "peer-i01".to_owned(),
+            shared_workspace_id: Some("sw-i01".to_owned()),
+            thread_id: "thr-i01".to_owned(),
+            before_seq: Some(41),
+            after_seq: None,
+            limit: 40,
+        },
+    )));
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 4,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-i01".to_owned(),
+                thread_id: "thr-i01".to_owned(),
+                items: make_range(1, 160),
+                latest_seq: Some(160),
+                thread: Some(remote_summary),
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: false },
+            },
+        })],
+        4,
+    );
+    let model = ui.model.borrow();
+    let active = model
+        .active_remote_thread
+        .as_ref()
+        .expect("active remote thread present");
+    assert_eq!(active.thread.earliest_loaded_seq, Some(1));
+    assert!(!active.thread.has_older_history);
+}
