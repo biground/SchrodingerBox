@@ -4073,7 +4073,7 @@ mod tests {
     #[test]
     fn theme_preference_persists_and_reloads_roundtrip() {
         let unique = format!(
-            "sb-theme-pref-{}-{}",
+            "p4d-theme-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4104,7 +4104,7 @@ mod tests {
     #[test]
     fn ephemeral_cli_theme_override_does_not_overwrite_persisted_preference() {
         let unique = format!(
-            "sb-theme-ephemeral-{}-{}",
+            "p4d-theme-ephemeral-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4325,7 +4325,7 @@ mod tests {
     #[test]
     fn v4_27_ui_preferences_persist_roundtrip_and_scale_gpui_theme() {
         let unique = format!(
-            "sb-ui-pref-{}-{}",
+            "p4d-ui-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4436,7 +4436,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let unique = format!(
-            "sb-gpui-pref-{}-{}",
+            "p4d-gpui-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4546,7 +4546,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let unique = format!(
-            "sb-motion-sync-{}-{}",
+            "p4d-motion-sync-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4654,7 +4654,7 @@ mod tests {
 
         // 3. Headless GPUI global setters persist immediately to ui-preferences.conf.
         let unique = format!(
-            "sb-wo001-model-pref-{}-{}",
+            "p4d-wo001-model-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4794,7 +4794,7 @@ mod tests {
 
         // 3. Headless GPUI setter persists immediately to `ui-preferences.conf`.
         let unique = format!(
-            "sb-wo012-thinking-pref-{}-{}",
+            "p4d-wo012-thinking-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4988,7 +4988,7 @@ mod tests {
 
         // 3. Headless GPUI setter persists immediately to `ui-preferences.conf` and blocks `auto`.
         let unique = format!(
-            "sb-wo017-mode-pref-{}-{}",
+            "p4d-wo017-mode-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -5504,7 +5504,7 @@ mod tests {
 
         // Headless GPUI setter persists immediately to `ui-preferences.conf` and reloads cleanly.
         let unique = format!(
-            "sb-wo009-width-pref-{}-{}",
+            "p4d-wo009-width-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

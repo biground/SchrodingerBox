@@ -304,7 +304,7 @@ pub(super) fn format_primary_memory_subtitle(
 ) -> String {
     let avg_label = MemoryHistoryRing::format_compact_mb(avg_kib);
     let peak_label = MemoryHistoryRing::format_compact_mb(peak_kib);
-    format!("Workbench · PID {app_pid} · 均值 {avg_label} · 峰值 {peak_label}")
+    format!("Pocket4D · PID {app_pid} · 均值 {avg_label} · 峰值 {peak_label}")
 }
 
 /// Builds mutually-exclusive subprocess rows (`codex`, `pi`, `agy`, and optional `child / MCP`)
@@ -526,6 +526,7 @@ enum TranscriptLink<'a> {
 fn parse_transcript_link(url: &str, allow_anchor_links: bool) -> TranscriptLink<'_> {
     let url = url.trim();
     if url.starts_with("thread://")
+        || url.starts_with("p4d://")
         || url.starts_with("sb://")
         || url.starts_with("workbench://")
     {
@@ -1694,7 +1695,7 @@ impl WorkbenchShell {
         });
         let pairing_code_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴对端 sbpair1:... 桌面配对码")
+                .placeholder("粘贴对端 p4dpair1:... 桌面配对码")
                 .clean_on_escape()
         });
         let relay_url_input = cx.new(|cx| {
@@ -4488,7 +4489,7 @@ mod runtime_monitor_memory_tests {
         assert_eq!(
             subtitle,
             format!(
-                "Workbench · PID 4242 · 均值 {} · 峰值 250.0 MB",
+                "Pocket4D · PID 4242 · 均值 {} · 峰值 250.0 MB",
                 MemoryHistoryRing::format_compact_mb(Some(expected_avg))
             )
         );

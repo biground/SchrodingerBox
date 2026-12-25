@@ -7,7 +7,7 @@ use workbench_core::updater::{
 };
 
 pub fn current_app_version() -> &'static str {
-    env!("SB_APP_VERSION")
+    env!("P4D_APP_VERSION")
 }
 
 pub enum AppUpdateStatus {
@@ -132,7 +132,7 @@ pub fn trigger_update_download_and_install(cx: &mut App) {
         cx,
     );
     let task = cx.background_executor().spawn(async move {
-        let dest_dir = std::env::temp_dir().join("schrodingerbox-updates");
+        let dest_dir = std::env::temp_dir().join("p4d-updates");
         let result = download_and_verify_release(&release, &dest_dir)
             .and_then(|file_path| launch_downloaded_update(&file_path, release.is_installer));
         match result {

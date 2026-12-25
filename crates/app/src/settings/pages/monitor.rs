@@ -178,12 +178,12 @@ pub fn render_page(
                         .child(render_tnum_metric_tile(
                             theme,
                             IconName::MemoryStick,
-                            "薛定谔的魔盒私有工作集",
+                            "哆啦A梦的四次元口袋私有工作集",
                             MemoryReadings::format_mib(readings.app_private_ws_kib),
                             if cfg!(target_os = "linux") {
-                                "workbench · RssAnon"
+                                "p4d · RssAnon"
                             } else {
-                                "app.exe Private Working Set"
+                                "p4d.exe Private Working Set"
                             },
                         ))
                         .child(render_tnum_metric_tile(

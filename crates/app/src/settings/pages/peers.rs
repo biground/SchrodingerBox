@@ -9,11 +9,11 @@ use gpui_component::input::Input;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{HarnessKind, ModelOption, PeerConnectionStatus};
 use workbench_core::peer::grant::{
-    LEGACY_PAIRING_V2_PREFIX, PAIRING_V2_PREFIX, PeerCapabilities, PeerCapabilityKind,
-    PeerGrantDraft, PeerPermissionGrant, decode_pairing_v2_code, validate_grant_draft,
+    PeerCapabilities, PeerCapabilityKind, PeerGrantDraft, PeerPermissionGrant,
+    decode_pairing_v2_code, is_pairing_v2_code_prefix, validate_grant_draft,
 };
 use workbench_core::peer::{
-    IssuedPairingCode, LEGACY_PAIRING_CODE_PREFIX, PAIRING_CODE_PREFIX, decode_pairing_code,
+    IssuedPairingCode, decode_pairing_code, is_pairing_v1_code_prefix,
 };
 use workbench_core::store::unix_epoch_ms;
 use workbench_core::theme::SignalPriority;
@@ -36,42 +36,42 @@ use super::{
 pub const GRANT_HARNESS_ORDER: [HarnessKind; 3] =
     [HarnessKind::Codex, HarnessKind::Agy, HarnessKind::Pi];
 
-/// Ready-to-paste Chinese AI deployment prompt for `sb-relay` (`WO-136`).
+/// Ready-to-paste Chinese AI deployment prompt for `p4d-relay` (`WO-136`).
 ///
 /// Strictly matches the real CLI flags in `crates/relay/src/main.rs` and WebSocket routes in
 /// `crates/relay/src/protocol.rs`.
 pub const SELF_HOSTED_RELAY_AI_PROMPT: &str = "\
-请帮我在这台 Linux VPS 上部署 SchrodingerBox 的自建加密中转服务 `sb-relay`（不透明 WSS 中继，业务流量由设备间端到端 mTLS 加密，注册阶段采用绑定 `--relay-host` 的 Ed25519 挑战签名校验，无需额外静态 Token 参数）。
+请帮我在这台 Linux VPS 上部署 Pocket4D 的自建加密中转服务 `p4d-relay`（不透明 WSS 中继，业务流量由设备间端到端 mTLS 加密，注册阶段采用绑定 `--relay-host` 的 Ed25519 挑战签名校验，无需额外静态 Token 参数）。
 
 请按以下步骤执行并逐步验证：
 
-1. **下载或安装 `sb-relay` 二进制**
-   - 检查系统架构（`uname -m`），从 SchrodingerBox GitHub Releases 下载对应架构的 `sb-relay` 可执行文件（或从仓库通过 `cargo build --release -p workbench-relay --bin sb-relay` 编译）。
-   - 安装到 `/usr/local/bin/sb-relay` 并赋予执行权限（`chmod +x /usr/local/bin/sb-relay`），运行 `sb-relay --help` 确认可用。
+1. **下载或安装 `p4d-relay` 二进制**
+   - 检查系统架构（`uname -m`），从 Pocket4D GitHub Releases 下载对应架构的 `p4d-relay` 可执行文件（或从仓库通过 `cargo build --release -p workbench-relay --bin p4d-relay` 编译）。
+   - 安装到 `/usr/local/bin/p4d-relay` 并赋予执行权限（`chmod +x /usr/local/bin/p4d-relay`），运行 `p4d-relay --help` 确认可用。
 
 2. **准备域名与 HTTPS/WSS 证书（二选一）**
    - 注意：`--relay-host <你的域名>` 必须与最终客户端填写的 `wss://<你的域名>` 域名完全一致（Ed25519 注册签名强绑定该主机名）。
-   - **方案 A（推荐 · `sb-relay` 直接终止 TLS，监听 443）**：
+   - **方案 A（推荐 · `p4d-relay` 直接终止 TLS，监听 443）**：
      - 使用 `certbot` 或 `acme.sh` 为 `<你的域名>` 申请 Let's Encrypt 证书，拿到 `fullchain.pem` 与 `privkey.pem`。
      - 启动参数示例：
-       `sb-relay --listen 0.0.0.0:443 --relay-host <你的域名> --tls-cert /etc/letsencrypt/live/<你的域名>/fullchain.pem --tls-key /etc/letsencrypt/live/<你的域名>/privkey.pem --max-global-conns 1024 --max-tunnels-per-slot 32 --idle-timeout-secs 120 --heartbeat-interval-secs 25`
+       `p4d-relay --listen 0.0.0.0:443 --relay-host <你的域名> --tls-cert /etc/letsencrypt/live/<你的域名>/fullchain.pem --tls-key /etc/letsencrypt/live/<你的域名>/privkey.pem --max-global-conns 1024 --max-tunnels-per-slot 32 --idle-timeout-secs 120 --heartbeat-interval-secs 25`
    - **方案 B（通过 Caddy / Nginx 反向代理 443）**：
      - 由 Caddy 或 Nginx 监听公网 443 并自动签发 HTTPS 证书，将以下 WebSocket 路径完整反代到本机回环 `127.0.0.1:8443`（务必保留 `Upgrade`、`Connection` 与 `x-workbench-tunnel-token` 头，且调大读取超时）：
        - `/register`（主机控制面注册）
        - `/dial` 与 `/dial/*`（发起数据隧道）
        - `/tunnel/*`（数据面二进制转发）
-     - `sb-relay` 仅绑定回环：`--listen 127.0.0.1:8443 --relay-host <你的域名>`，配合内部 PEM 证书（`--tls-cert` + `--tls-key`）或仅限本机回环反代时启用 `--allow-plaintext-ws-for-test`（严禁将明文端口暴露到 `0.0.0.0`）。
+     - `p4d-relay` 仅绑定回环：`--listen 127.0.0.1:8443 --relay-host <你的域名>`，配合内部 PEM 证书（`--tls-cert` + `--tls-key`）或仅限本机回环反代时启用 `--allow-plaintext-ws-for-test`（严禁将明文端口暴露到 `0.0.0.0`）。
 
 3. **配置 `systemd` 守护进程**
-   - 创建 `/etc/systemd/system/sb-relay.service`（若采用方案 A 绑定 443 且非 root 运行，请添加 `AmbientCapabilities=CAP_NET_BIND_SERVICE`），配置 `Restart=always`、`RestartSec=3`。
-   - 执行 `systemctl daemon-reload && systemctl enable --now sb-relay` 并检查 `systemctl status sb-relay` 与 `journalctl -u sb-relay -n 30`。
+   - 创建 `/etc/systemd/system/p4d-relay.service`（若采用方案 A 绑定 443 且非 root 运行，请添加 `AmbientCapabilities=CAP_NET_BIND_SERVICE`），配置 `Restart=always`、`RestartSec=3`。
+   - 执行 `systemctl daemon-reload && systemctl enable --now p4d-relay` 并检查 `systemctl status p4d-relay` 与 `journalctl -u p4d-relay -n 30`。
 
 4. **配置防火墙并验证连通性**
    - 放行 TCP 443 端口（如 `ufw allow 443/tcp`；若使用 ACME HTTP-01 验证同时放行 80/tcp）。
    - 验证 `wss://<你的域名>/register` 可正常完成 WebSocket 握手并收到服务端下发的 `register_challenge` JSON 消息。
 
 5. **返回结果**
-   - 部署验收通过后，请直接把最终可粘贴回 SchrodingerBox「设置 → 远程访问 → 自建加密中转」的地址以 `wss://<你的域名>` 格式发给我。";
+   - 部署验收通过后，请直接把最终可粘贴回 Pocket4D「设置 → 远程访问 → 自建加密中转」的地址以 `wss://<你的域名>` 格式发给我。";
 
 /// Quick capability presets presented in the restricted-scope fine-tuning panel (`WO-119A-2` / `WO-136`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,7 +301,7 @@ pub fn describe_relay_connectivity(snap: &SettingsSnapshot) -> (SignalPriority, 
     if relay_url.is_empty() {
         return (
             SignalPriority::Idle,
-            "尚未配置自建中继：可粘贴 sbrelay:// 链接一键导入，或手动填写中继 URL 后保存"
+            "尚未配置自建中继：可粘贴 p4d-relay:// 链接一键导入，或手动填写中继 URL 后保存"
                 .to_string(),
         );
     }
@@ -837,8 +837,8 @@ impl PeerGrantDraftState {
     }
 }
 
-/// Real-time local preview produced from user-pasted `sbpair2:` / `sbpair1:` (and legacy
-/// `wbpair2:` / `wbpair1:`) pairing codes.
+/// Real-time local preview produced from user-pasted `p4dpair2:` / `p4dpair1:` (and legacy
+/// `sbpair2:` / `sbpair1:` / `wbpair2:` / `wbpair1:`) pairing codes.
 ///
 /// Security invariant: deliberately omits `secret` and `nonce` fields so secrets can never be
 /// formatted or rendered anywhere in UI previews or logs.
@@ -893,14 +893,15 @@ fn format_capability_tags(tags: &[String]) -> String {
         .join(" / ")
 }
 
-/// Locally parses a pasted `sbpair2:` / `sbpair1:` (or legacy `wbpair2:` / `wbpair1:`) pairing
-/// code for live UI verification without leaking any embedded secret or nonce (`WO-119A-2`/`WO-130`).
+/// Locally parses a pasted `p4dpair2:` / `p4dpair1:` (or legacy `sbpair2:` / `sbpair1:` /
+/// `wbpair2:` / `wbpair1:`) pairing code for live UI verification without leaking any embedded
+/// secret or nonce (`WO-119A-2`/`WO-130`).
 pub fn parse_pairing_code_preview(raw: &str, now_ms: i64) -> PairingCodePreview {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return PairingCodePreview::Empty;
     }
-    if trimmed.starts_with(PAIRING_V2_PREFIX) || trimmed.starts_with(LEGACY_PAIRING_V2_PREFIX) {
+    if is_pairing_v2_code_prefix(trimmed) {
         match decode_pairing_v2_code(trimmed) {
             Ok(payload) => PairingCodePreview::ValidV2 {
                 invite_id: payload.invite_id,
@@ -918,12 +919,10 @@ pub fn parse_pairing_code_preview(raw: &str, now_ms: i64) -> PairingCodePreview 
                 endpoint_count: payload.endpoints.len(),
             },
             Err(err) => PairingCodePreview::Invalid {
-                message: format!("sbpair2 配对码校验失败：{err}"),
+                message: format!("p4dpair2 配对码校验失败：{err}"),
             },
         }
-    } else if trimmed.starts_with(PAIRING_CODE_PREFIX)
-        || trimmed.starts_with(LEGACY_PAIRING_CODE_PREFIX)
-    {
+    } else if is_pairing_v1_code_prefix(trimmed) {
         match decode_pairing_code(trimmed) {
             Ok(payload) => PairingCodePreview::ValidV1 {
                 host_id: payload.host_id,
@@ -935,12 +934,12 @@ pub fn parse_pairing_code_preview(raw: &str, now_ms: i64) -> PairingCodePreview 
                 endpoint_count: payload.endpoints.len(),
             },
             Err(err) => PairingCodePreview::Invalid {
-                message: format!("sbpair1 配对码校验失败：{err}"),
+                message: format!("p4dpair1 配对码校验失败：{err}"),
             },
         }
     } else {
         PairingCodePreview::Invalid {
-            message: "配对码格式无效：必须以 sbpair2: 或 sbpair1: 开头（兼容旧版 wbpair2:/wbpair1:）"
+            message: "配对码格式无效：必须以 p4dpair2: 或 p4dpair1: 开头（兼容旧版 sbpair2:/sbpair1:/wbpair2:/wbpair1:）"
                 .to_string(),
         }
     }
@@ -1723,7 +1722,7 @@ fn render_selected_channel_detail(
                                     .child(if has_url {
                                         relay_url.to_string()
                                     } else {
-                                        "尚未配置（点击右侧「配置」导入 sbrelay:// 链接或填写 wss:// 地址）".to_string()
+                                        "尚未配置（点击右侧「配置」导入 p4d-relay:// 链接或填写 wss:// 地址）".to_string()
                                     }),
                             )
                             .when(has_saved_token, |row| {
@@ -2025,7 +2024,7 @@ fn render_selected_channel_detail(
                                     div()
                                         .text_size(px(theme.typo.ui_size))
                                         .text_color(theme.text_faint)
-                                        .child("在 VPS 上运行 sb-relay link（或 scripts/install-relay.sh 安装结束打印的输出）即可获得 sbrelay:// 链接；留空直接点击按钮会自动读取剪贴板并导入保存。"),
+                                        .child("在 VPS 上运行 p4d-relay link（或 scripts/install-relay.sh 安装结束打印的输出）即可获得 p4d-relay:// 链接；留空直接点击按钮会自动读取剪贴板并导入保存。"),
                                 ),
                         )
                         // 2) 中继 URL 手动配置 / 导入后自动回填
@@ -2178,7 +2177,7 @@ fn render_selected_channel_detail(
                             div()
                                 .text_size(px(theme.typo.ui_size))
                                 .text_color(theme.text_faint)
-                                .child("sb-relay 支持 Ed25519 注册签名与可选访问 Token（通过 Docker Compose 或 scripts/install-relay.sh 部署时自动生成）；也可点击上方「复制 AI 部署中转 Prompt」让 VPS 助手完成部署。"),
+                                .child("p4d-relay 支持 Ed25519 注册签名与可选访问 Token（通过 Docker Compose 或 scripts/install-relay.sh 部署时自动生成）；也可点击上方「复制 AI 部署中转 Prompt」让 VPS 助手完成部署。"),
                         ),
                 );
             }
@@ -2522,7 +2521,7 @@ fn render_pairing_qr_core(
                                     div()
                                         .text_size(px(theme.typo.caption_size))
                                         .text_color(theme.text_faint)
-                                        .child("· sbpair2 · 一次性 · 带权限签名"),
+                                        .child("· p4dpair2 · 一次性 · 带权限签名"),
                                 ),
                         )
                         .child(
@@ -3485,7 +3484,7 @@ fn render_advanced_identity_card(
                                 ),
                         ),
                 )
-                // Legacy sbpair1 generator
+                // Legacy p4dpair1 generator
                 .child(render_legacy_v1_generator_box(
                     theme,
                     legacy_expanded,
@@ -3550,7 +3549,7 @@ fn render_legacy_v1_generator_box(
                                 .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text_muted)
-                                .child("兼容基础 sbpair1 配对码（桌面互控 · 默认零入站授权）"),
+                                .child("兼容基础 p4dpair1 配对码（桌面互控 · 默认零入站授权）"),
                         ),
                 )
                 .child(
@@ -3600,9 +3599,9 @@ fn render_legacy_v1_generator_box(
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text)
                                         .child(if issued_legacy_code.is_some() {
-                                            "重新生成 sbpair1 配对码"
+                                            "重新生成 p4dpair1 配对码"
                                         } else {
-                                            "生成 sbpair1 配对码"
+                                            "生成 p4dpair1 配对码"
                                         }),
                                 ),
                         )
@@ -3731,7 +3730,7 @@ fn render_compact_consume_pairing_card(
                     div()
                         .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_muted)
-                        .child("粘贴 sbpair1: 建立桌面配对，或粘贴 sbpair2: 预览权限（实时核验指纹与授权摘要，不暴露明文密钥）"),
+                        .child("粘贴 p4dpair1: 建立桌面配对，或粘贴 p4dpair2: 预览权限（实时核验指纹与授权摘要，不暴露明文密钥）"),
                 ),
         )
         .child(
@@ -3858,9 +3857,9 @@ fn render_compact_consume_pairing_card(
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(sig.ink)
                                             .child(if expired {
-                                                "sbpair2 权限预览（已过期）"
+                                                "p4dpair2 权限预览（已过期）"
                                             } else {
-                                                "sbpair2 权限预览（核验通过）"
+                                                "p4dpair2 权限预览（核验通过）"
                                             }),
                                     ),
                             )
@@ -3958,9 +3957,9 @@ fn render_compact_consume_pairing_card(
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(sig.ink)
                                             .child(if expired {
-                                                "sbpair1 桌面配对码（已过期）"
+                                                "p4dpair1 桌面配对码（已过期）"
                                             } else {
-                                                "sbpair1 桌面配对码（可建立互控）"
+                                                "p4dpair1 桌面配对码（可建立互控）"
                                             }),
                                     ),
                             )
@@ -5759,16 +5758,16 @@ pub fn format_mcp_tailscale_funnel_command(port: u16) -> String {
 /// Security invariant: NEVER embeds the real Bearer token; only contains placeholder instructions.
 pub fn build_mcp_dot_subscription_prompt() -> String {
     "\
-你现在已连接到我本机的 SchrodingerBox MCP 网关。请按以下规则配置事件监听与会话协作：
+你现在已连接到我本机的 Pocket4D MCP 网关。请按以下规则配置事件监听与会话协作：
 
 1. **订阅新消息事件**：
-   - 调用 MCP `events/subscribe` 方法订阅 `sb.message.created` 事件（可通过 `events/list` 查看当前已注册订阅）。
+   - 调用 MCP `events/subscribe` 方法订阅 `p4d.message.created` 事件（可通过 `events/list` 查看当前已注册订阅）。
    - 建议在过滤条件中设置 `mention: \"@dot\"`（仅在消息中提及 `@dot` 时触发，避免普通对话刷屏）。
    - 鉴权 Header 请使用我在连接器设置中填写的 Bearer Token（`<YOUR_MCP_BEARER_TOKEN>`，切勿在对话中明文输出）。
 
 2. **被事件唤醒后的处理流程**：
-   - 先调用 `sb_read_thread` 读取对应 `thread_id` 的近期上下文，理解当前代码任务与问题。
-   - 组织好答复后，调用 `sb_reply_thread` 将回复写回原会话，且保持默认 `mode: \"external_reply\"`（以「外部助手回复」呈现，不会触发本地编码引擎重跑，避免死循环）。
+   - 先调用 `p4d_read_thread` 读取对应 `thread_id` 的近期上下文，理解当前代码任务与问题。
+   - 组织好答复后，调用 `p4d_reply_thread` 将回复写回原会话，且保持默认 `mode: \"external_reply\"`（以「外部助手回复」呈现，不会触发本地编码引擎重跑，避免死循环）。
    - 仅当我明确要求你代替我发起新一轮本地编码执行、且我已手动开启 `send_user_turn` 权限时，才可使用 `mode: \"send_user_turn\"`。"
         .to_string()
 }
@@ -5778,7 +5777,7 @@ pub fn build_mcp_dot_subscription_prompt() -> String {
 /// Security invariant: NEVER embeds the real Bearer token; uses `<YOUR_TOKEN>` placeholder.
 pub fn build_mcp_generic_client_json(port: u16) -> String {
     format!(
-        "{{\n  \"mcpServers\": {{\n    \"schrodingerbox\": {{\n      \"type\": \"streamable-http\",\n      \"url\": \"http://127.0.0.1:{port}/mcp\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer <YOUR_TOKEN>\"\n      }}\n    }}\n  }}\n}}"
+        "{{\n  \"mcpServers\": {{\n    \"pocket4d\": {{\n      \"type\": \"streamable-http\",\n      \"url\": \"http://127.0.0.1:{port}/mcp\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer <YOUR_TOKEN>\"\n      }}\n    }}\n  }}\n}}"
     )
 }
 
@@ -6745,7 +6744,7 @@ fn render_mcp_quick_connect_card(
                                 div()
                                     .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_muted)
-                                    .child("教 Dot 订阅 sb.message.created（建议按 @dot 过滤防刷屏），被唤醒后调用 sb_read_thread 读上下文并用 sb_reply_thread（external_reply）写回原会话。"),
+                                    .child("教 Dot 订阅 p4d.message.created（建议按 @dot 过滤防刷屏），被唤醒后调用 p4d_read_thread 读上下文并用 p4d_reply_thread（external_reply）写回原会话。"),
                             ),
                     )
                     .child(
@@ -6998,7 +6997,7 @@ fn render_mcp_subscriptions_card(
                             .min_w(px(0.))
                             .text_size(px(theme.typo.caption_size))
                             .text_color(theme.text_muted)
-                            .child("当前尚无活跃事件订阅。连接 ChatGPT Dot 或其他 MCP 客户端并注册 sb.message.created / sb.thread.completed 后，订阅会实时显示在这里。"),
+                            .child("当前尚无活跃事件订阅。连接 ChatGPT Dot 或其他 MCP 客户端并注册 p4d.message.created / p4d.thread.completed 后，订阅会实时显示在这里。"),
                     ),
             ),
         );
@@ -7427,10 +7426,10 @@ mod tests {
         assert!(!trimmed.allowed_models.contains_key(&HarnessKind::Agy));
         assert_eq!(trimmed.capabilities, PeerCapabilities::read_only());
 
-        // 3. SELF_HOSTED_RELAY_AI_PROMPT is non-empty and documents real `sb-relay` CLI args & `wss://` guidance.
+        // 3. SELF_HOSTED_RELAY_AI_PROMPT is non-empty and documents real `p4d-relay` CLI args & `wss://` guidance.
         assert!(!SELF_HOSTED_RELAY_AI_PROMPT.trim().is_empty());
         for needle in [
-            "sb-relay",
+            "p4d-relay",
             "--listen",
             "--relay-host",
             "--tls-cert",
@@ -7696,18 +7695,23 @@ mod tests {
             summary: PairingV2Summary::from_draft(&draft),
             grant_digest: draft.digest_hex(),
         };
-        let code = encode_pairing_v2_code(&payload).expect("encode sbpair2");
+        use workbench_core::peer::grant::{
+            LEGACY_PAIRING_V2_PREFIX, LEGACY_SB_PAIRING_V2_PREFIX, PAIRING_V2_PREFIX,
+        };
+        let code = encode_pairing_v2_code(&payload).expect("encode p4dpair2");
         assert!(code.starts_with(PAIRING_V2_PREFIX));
 
-        // Legacy wbpair2: prefix remains accepted by preview parser.
-        let legacy_code = format!(
-            "{LEGACY_PAIRING_V2_PREFIX}{}",
-            code.strip_prefix(PAIRING_V2_PREFIX).unwrap()
-        );
-        assert!(matches!(
-            parse_pairing_code_preview(&legacy_code, expires_at_ms - 60_000),
-            PairingCodePreview::ValidV2 { expired: false, .. }
-        ));
+        // Legacy sbpair2: and wbpair2: prefixes remain accepted by preview parser.
+        for legacy_prefix in [LEGACY_SB_PAIRING_V2_PREFIX, LEGACY_PAIRING_V2_PREFIX] {
+            let legacy_code = format!(
+                "{legacy_prefix}{}",
+                code.strip_prefix(PAIRING_V2_PREFIX).unwrap()
+            );
+            assert!(matches!(
+                parse_pairing_code_preview(&legacy_code, expires_at_ms - 60_000),
+                PairingCodePreview::ValidV2 { expired: false, .. }
+            ));
+        }
 
         // Valid unexpired preview.
         let preview = parse_pairing_code_preview(&code, expires_at_ms - 60_000);
@@ -7764,8 +7768,10 @@ mod tests {
         // Invalid prefix / corrupted payload return clear Chinese errors.
         for bad in [
             "random-invalid-code",
+            "p4dpair2:!!!not-base64!!!",
             "sbpair2:!!!not-base64!!!",
             "wbpair2:!!!not-base64!!!",
+            "p4dpair1:e30",
             "sbpair1:e30",
             "wbpair1:e30",
         ] {
@@ -7807,15 +7813,15 @@ mod tests {
 
         let masked = mask_mcp_bearer_token(fake_real_token);
         assert!(masked.starts_with("••••••••••••"));
-        assert!(!masked.starts_with("sb_mcp_"));
+        assert!(!masked.starts_with("p4d_mcp_"));
         assert!(!masked.contains(fake_real_token));
 
         let dot_prompt = build_mcp_dot_subscription_prompt();
         assert!(dot_prompt.contains(workbench_core::mcp_bridge::MCP_EVENT_MESSAGE_CREATED));
         assert!(dot_prompt.contains("events/subscribe"));
         assert!(dot_prompt.contains("events/list"));
-        assert!(dot_prompt.contains("sb_read_thread"));
-        assert!(dot_prompt.contains("sb_reply_thread"));
+        assert!(dot_prompt.contains("p4d_read_thread"));
+        assert!(dot_prompt.contains("p4d_reply_thread"));
         assert!(dot_prompt.contains("external_reply"));
         assert!(dot_prompt.contains("@dot"));
         assert!(!dot_prompt.contains(fake_real_token));
@@ -7902,7 +7908,7 @@ mod tests {
         let mut snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
         let (prio_idle, msg_idle) = describe_relay_connectivity(&snap);
         assert_eq!(prio_idle, SignalPriority::Idle);
-        assert!(msg_idle.contains("sbrelay://"));
+        assert!(msg_idle.contains("p4d-relay://"));
 
         snap.peer_relay_url = Some("wss://relay.example.com".into());
         snap.peer_relay_token = Some(secret.into());
@@ -7924,14 +7930,20 @@ mod tests {
         assert_eq!(prio_err, SignalPriority::Error);
         assert!(msg_err.contains("HTTP 401"));
 
-        // 3) Parse boundaries via workbench_core::peer::parse_relay_connection_link.
-        let parsed = workbench_core::peer::parse_relay_connection_link(
+        // 3) Parse boundaries via workbench_core::peer::parse_relay_connection_link (new + legacy prefixes).
+        for sample in [
+            "  \n p4d-relay://relay.example.com:8443/ws?token=tok_ui_123 \r\n ",
+            "  \n sb-relay://relay.example.com:8443/ws?token=tok_ui_123 \r\n ",
             "  \n sbrelay://relay.example.com:8443/ws?token=tok_ui_123 \r\n ",
-        )
-        .expect("valid trimmed sbrelay link");
-        assert_eq!(parsed.relay_url, "wss://relay.example.com:8443/ws");
-        assert_eq!(parsed.token, "tok_ui_123");
+        ] {
+            let parsed = workbench_core::peer::parse_relay_connection_link(sample)
+                .expect("valid trimmed relay link");
+            assert_eq!(parsed.relay_url, "wss://relay.example.com:8443/ws");
+            assert_eq!(parsed.token, "tok_ui_123");
+        }
         assert!(workbench_core::peer::parse_relay_connection_link("https://relay.example.com?token=x").is_err());
+        assert!(workbench_core::peer::parse_relay_connection_link("p4d-relay://relay.example.com").is_err());
+        assert!(workbench_core::peer::parse_relay_connection_link("p4d-relay://?token=x").is_err());
         assert!(workbench_core::peer::parse_relay_connection_link("sbrelay://relay.example.com").is_err());
         assert!(workbench_core::peer::parse_relay_connection_link("sbrelay://?token=x").is_err());
         // Non-ASCII / Chinese clipboard text must never panic during one-click import.

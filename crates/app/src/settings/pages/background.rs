@@ -102,13 +102,13 @@ pub fn render_page(
                 .child(render_kv_row(
                     theme,
                     "托盘恢复主窗（后台模式）",
-                    "双击托盘图标或点击「打开薛定谔的魔盒」随时重建主窗口并恢复上次活动会话",
+                    "双击托盘图标或点击「打开哆啦A梦的四次元口袋」随时重建主窗口并恢复上次活动会话",
                     false,
                 ))
                 .child(render_kv_row(
                     theme,
                     "托盘右键快捷菜单",
-                    "「打开薛定谔的魔盒」 / 「切换后台模式」 / 「彻底退出」",
+                    "「打开哆啦A梦的四次元口袋」 / 「切换后台模式」 / 「彻底退出」",
                     false,
                 )),
         ))
@@ -133,7 +133,7 @@ pub fn render_page(
                                         .text_size(px(theme.typo.ui_sm_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text)
-                                        .child("立即彻底退出薛定谔的魔盒"),
+                                        .child("立即彻底退出哆啦A梦的四次元口袋"),
                                 )
                                 .child(
                                     div()

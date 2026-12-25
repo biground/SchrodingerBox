@@ -1866,7 +1866,7 @@ mod tests {
                 0
             },
             os_scheduler_backend: OsSchedulerKind::WindowsSchtasks,
-            os_scheduler_task_id: Some(r"\SchrodingerBox\sb-schedule-sched-test-1".into()),
+            os_scheduler_task_id: Some(r"\Pocket4D\p4d-schedule-sched-test-1".into()),
             os_sync_state: OsSyncState::Synced,
             os_sync_error: None,
             os_synced_at_ms: Some(now),

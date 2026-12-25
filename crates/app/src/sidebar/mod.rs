@@ -12705,7 +12705,7 @@ mod tests {
         let mut store = WorkbenchStore::empty_state();
         store.workspaces = vec![WorkspaceProject::from_local_path(
             "ws-1",
-            r"D:\WorkSpace\gpui-harness-workbench",
+            r"D:\WorkSpace\pocket4d",
         )];
         store.active_workspace_id = "ws-1".into();
 
@@ -12881,7 +12881,7 @@ mod tests {
         let mut store = WorkbenchStore::empty_state();
         store.workspaces = vec![WorkspaceProject::from_local_path(
             "ws-1",
-            r"D:\WorkSpace\gpui-harness-workbench",
+            r"D:\WorkSpace\pocket4d",
         )];
         store.paired_peers = vec![
             PairedPeerRecord {
@@ -16318,7 +16318,7 @@ mod tests {
         store.workspaces = vec![
             WorkspaceProject::from_local_path("ws-alpha", r"C:\Work\alpha"),
             WorkspaceProject::from_local_path("ws-beta", r"C:\Work\beta"),
-            WorkspaceProject::uncategorized_at(r"C:\Users\demo\.sb\uncategorized"),
+            WorkspaceProject::uncategorized_at(r"C:\Users\demo\.p4d\uncategorized"),
         ];
         store.active_workspace_id = "ws-alpha".into();
 

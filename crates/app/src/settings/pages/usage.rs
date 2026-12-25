@@ -295,7 +295,7 @@ fn export(report: &Report, tab: Tab, sort: Sort) -> Result<String, String> {
         .find(|dir| dir.is_dir())
         .ok_or("未找到导出目录")?;
     let path = dir.join(format!(
-        "sb-usage-{}-{}_{}-{}.csv",
+        "p4d-usage-{}-{}_{}-{}.csv",
         tab.label(),
         report.dates[0],
         report.dates[1],

@@ -66,12 +66,12 @@ impl WatchNoticeOutcome {
 pub struct WatchNoticeEntry {
     /// Human-readable child thread title from `- [{label}](...)`.
     pub label: String,
-    /// Canonical URI (`thread://thr-...`, `thread://<host>/<id>`, `sb://...`, `workbench://...`).
+    /// Canonical URI (`thread://thr-...`, `thread://<host>/<id>`, `p4d://...`, `sb://...`, `workbench://...`).
     #[allow(dead_code)]
     pub uri: String,
-    /// Local `thread_id` extracted from `thread://<id>` / `thread://local/<id>` / `sb://local/threads/<id>` / `workbench://local/threads/<id>`.
+    /// Local `thread_id` extracted from `thread://<id>` / `thread://local/<id>` / `p4d://local/threads/<id>` / `sb://local/threads/<id>` / `workbench://local/threads/<id>`.
     pub target_thread_id: Option<String>,
-    /// Remote `(host_id, thread_id)` extracted from cross-host `thread://<host>/<id>`, `sb://<host>/threads/<id>`, or `workbench://<host>/threads/<id>`.
+    /// Remote `(host_id, thread_id)` extracted from cross-host `thread://<host>/<id>`, `p4d://<host>/threads/<id>`, `sb://<host>/threads/<id>`, or `workbench://<host>/threads/<id>`.
     pub remote_target: Option<(String, String)>,
     /// Parsed outcome for this watched child thread.
     pub outcome: WatchNoticeOutcome,
@@ -373,7 +373,8 @@ pub(crate) fn parse_notice_uri_target(uri: &str) -> (Option<String>, Option<(Str
     }
 
     if let Some(rest) = trimmed
-        .strip_prefix("sb://")
+        .strip_prefix("p4d://")
+        .or_else(|| trimmed.strip_prefix("sb://"))
         .or_else(|| trimmed.strip_prefix("workbench://"))
     {
         let rest = rest.trim().trim_matches('/');
@@ -1936,7 +1937,7 @@ mod tests {
         assert_eq!(single.entries[0].reason, None);
 
         // 2. Multi-entry mixed outcomes (succeeded / failed / timed_out / needs_input / cancelled / completed),
-        //    with/without result_cursor_seq, with failure reasons, and cross-host sb:// + legacy workbench:// URIs.
+        //    with/without result_cursor_seq, with failure reasons, and cross-host p4d:// + legacy sb:// / workbench:// URIs.
         let multi_raw = format!(
             "{HEADER}\n\
              - [侧栏代码审查](thread://thr-171): succeeded (result_cursor_seq=101)\n\
@@ -1945,11 +1946,13 @@ mod tests {
              - [暗色主题比对](thread://thr-174): timed_out. 等待截图超过 5 分钟\n\
              - [旧版兼容检查](thread://thr-175): cancelled (result_cursor_seq=32)\n\
              - [远端编译验证](workbench://wb-office-01/threads/rthr-42): completed\n\
-             - [新版本地验证](sb://local/threads/thr-176): succeeded\n\
-             - [新版远端验证](sb://wb-office-02/threads/rthr-43): completed"
+             - [旧版 SB 本地验证](sb://local/threads/thr-176): succeeded\n\
+             - [旧版 SB 远端验证](sb://wb-office-02/threads/rthr-43): completed\n\
+             - [新版本地验证](p4d://local/threads/thr-177): succeeded\n\
+             - [新版远端验证](p4d://wb-office-03/threads/rthr-44): completed"
         );
         let multi = parse_watch_wake_notice(&multi_raw).expect("multi wake notice must parse");
-        assert_eq!(multi.entries.len(), 8);
+        assert_eq!(multi.entries.len(), 10);
 
         assert_eq!(multi.entries[0].outcome, WatchNoticeOutcome::Succeeded);
         assert_eq!(multi.entries[0].result_cursor_seq, Some(101));
@@ -1999,6 +2002,17 @@ mod tests {
         assert_eq!(
             multi.entries[7].remote_target,
             Some(("wb-office-02".to_string(), "rthr-43".to_string()))
+        );
+
+        assert_eq!(multi.entries[8].uri, "p4d://local/threads/thr-177");
+        assert_eq!(multi.entries[8].target_thread_id.as_deref(), Some("thr-177"));
+        assert_eq!(multi.entries[8].remote_target, None);
+
+        assert_eq!(multi.entries[9].uri, "p4d://wb-office-03/threads/rthr-44");
+        assert_eq!(multi.entries[9].target_thread_id, None);
+        assert_eq!(
+            multi.entries[9].remote_target,
+            Some(("wb-office-03".to_string(), "rthr-44".to_string()))
         );
 
         // 3. Ordinary user message -> None
@@ -2091,14 +2105,14 @@ mod tests {
         use super::clean_watch_display_title;
 
         let raw = format!(
-            "{HEADER}\n- [你是工单 **WO-056**（SB 布局层级重构）](thread://thr-wo056): succeeded"
+            "{HEADER}\n- [你是工单 **WO-056**（P4D 布局层级重构）](thread://thr-wo056): succeeded"
         );
         let parsed = parse_watch_wake_notice(&raw).expect("parse notice");
         assert_eq!(parsed.entries.len(), 1);
         // Raw entry data and navigation target stay intact.
         assert_eq!(
             parsed.entries[0].label,
-            "你是工单 **WO-056**（SB 布局层级重构）"
+            "你是工单 **WO-056**（P4D 布局层级重构）"
         );
         assert_eq!(
             parsed.entries[0].target_thread_id.as_deref(),
@@ -2107,7 +2121,7 @@ mod tests {
         // Display title strips redundant `**` markers cleanly.
         assert_eq!(
             clean_watch_display_title(&parsed.entries[0].label),
-            "你是工单 WO-056（SB 布局层级重构）"
+            "你是工单 WO-056（P4D 布局层级重构）"
         );
         assert_eq!(clean_watch_display_title("普通标题"), "普通标题");
     }

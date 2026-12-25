@@ -9,7 +9,7 @@ fn main() {
         "" => env!("CARGO_PKG_VERSION"),
         version => version,
     };
-    println!("cargo:rustc-env=SB_APP_VERSION={version}");
+    println!("cargo:rustc-env=P4D_APP_VERSION={version}");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ico_path = manifest_dir.join("assets").join("p4d.ico");

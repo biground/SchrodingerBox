@@ -1,5 +1,5 @@
 //! Zero-dependency pure-Rust ISO/IEC 18004 QR Code encoder (Byte mode, ECC Level L,
-//! Versions 1..=25) for rendering `sbpair2:` pairing codes in Settings (`WO-130`).
+//! Versions 1..=25) for rendering `p4dpair2:` pairing codes in Settings (`WO-130`).
 
 /// Standard 4-module white quiet zone required by ISO/IEC 18004 around every QR symbol.
 pub const QR_QUIET_ZONE_MODULES: usize = 4;
@@ -625,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn wo_130_qr_encoder_encodes_sbpair2_payload_with_valid_finder_patterns() {
+    fn wo_130_qr_encoder_encodes_p4dpair2_payload_with_valid_finder_patterns() {
         let host = HostIdentity::generate_ephemeral().expect("host identity");
         let secret = generate_pairing_v2_secret_hex().expect("secret");
         let mut allowed_models = BTreeMap::new();
@@ -643,23 +643,23 @@ mod tests {
             invite_id: "inv-qr-wo130-1".into(),
             secret,
             issuer_host_id: host.host_id().to_string(),
-            issuer_display_name: "SchrodingerBox Desktop Studio".into(),
+            issuer_display_name: "Pocket4D Desktop Studio".into(),
             issuer_fp: host.cert_sha256().to_string(),
             endpoints: vec!["100.64.10.25:41234".into()],
-            relay_url: Some("wss://relay.schrodingerbox.example/ws".into()),
+            relay_url: Some("wss://relay.pocket4d.example/ws".into()),
             expires_at_ms: 1_900_000_000_000,
             summary: PairingV2Summary::from_draft(&draft),
             grant_digest: draft.digest_hex(),
         };
-        let code = encode_pairing_v2_code(&payload).expect("encode sbpair2");
+        let code = encode_pairing_v2_code(&payload).expect("encode p4dpair2");
         assert!(code.starts_with(PAIRING_V2_PREFIX));
         assert!(
             (450..=850).contains(&code.len()),
-            "unexpected sbpair2 length: {}",
+            "unexpected p4dpair2 length: {}",
             code.len()
         );
 
-        let qr = QrCode::encode(code.as_bytes()).expect("encode sbpair2 QR");
+        let qr = QrCode::encode(code.as_bytes()).expect("encode p4dpair2 QR");
         let expected_size = 21 + 4 * (qr.version() as usize - 1);
         assert_eq!(qr.size(), expected_size);
         assert!((1..=25).contains(&qr.version()));
