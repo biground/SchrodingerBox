@@ -208,11 +208,11 @@ pub fn reduce(
                 }
             }
 
-            // R2-06: once initial snapshot arrives (and no off-page hydration is pending), load
-            // the transcript body for a valid persisted active tab unless started in new-thread mode.
-            if !awaiting_hydration {
-                maybe_schedule_startup_active_tab_load(ui, effects);
-            }
+            // R2-06: immediately load the transcript body for a persisted active tab that is
+            // already resident in page 0 (or remote peer), without blocking on `PinnedThreadsHydrated`;
+            // genuinely off-page local active tabs leave `startup_active_tab_loaded == false` and
+            // are scheduled once `PinnedThreadsHydrated` delivers them.
+            maybe_schedule_startup_active_tab_load(ui, effects);
 
             // F7: run the one-shot `vw >= 1560 && has_pending` cold-start right-panel decision once.
             maybe_apply_cold_start_right_panel(ui, has_pending, dirty);
