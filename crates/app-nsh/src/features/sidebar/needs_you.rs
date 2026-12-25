@@ -663,13 +663,33 @@ pub fn render_needs_you_section(
     Some(container.into_element())
 }
 
+/// Fine-grained reactive B4 directional scan indicator (`WO-206`, `P2-1`).
+///
+/// Subscribes only to `state.b4_elapsed_ms` at the leaf glint element so 12Hz animation ticks
+/// never rebuild the surrounding sidebar tree, search bar, or menus.
+pub fn render_reactive_doing_glint(
+    state: &Rc<SidebarState>,
+    theme: &NshTheme,
+    offline: bool,
+) -> AnyElement {
+    if theme.reduce_motion {
+        return render_doing_glint(theme, Duration::ZERO, offline);
+    }
+    let b4_signal = state.b4_elapsed_ms;
+    let theme_snapshot = theme.clone();
+    dynamic(move || {
+        let elapsed = Duration::from_millis(b4_signal.get());
+        render_doing_glint(&theme_snapshot, elapsed, offline)
+    })
+    .into_element()
+}
+
 /// Renders the "进行中" multi-active section with B4 directional scan indicators and drag sources.
 pub fn render_running_section(
     cx: &FeatureCtx,
     state: &Rc<SidebarState>,
     theme: &NshTheme,
     entries: &[RunningSessionEntry],
-    b4_elapsed: Duration,
     in_narrow_drawer: bool,
 ) -> Option<AnyElement> {
     if entries.is_empty() {
@@ -726,7 +746,7 @@ pub fn render_running_section(
                             .text_color(theme.text_muted),
                     ),
             )
-            .child(render_doing_glint(theme, b4_elapsed, false)),
+            .child(render_reactive_doing_glint(state, theme, false)),
         theme,
     );
     container = container.child(header);
@@ -779,7 +799,7 @@ pub fn render_running_section(
                 .text_color(sig_pending.ink)
                 .into_element()
         } else {
-            render_doing_glint(theme, b4_elapsed, entry.is_offline())
+            render_reactive_doing_glint(state, theme, entry.is_offline())
         };
 
         let row = with_neutral_focus(

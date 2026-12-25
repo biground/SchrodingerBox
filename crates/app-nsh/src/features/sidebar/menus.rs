@@ -11,14 +11,39 @@ use workbench_core::command::UiCommand;
 use workbench_core::model::{HarnessKind, is_uncategorized_workspace_id};
 
 use crate::contracts::{FeatureCtx, UiIntent, UiPreferencePatch};
-use crate::store::DirtyFlags;
+use crate::platform_open::{open_workspace_folder, open_workspace_terminal};
+use crate::store::{DirtyFlags, UiStore};
 use crate::theme::{
-    NshTheme, TurnOutcome, clear_thread_unread_preference, clear_threads_unread_preference,
-    set_thread_unread_preference, thread_reference_pref_key, with_neutral_focus,
+    NshTheme, TOAST_DEFAULT_DURATION, ToastTone, TurnOutcome, clear_thread_unread_preference,
+    clear_threads_unread_preference, set_thread_unread_preference, thread_reference_pref_key,
+    with_neutral_focus,
 };
 
 use super::peer_panel::{format_short_host_tag, remote_new_thread_intent};
 use super::state::SidebarState;
+
+/// Opens an explicit right-clicked workspace directory path in the OS file manager or terminal
+/// (never reading global `active_thread_workspace` / `active_workspace` pointers, `P1-1`),
+/// reporting any launch error to `store.toast` + `signals.toast_rev`.
+pub fn open_workspace_menu_target_with<F>(
+    store: &UiStore,
+    workspace_path: &str,
+    opener: F,
+) -> Result<&'static str, String>
+where
+    F: FnOnce(&str) -> Result<&'static str, String>,
+{
+    let res = opener(workspace_path);
+    if let Err(ref err) = res {
+        let id = store.toast.borrow_mut().show(ToastTone::Error, err.clone());
+        store.signals.toast_action.set(None);
+        store.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+        let mut dirty = DirtyFlags::default();
+        dirty.toast = true;
+        store.commit_dirty(&dirty);
+    }
+    res
+}
 
 fn menu_item_button(
     test_id: &str,
@@ -372,39 +397,36 @@ fn render_workspace_context_menu(
         ));
     }
 
-    // 2. Open workspace in OS file manager
+    // 2. Open workspace in OS file manager (explicit right-clicked `menu.workspace_path`, `P1-1`)
     {
-        let cx_fm = cx.clone();
         let state_fm = Rc::clone(state);
         let store_fm = Rc::clone(&cx.store);
+        let ws_path = menu.workspace_path.clone();
         items.push(menu_item_button(
             "sidebar-ws-ctx-open-folder",
             "在文件管理器中打开".to_owned(),
             false,
             theme,
             move || {
-                cx_fm.dispatch(UiIntent::OpenWorkspaceInOs {
-                    open_terminal: false,
-                });
+                let _ = open_workspace_menu_target_with(&store_fm, &ws_path, open_workspace_folder);
                 state_fm.close_all_menus(&store_fm);
             },
         ));
     }
 
-    // 3. Open workspace in OS terminal
+    // 3. Open workspace in OS terminal (explicit right-clicked `menu.workspace_path`, `P1-1`)
     {
-        let cx_term = cx.clone();
         let state_term = Rc::clone(state);
         let store_term = Rc::clone(&cx.store);
+        let ws_path = menu.workspace_path.clone();
         items.push(menu_item_button(
             "sidebar-ws-ctx-open-terminal",
             "在终端中打开".to_owned(),
             false,
             theme,
             move || {
-                cx_term.dispatch(UiIntent::OpenWorkspaceInOs {
-                    open_terminal: true,
-                });
+                let _ =
+                    open_workspace_menu_target_with(&store_term, &ws_path, open_workspace_terminal);
                 state_term.close_all_menus(&store_term);
             },
         ));

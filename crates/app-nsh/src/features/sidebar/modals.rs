@@ -96,6 +96,8 @@ fn render_rename_modal(
     let state_change = Rc::clone(state);
     let state_submit = Rc::clone(state);
     let cx_submit = cx.clone();
+    let state_esc = Rc::clone(state);
+    let store_esc = Rc::clone(&cx.store);
 
     let state_cancel = Rc::clone(state);
     let store_cancel = Rc::clone(&cx.store);
@@ -130,6 +132,11 @@ fn render_rename_modal(
         })
         .on_submit(move |_: &str| {
             let _ = submit_rename_modal(&cx_submit, &state_submit);
+        })
+        .on_key_press(move |key: &str| {
+            if key == "Escape" {
+                state_esc.close_rename_modal(&store_esc);
+            }
         });
 
     view()

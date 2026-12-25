@@ -11,7 +11,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::time::Duration;
 
 use nsh_core::prelude::*;
 use workbench_core::command::UiCommand;
@@ -26,8 +25,9 @@ use crate::window::SettingsSection;
 use super::needs_you::remote_host_pending_truth_label;
 use super::state::{SidebarState, ThreadContextMenuState};
 use super::tree::{
-    SidebarHarnessIcon, SidebarRemoteWorkspaceSection, render_remote_family_rows,
-    render_thread_drag_preview, strip_sidebar_markdown_bold,
+    SidebarHarnessIcon, SidebarRemoteWorkspaceSection, SidebarWorkspaceSection,
+    build_sidebar_projection_with_unread, render_remote_family_rows, render_thread_drag_preview,
+    strip_sidebar_markdown_bold,
 };
 
 /// Active host filter tab in the left sidebar (`WO-015`).
@@ -484,6 +484,50 @@ pub fn render_host_tabs(
     Some(row.into_element())
 }
 
+/// Projects remote workspace sections for the Peer panel independently of `SidebarHostFilter::Local`
+/// (`P1-4`), so expanding any paired peer host card under the default「本机」tab renders its loaded
+/// remote sessions, unloaded pending items, `DraggedThreadRef` sources, and `SelectThread` targets.
+#[allow(clippy::too_many_arguments)]
+pub fn project_peer_panel_remote_sections<'a>(
+    store: &'a WorkbenchStore,
+    collapsed_parents: &BTreeSet<String>,
+    host_filter: &SidebarHostFilter,
+    pinned_threads: &BTreeSet<String>,
+    detached_threads: &BTreeSet<String>,
+    hidden_workspaces: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    query_override: Option<&str>,
+    inbox_only_override: Option<bool>,
+) -> Vec<SidebarRemoteWorkspaceSection<'a>> {
+    let effective = resolve_sidebar_host_filter(host_filter, &store.paired_peers);
+    let empty_pinned = BTreeSet::new();
+    let (panel_filter, effective_pinned) = match effective {
+        SidebarHostFilter::Remote(host_id) => (SidebarHostFilter::Remote(host_id), pinned_threads),
+        SidebarHostFilter::All => (SidebarHostFilter::All, pinned_threads),
+        // Under the default `Local` tab, the top「置顶」section only renders local pinned items;
+        // keep pinned remote threads inside their expanded peer host card so none are hidden.
+        SidebarHostFilter::Local => (SidebarHostFilter::All, &empty_pinned),
+    };
+    let proj = build_sidebar_projection_with_unread(
+        store,
+        collapsed_parents,
+        &panel_filter,
+        effective_pinned,
+        detached_threads,
+        hidden_workspaces,
+        unread_threads,
+        query_override,
+        inbox_only_override,
+    );
+    proj.workspaces
+        .into_iter()
+        .filter_map(|sec| match sec {
+            SidebarWorkspaceSection::Remote(remote) => Some(remote),
+            SidebarWorkspaceSection::Local(_) => None,
+        })
+        .collect()
+}
+
 /// Renders the remote Peers panel section: paired host groups, connection status / error / transport,
 /// shared workspace lists, remote threads (clickable + draggable), remote new-thread button, and
 /// shortcut to `SettingsSection::Peers`.
@@ -495,7 +539,6 @@ pub fn render_peer_panel(
     store: &WorkbenchStore,
     remote_sections: &[&SidebarRemoteWorkspaceSection<'_>],
     unread_threads: &BTreeMap<String, TurnOutcome>,
-    b4_elapsed: Duration,
     in_narrow_drawer: bool,
 ) -> AnyElement {
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
@@ -900,7 +943,6 @@ pub fn render_peer_panel(
                                 &entry.family,
                                 unread_threads,
                                 offline,
-                                b4_elapsed,
                                 in_narrow_drawer,
                             );
                             for row in rows {

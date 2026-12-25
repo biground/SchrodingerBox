@@ -11,7 +11,6 @@
 //!   widening the viewport to `>= 760 DIP` closes the drawer cleanly.
 
 use std::rc::Rc;
-use std::time::Duration;
 
 use nsh_core::prelude::*;
 
@@ -99,12 +98,7 @@ impl NarrowSidebarOverlayPort for NarrowSidebarOverlayImpl {
                 .overflow_hidden()
                 .child(header)
                 .child(render_sidebar_full_content(
-                    &cx_dyn,
-                    &state,
-                    &theme,
-                    focus_ref,
-                    Duration::ZERO,
-                    true,
+                    &cx_dyn, &state, &theme, focus_ref, true,
                 ))
                 .into_element()
         });

@@ -3,7 +3,7 @@
 //! Strictly isolated to `features/sidebar/**`: never mutates `WorkbenchStore` directly and never
 //! subscribes to per-token streaming row signals.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -76,6 +76,13 @@ pub struct SidebarState {
     pub add_workspace_menu_open: Signal<bool>,
     pub rename_modal: Signal<Option<RenameThreadModalState>>,
     pub archive_confirm: Signal<Option<ArchiveThreadConfirmState>>,
+    /// Latest `(trimmed_query, inbox_only)` confirmed by `CoreEvent::SearchResults` for Sidebar (`P1-2`).
+    pub confirmed_sqlite_search: Signal<Option<(String, bool)>>,
+    /// Fine-grained B4 directional scan clock (ms), read only by leaf glint `dynamic` scopes (`P2-1`).
+    pub b4_elapsed_ms: Signal<u64>,
+    /// Tracks whether `store.overlays.dangerous_confirm_open` was raised by this sidebar domain so
+    /// closing sidebar modals never clobbers another domain's dangerous confirm (`P1-3`).
+    sidebar_owns_dangerous_confirm: Cell<bool>,
     /// Monotonic counter bumped when sidebar-local menus/modals change.
     pub local_rev: Signal<u64>,
     /// Live focus target for `ShellFocusRegion::Sidebar` (`F6`), cleared automatically on unmount.
@@ -104,6 +111,9 @@ impl SidebarState {
             add_workspace_menu_open: signal(false),
             rename_modal: signal(None),
             archive_confirm: signal(None),
+            confirmed_sqlite_search: signal(None),
+            b4_elapsed_ms: signal(0),
+            sidebar_owns_dangerous_confirm: Cell::new(false),
             local_rev: signal(0),
             focus_target: RefCell::new(None),
             narrow_focus_target: RefCell::new(None),
@@ -115,9 +125,29 @@ impl SidebarState {
         self.local_rev.set(next);
     }
 
+    /// Records the latest Sidebar-owned SQLite search `(query, inbox_only)` confirmed by Core (`P1-2`).
+    pub fn record_confirmed_sqlite_search(&self, query: &str, inbox_only: bool) {
+        self.confirmed_sqlite_search
+            .set(Some((query.trim().to_owned(), inbox_only)));
+    }
+
+    /// Clears the confirmed SQLite search snapshot (e.g. after `InitialStateLoaded`).
+    pub fn clear_confirmed_sqlite_search(&self) {
+        if self.confirmed_sqlite_search.get_untracked().is_some() {
+            self.confirmed_sqlite_search.set(None);
+        }
+    }
+
+    /// Returns `true` when the latest confirmed SQLite search matches `(query, inbox_only)`.
+    pub fn sqlite_search_matches(&self, query: &str, inbox_only: bool) -> bool {
+        self.confirmed_sqlite_search
+            .get()
+            .is_some_and(|(q, inbox)| q == query.trim() && inbox == inbox_only)
+    }
+
     /// Synchronizes every sidebar-owned menu/modal visibility flag into `store.overlays` and
     /// bumps `store.signals.overlay_rev` so parent shell `Esc` & bare-key (`q/a/b`) guards
-    /// recompute immediately (`WO-206`, `F7`).
+    /// recompute immediately (`WO-206`, `F7`, `P1-3`).
     pub fn sync_overlay_flags(&self, store: &UiStore) {
         let thread_open = self.thread_menu.get_untracked().is_some();
         let workspace_open = self.workspace_menu.get_untracked().is_some();
@@ -125,6 +155,8 @@ impl SidebarState {
         let add_workspace_open = self.add_workspace_menu_open.get_untracked();
         let rename_open = self.rename_modal.get_untracked().is_some();
         let archive_open = self.archive_confirm.get_untracked().is_some();
+        let sidebar_dangerous = archive_open || rename_open;
+        let prev_owned_dangerous = self.sidebar_owns_dangerous_confirm.get();
 
         let changed = {
             let mut overlays = store.overlays.borrow_mut();
@@ -143,7 +175,13 @@ impl SidebarState {
             overlays.add_workspace_menu_open = add_workspace_open;
             overlays.rename_modal_open = rename_open;
             overlays.archive_confirm_open = archive_open;
-            overlays.dangerous_confirm_open = archive_open;
+            if sidebar_dangerous {
+                overlays.dangerous_confirm_open = true;
+                self.sidebar_owns_dangerous_confirm.set(true);
+            } else if prev_owned_dangerous {
+                overlays.dangerous_confirm_open = false;
+                self.sidebar_owns_dangerous_confirm.set(false);
+            }
             let next = (
                 overlays.thread_context_menu_open,
                 overlays.workspace_context_menu_open,

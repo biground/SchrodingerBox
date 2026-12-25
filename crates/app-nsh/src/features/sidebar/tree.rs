@@ -15,7 +15,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::time::Duration;
 
 use nsh_core::element::input;
 use nsh_core::prelude::*;
@@ -32,9 +31,10 @@ use crate::contracts::{
     FeatureCtx, OverlayDismissTarget, SearchConsumer, UiIntent, thread_drag_value,
 };
 use crate::theme::{
-    NshTheme, TurnOutcome, local_thread_pref_key, remote_thread_pref_key, render_doing_glint,
-    with_neutral_focus,
+    NshTheme, TurnOutcome, local_thread_pref_key, remote_thread_pref_key, with_neutral_focus,
 };
+
+use super::needs_you::render_reactive_doing_glint;
 
 use super::peer_panel::{
     SidebarHostFilter, filter_remote_threads, format_short_host_tag, remote_select_thread_intent,
@@ -1166,19 +1166,43 @@ where
 }
 
 /// Collects permanent workspace groups for the left sidebar tree, pinning「未分类」at top.
+///
+/// Uses `store.sqlite_search_result_ids` whenever populated (`P1-2`). Live UI renders call
+/// [`sidebar_workspace_groups_with_sqlite_mode`] with `state.sqlite_search_matches(...)` so
+/// in-flight typed queries fall back cleanly to in-memory matching until Core replies.
 pub fn sidebar_workspace_groups<'a>(
     store: &'a WorkbenchStore,
     query_override: Option<&str>,
     inbox_only_override: Option<bool>,
 ) -> Vec<SidebarWorkspaceGroup<'a>> {
+    sidebar_workspace_groups_with_sqlite_mode(
+        store,
+        query_override,
+        inbox_only_override,
+        store.sqlite_search_result_ids.is_some(),
+    )
+}
+
+/// Collects permanent workspace groups with explicit control over whether
+/// `store.sqlite_search_result_ids` matches the active search query (`P1-2`).
+pub fn sidebar_workspace_groups_with_sqlite_mode<'a>(
+    store: &'a WorkbenchStore,
+    query_override: Option<&str>,
+    inbox_only_override: Option<bool>,
+    use_sqlite_search_results: bool,
+) -> Vec<SidebarWorkspaceGroup<'a>> {
     let raw_query = query_override.unwrap_or(&store.filter.search_query);
     let query = raw_query.trim().to_lowercase();
     let has_query = !query.is_empty();
     let active_only = inbox_only_override.unwrap_or(store.filter.inbox_only);
-    let matched_set: Option<BTreeSet<&str>> = store
-        .sqlite_search_result_ids
-        .as_ref()
-        .map(|ids| ids.iter().map(String::as_str).collect());
+    let matched_set: Option<BTreeSet<&str>> = if use_sqlite_search_results {
+        store
+            .sqlite_search_result_ids
+            .as_ref()
+            .map(|ids| ids.iter().map(String::as_str).collect())
+    } else {
+        None
+    };
     let search_only_filter = SidebarFilter {
         search_query: raw_query.to_owned(),
         inbox_only: false,
@@ -1216,7 +1240,7 @@ pub fn sidebar_workspace_groups<'a>(
                     store.sqlite_search_result_ids.as_ref(),
                     matched_set.as_ref(),
                 ) {
-                    (Some(matched_ids), Some(set)) if query_override.is_none() => matched_ids
+                    (Some(matched_ids), Some(set)) if use_sqlite_search_results => matched_ids
                         .iter()
                         .filter_map(|id| store.threads.iter().find(|t| t.id == *id))
                         .filter(|t| t.workspace_id == workspace.id && set.contains(t.id.as_str()))
@@ -1676,6 +1700,34 @@ pub fn build_sidebar_projection_with_unread<'a>(
     query_override: Option<&str>,
     inbox_only_override: Option<bool>,
 ) -> SidebarProjection<'a> {
+    build_sidebar_projection_with_sqlite_search(
+        store,
+        collapsed_parents,
+        host_filter,
+        pinned_threads,
+        detached_threads,
+        hidden_workspaces,
+        unread_threads,
+        query_override,
+        inbox_only_override,
+        store.sqlite_search_result_ids.is_some(),
+    )
+}
+
+/// Projects the full left sidebar with explicit `use_sqlite_search_results` gating (`P1-2`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_sidebar_projection_with_sqlite_search<'a>(
+    store: &'a WorkbenchStore,
+    collapsed_parents: &BTreeSet<String>,
+    host_filter: &SidebarHostFilter,
+    pinned_threads: &BTreeSet<String>,
+    detached_threads: &BTreeSet<String>,
+    hidden_workspaces: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    query_override: Option<&str>,
+    inbox_only_override: Option<bool>,
+    use_sqlite_search_results: bool,
+) -> SidebarProjection<'a> {
     let effective_filter = resolve_sidebar_host_filter(host_filter, &store.paired_peers);
     let include_local = matches!(
         effective_filter,
@@ -1689,7 +1741,12 @@ pub fn build_sidebar_projection_with_unread<'a>(
     let mut remote_sections: Vec<SidebarRemoteWorkspaceSection<'a>> = Vec::new();
 
     if include_local {
-        let groups = sidebar_workspace_groups(store, query_override, inbox_only_override);
+        let groups = sidebar_workspace_groups_with_sqlite_mode(
+            store,
+            query_override,
+            inbox_only_override,
+            use_sqlite_search_results,
+        );
         for group in groups {
             if hidden_workspaces.contains(&group.workspace.id) {
                 continue;
@@ -2241,12 +2298,12 @@ pub fn render_search_bar(
         .into_element()
 }
 
-/// Renders the trailing status badge for a thread row (`>= px(15.)` text, B4 running glint).
+/// Renders the trailing status badge for a thread row (`>= px(15.)` text, fine-grained B4 running glint).
 fn render_row_status_badge(
+    state: &Rc<SidebarState>,
     theme: &NshTheme,
     status: SidebarRowStatus,
     offline: bool,
-    b4_elapsed: Duration,
 ) -> Option<AnyElement> {
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
     match status {
@@ -2265,7 +2322,7 @@ fn render_row_status_badge(
             })
             .into_element(),
         ),
-        SidebarRowStatus::Running => Some(render_doing_glint(theme, b4_elapsed, offline)),
+        SidebarRowStatus::Running => Some(render_reactive_doing_glint(state, theme, offline)),
         SidebarRowStatus::UnreadFailed => Some(
             view()
                 .size(px(10.))
@@ -2370,7 +2427,6 @@ fn render_local_node_row(
     unread_threads: &BTreeMap<String, TurnOutcome>,
     unread_descendant_keys: Vec<String>,
     authoritative_descendants: Option<usize>,
-    b4_elapsed: Duration,
     in_narrow_drawer: bool,
 ) -> AnyElement {
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
@@ -2475,7 +2531,7 @@ fn render_local_node_row(
     } else {
         None
     };
-    let trailing_status = render_row_status_badge(theme, status, false, b4_elapsed);
+    let trailing_status = render_row_status_badge(state, theme, status, false);
 
     let mut row_outer = view().relative().w_full().flex().flex_row().items_center();
 
@@ -2615,7 +2671,6 @@ fn render_local_family_rows(
     family: &SidebarThreadFamily<'_>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
     descendant_counts: &BTreeMap<String, usize>,
-    b4_elapsed: Duration,
     in_narrow_drawer: bool,
 ) -> Vec<AnyElement> {
     let mut rows = Vec::with_capacity(1 + family.descendants.len() + 1);
@@ -2636,7 +2691,6 @@ fn render_local_family_rows(
         unread_threads,
         unread_desc_keys,
         root_auth_desc,
-        b4_elapsed,
         in_narrow_drawer,
     ));
 
@@ -2676,7 +2730,6 @@ fn render_local_family_rows(
             unread_threads,
             Vec::new(),
             auth_desc,
-            b4_elapsed,
             in_narrow_drawer,
         ));
     }
@@ -2733,7 +2786,6 @@ pub fn render_remote_family_rows(
     family: &SidebarRemoteThreadFamily<'_>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
     offline: bool,
-    b4_elapsed: Duration,
     in_narrow_drawer: bool,
 ) -> Vec<AnyElement> {
     let mut rows = Vec::with_capacity(1 + family.descendants.len() + 1);
@@ -2755,7 +2807,6 @@ pub fn render_remote_family_rows(
         unread_threads,
         unread_desc_keys,
         offline,
-        b4_elapsed,
         in_narrow_drawer,
     ));
 
@@ -2794,7 +2845,6 @@ pub fn render_remote_family_rows(
             unread_threads,
             Vec::new(),
             offline,
-            b4_elapsed,
             in_narrow_drawer,
         ));
     }
@@ -2850,7 +2900,6 @@ fn render_remote_node_row(
     unread_threads: &BTreeMap<String, TurnOutcome>,
     unread_descendant_keys: Vec<String>,
     offline: bool,
-    b4_elapsed: Duration,
     in_narrow_drawer: bool,
 ) -> AnyElement {
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
@@ -2971,7 +3020,7 @@ fn render_remote_node_row(
     } else {
         None
     };
-    let trailing_status = render_row_status_badge(theme, status, offline, b4_elapsed);
+    let trailing_status = render_row_status_badge(state, theme, status, offline);
 
     with_neutral_focus(
         view()
@@ -3077,7 +3126,6 @@ pub fn render_pinned_section(
     pinned_entries: &[SidebarPinnedEntry<'_>],
     unread_threads: &BTreeMap<String, TurnOutcome>,
     descendant_counts: &BTreeMap<String, usize>,
-    b4_elapsed: Duration,
     in_narrow_drawer: bool,
 ) -> Option<AnyElement> {
     if pinned_entries.is_empty() {
@@ -3117,7 +3165,6 @@ pub fn render_pinned_section(
                     &local.family,
                     unread_threads,
                     descendant_counts,
-                    b4_elapsed,
                     in_narrow_drawer,
                 );
                 for row in rows {
@@ -3136,7 +3183,6 @@ pub fn render_pinned_section(
                     &remote.family,
                     unread_threads,
                     offline,
-                    b4_elapsed,
                     in_narrow_drawer,
                 );
                 for row in rows {
@@ -3219,7 +3265,6 @@ pub fn render_local_workspace_section(
     section: &SidebarLocalWorkspaceSection<'_>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
     descendant_counts: &BTreeMap<String, usize>,
-    b4_elapsed: Duration,
     in_narrow_drawer: bool,
 ) -> AnyElement {
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
@@ -3384,7 +3429,6 @@ pub fn render_local_workspace_section(
                     &entry.family,
                     unread_threads,
                     descendant_counts,
-                    b4_elapsed,
                     in_narrow_drawer,
                 );
                 for row in rows {

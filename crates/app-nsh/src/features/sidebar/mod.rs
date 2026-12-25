@@ -40,7 +40,7 @@ use crate::shell::shortcuts::ShellFocusRegion;
 use crate::theme::{NshTheme, current_theme};
 use crate::window::SettingsSection;
 
-pub use menus::render_active_sidebar_menus;
+pub use menus::{open_workspace_menu_target_with, render_active_sidebar_menus};
 pub use modals::{
     confirm_archive_modal, render_active_sidebar_modals, resolve_archive_descendant_count,
     submit_rename_modal,
@@ -50,14 +50,15 @@ pub use needs_you::{
     NEEDS_YOU_PINNED_LIMIT, NeedsYouEntry, NeedsYouProjection, NeedsYouSource, RunningSessionEntry,
     RunningSessionSource, UncertainRemoteHost, build_needs_you_projection,
     build_running_sessions_projection, remote_host_pending_truth_label, render_needs_you_section,
-    render_running_section,
+    render_reactive_doing_glint, render_running_section,
 };
 pub use peer_panel::{
     PeerHostGroupState, REMOTE_HOST_PALETTE_LEN, SidebarHostFilter, SidebarHostTabItem,
     build_sidebar_host_tabs, filter_remote_threads, format_remote_peer_micro_label,
-    format_short_host_tag, format_sidebar_footer_status, remote_host_accent_color,
-    remote_host_color_index, remote_host_color_index_for_peers, remote_new_thread_intent,
-    remote_select_thread_intent, render_host_tabs, render_peer_panel, resolve_sidebar_host_filter,
+    format_short_host_tag, format_sidebar_footer_status, project_peer_panel_remote_sections,
+    remote_host_accent_color, remote_host_color_index, remote_host_color_index_for_peers,
+    remote_new_thread_intent, remote_select_thread_intent, render_host_tabs, render_peer_panel,
+    resolve_sidebar_host_filter,
 };
 pub use state::{
     ArchiveThreadConfirmState, RenameThreadModalState, SidebarState, ThreadContextMenuState,
@@ -71,18 +72,19 @@ pub use tree::{
     SidebarRemoteWorkspaceFamilyEntry, SidebarRemoteWorkspaceSection, SidebarRowStatus,
     SidebarThreadFamily, SidebarTreeNode, SidebarWorkspaceGroup, SidebarWorkspaceSection,
     TREE_MAX_FULL_DEPTH, VisibleChildSlice, WORKSPACE_DEFAULT_VISIBLE_ROOTS,
-    WorkspaceVisibleRootsSlice, build_sidebar_projection_with_unread,
-    build_sidebar_remote_thread_tree_with_unread, build_sidebar_search_intent,
-    build_sidebar_thread_tree_with_unread, classify_descendant_progress,
-    classify_local_thread_activity, classify_remote_descendant_progress,
-    classify_remote_thread_activity, compute_descendant_row_geometry,
-    compute_unloaded_workspace_roots, group_sidebar_remote_thread_families,
-    group_sidebar_thread_families, is_local_family_protected, is_local_thread_active_for_filter,
-    is_remote_thread_active_for_filter, remote_parent_collapse_key, remote_workspace_collapse_key,
-    render_local_workspace_section, render_pinned_section, render_remote_family_rows,
-    render_search_bar, render_thread_drag_preview, resolve_row_status, row_title_needs_attention,
+    WorkspaceVisibleRootsSlice, build_sidebar_projection_with_sqlite_search,
+    build_sidebar_projection_with_unread, build_sidebar_remote_thread_tree_with_unread,
+    build_sidebar_search_intent, build_sidebar_thread_tree_with_unread,
+    classify_descendant_progress, classify_local_thread_activity,
+    classify_remote_descendant_progress, classify_remote_thread_activity,
+    compute_descendant_row_geometry, compute_unloaded_workspace_roots,
+    group_sidebar_remote_thread_families, group_sidebar_thread_families, is_local_family_protected,
+    is_local_thread_active_for_filter, is_remote_thread_active_for_filter,
+    remote_parent_collapse_key, remote_workspace_collapse_key, render_local_workspace_section,
+    render_pinned_section, render_remote_family_rows, render_search_bar,
+    render_thread_drag_preview, resolve_row_status, row_title_needs_attention,
     select_visible_children, select_visible_workspace_roots, sidebar_workspace_groups,
-    strip_sidebar_markdown_bold,
+    sidebar_workspace_groups_with_sqlite_mode, strip_sidebar_markdown_bold,
 };
 
 /// One-time root installation hook for WO-206 (`install_all`).
@@ -208,15 +210,52 @@ pub fn install(cx: &FeatureCtx) {
         });
     }
 
-    // 4. Register authoritative CoreEvent observer to purge deleted/archived UI references (`R-205d R2 N-04`).
+    // 4. Register authoritative CoreEvent observer to purge deleted/archived UI references
+    // (`R-205d R2 N-04`, `P1-2`, `P2-4`).
     {
         let obs_state = Rc::clone(&state);
         cx.register_event_observer("sidebar-206", move |ui, event| match event {
-            CoreEvent::InitialStateLoaded(_)
-            | CoreEvent::WorkspaceRemoved { .. }
-            | CoreEvent::PairedPeerRemoved { .. }
-            | CoreEvent::PairedPeerRevocationUpdated { .. } => {
+            CoreEvent::InitialStateLoaded(_) => {
+                obs_state.clear_confirmed_sqlite_search();
                 obs_state.reconcile_against_store(ui);
+            }
+            CoreEvent::WorkspaceRemoved { .. }
+            | CoreEvent::PairedPeersLoaded(_)
+            | CoreEvent::PairedPeerRemoved { .. }
+            | CoreEvent::PairedPeerRevocationUpdated { .. }
+            | CoreEvent::RemoteHostThreadsLoaded(_) => {
+                obs_state.reconcile_against_store(ui);
+            }
+            CoreEvent::SearchResults(page) => {
+                let landed_on_sidebar = {
+                    let model = ui.model.borrow();
+                    let ids_match = model.sqlite_search_result_ids.as_ref().is_some_and(|ids| {
+                        page.threads
+                            .iter()
+                            .all(|t| ids.iter().any(|id| id == &t.id))
+                    });
+                    let meta_matches = model.search_page == page.page
+                        && model.search_total_matches == page.total_matches
+                        && model.search_has_more == page.has_more;
+                    let is_sidebar_page_size =
+                        page.page_size == workbench_core::model::DEFAULT_THREAD_SEARCH_PAGE_SIZE;
+                    let matches_palette_slot = ui
+                        .transient
+                        .borrow()
+                        .palette_search_results
+                        .as_ref()
+                        .is_some_and(|p| {
+                            p.query == page.query
+                                && p.inbox_only == page.inbox_only
+                                && p.page == page.page
+                                && p.page_size == page.page_size
+                                && p.total_matches == page.total_matches
+                        });
+                    ids_match && meta_matches && (is_sidebar_page_size || !matches_palette_slot)
+                };
+                if landed_on_sidebar {
+                    obs_state.record_confirmed_sqlite_search(&page.query, page.inbox_only);
+                }
             }
             CoreEvent::ThreadArchived {
                 archived_thread_ids,
@@ -293,7 +332,6 @@ pub fn render_sidebar_full_content(
     state: &Rc<SidebarState>,
     theme: &NshTheme,
     focus_ref: Option<ElementRef>,
-    b4_elapsed: Duration,
     in_narrow_drawer: bool,
 ) -> AnyElement {
     let prefs = cx.store.preferences.get();
@@ -302,6 +340,7 @@ pub fn render_sidebar_full_content(
     let needs_you_expanded = state.needs_you_expanded.get();
     let query_str = state.search_query.get();
     let inbox_only = state.inbox_only.get();
+    let use_sqlite_results = state.sqlite_search_matches(&query_str, inbox_only);
     let descendant_counts = cx.store.transient.borrow().thread_descendant_counts.clone();
     let search_error = cx.store.search_coordinator.borrow().last_error.clone();
 
@@ -319,7 +358,8 @@ pub fn render_sidebar_full_content(
         let needs_you_proj = build_needs_you_projection(&model, needs_you_expanded);
         let running_entries = build_running_sessions_projection(&model);
         let host_tabs = build_sidebar_host_tabs(&model, &host_filter);
-        let projection = build_sidebar_projection_with_unread(
+        let effective_filter = resolve_sidebar_host_filter(&host_filter, &model.paired_peers);
+        let projection = build_sidebar_projection_with_sqlite_search(
             &model,
             &collapsed_parents,
             &host_filter,
@@ -329,20 +369,15 @@ pub fn render_sidebar_full_content(
             &prefs.unread_threads,
             Some(query_str.as_str()),
             Some(inbox_only),
+            use_sqlite_results,
         );
 
         let search_bar = render_search_bar(cx, state, theme, focus_ref, in_narrow_drawer);
         let host_tabs_el = render_host_tabs(cx, state, theme, &host_tabs);
         let needs_you_el =
             render_needs_you_section(cx, state, theme, &needs_you_proj, in_narrow_drawer);
-        let running_el = render_running_section(
-            cx,
-            state,
-            theme,
-            &running_entries,
-            b4_elapsed,
-            in_narrow_drawer,
-        );
+        let running_el =
+            render_running_section(cx, state, theme, &running_entries, in_narrow_drawer);
         let pinned_el = render_pinned_section(
             cx,
             state,
@@ -351,12 +386,11 @@ pub fn render_sidebar_full_content(
             &projection.pinned_entries,
             &prefs.unread_threads,
             &descendant_counts,
-            b4_elapsed,
             in_narrow_drawer,
         );
 
         let mut local_ws_els = Vec::new();
-        let mut remote_sec_refs = Vec::new();
+        let mut projection_remote_refs = Vec::new();
         for sec in &projection.workspaces {
             match sec {
                 SidebarWorkspaceSection::Local(local) => {
@@ -368,15 +402,40 @@ pub fn render_sidebar_full_content(
                         local,
                         &prefs.unread_threads,
                         &descendant_counts,
-                        b4_elapsed,
                         in_narrow_drawer,
                     ));
                 }
                 SidebarWorkspaceSection::Remote(remote) => {
-                    remote_sec_refs.push(remote);
+                    projection_remote_refs.push(remote);
                 }
             }
         }
+
+        // P1-4: under the default `Local` tab, project remote host sections separately for
+        // `render_peer_panel` so expanding any paired peer card renders its loaded remote threads.
+        let local_tab_remote_sections = if matches!(effective_filter, SidebarHostFilter::Local)
+            && !model.paired_peers.is_empty()
+        {
+            project_peer_panel_remote_sections(
+                &model,
+                &collapsed_parents,
+                &host_filter,
+                &prefs.pinned_threads,
+                &prefs.detached_threads,
+                &prefs.hidden_workspaces,
+                &prefs.unread_threads,
+                Some(query_str.as_str()),
+                Some(inbox_only),
+            )
+        } else {
+            Vec::new()
+        };
+        let remote_sec_refs: Vec<&SidebarRemoteWorkspaceSection<'_>> =
+            if matches!(effective_filter, SidebarHostFilter::Local) {
+                local_tab_remote_sections.iter().collect()
+            } else {
+                projection_remote_refs
+            };
 
         let peer_panel_el = render_peer_panel(
             cx,
@@ -385,7 +444,6 @@ pub fn render_sidebar_full_content(
             &model,
             &remote_sec_refs,
             &prefs.unread_threads,
-            b4_elapsed,
             in_narrow_drawer,
         );
         let footer_status = format_sidebar_footer_status(&model, true);
@@ -535,8 +593,10 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
         })
     };
 
-    // Bounded B4 indicator clock: zero timers when idle, hidden, or `reduce_motion == true`.
-    let b4_elapsed_ms: Signal<u64> = signal(0);
+    // Bounded B4 indicator clock (`P2-1`): zero timers when idle, hidden, or `reduce_motion == true`.
+    // Updated on `state.b4_elapsed_ms`, which is read ONLY inside leaf `render_reactive_doing_glint`
+    // scopes — never inside the outer sidebar `dynamic`.
+    let b4_elapsed_ms = state.b4_elapsed_ms;
     {
         let store_anim = Rc::clone(&store);
         let active_timer: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
@@ -620,13 +680,7 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
             );
         }
 
-        let elapsed = if has_running.get() && !theme.reduce_motion {
-            Duration::from_millis(b4_elapsed_ms.get())
-        } else {
-            Duration::ZERO
-        };
-
-        render_sidebar_full_content(&cx_dyn, &state_dyn, &theme, focus_ref, elapsed, false)
+        render_sidebar_full_content(&cx_dyn, &state_dyn, &theme, focus_ref, false)
     });
 
     view()

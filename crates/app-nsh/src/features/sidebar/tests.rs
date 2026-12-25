@@ -45,11 +45,14 @@ use crate::contracts::{
     thread_drag_value,
 };
 use crate::features::build_feature_ports;
+use crate::shell::esc_stack::{MainWindowEscAction, decide_main_window_esc_from_state};
+use crate::shell::intent_for_esc_action;
 use crate::shell::layout::sync_viewport_resize;
 use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::{DirtyFlags, UiStore};
 use crate::theme::{
-    RUNNING_B4, TurnOutcome, UiPreferences, local_thread_pref_key, sample_running_bars,
+    RUNNING_B4, TurnOutcome, UiPreferences, current_theme, local_thread_pref_key,
+    remote_thread_pref_key, sample_running_bars,
 };
 
 use super::state::clear_sidebar_state_for;
@@ -1029,4 +1032,438 @@ fn static_audit_zero_sub_15px_ui_font_and_zero_raw_token_subscriptions() {
             cursor = after;
         }
     }
+
+    // 3. P2-1 regression guard: `mod.rs` outer sidebar dynamic must never read `b4_elapsed_ms.get()`
+    //    (12Hz clock stays isolated inside leaf `render_reactive_doing_glint` in `needs_you.rs`).
+    let mod_src = std::fs::read_to_string(dir.join("mod.rs")).expect("read mod.rs");
+    let mod_code: String = mod_src
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !mod_code.contains("b4_elapsed_ms.get()"),
+        "mod.rs outer dynamic must not subscribe to b4_elapsed_ms.get() at 12Hz"
+    );
+}
+
+#[test]
+fn workspace_context_menu_opens_clicked_workspace_path_not_active_pointer() {
+    with_reactive_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.workspaces.push(make_workspace("ws-a", "Alpha"));
+        model.workspaces.push(make_workspace("ws-b", "Beta"));
+        model.threads.push(make_thread(
+            "t-a",
+            "ws-a",
+            "Alpha 活动会话",
+            None,
+            100,
+            ThreadRunState::Idle,
+        ));
+        model.active_workspace_id = "ws-a".to_owned();
+        model.active_thread_id = Some("t-a".to_owned());
+
+        let (ui, cx, _cmds) = make_test_ctx(model, 1440.0, 900.0);
+        install(&cx);
+        let state = sidebar_state_for(&ui);
+
+        // Right-click workspace B while workspace A is active.
+        state.open_workspace_menu(
+            &ui,
+            WorkspaceContextMenuState {
+                workspace_id: "ws-b".to_owned(),
+                workspace_name: "Beta".to_owned(),
+                workspace_path: "D:\\WorkSpace\\Beta".to_owned(),
+                x: 24.0,
+                y: 96.0,
+            },
+        );
+        let menu = state
+            .workspace_menu
+            .get_untracked()
+            .expect("workspace menu open");
+        assert_eq!(menu.workspace_path, "D:\\WorkSpace\\Beta");
+
+        // Folder & terminal actions must open workspace B's explicit path (never global ws-a).
+        let mut opened_paths = Vec::new();
+        let res = open_workspace_menu_target_with(&ui, &menu.workspace_path, |path| {
+            opened_paths.push(path.to_owned());
+            Ok("explorer.exe")
+        });
+        assert_eq!(res, Ok("explorer.exe"));
+        assert_eq!(opened_paths, vec!["D:\\WorkSpace\\Beta".to_owned()]);
+
+        // Failure path surfaces error toast and bumps `signals.toast_rev`.
+        let toast_rev_before = ui.signals.toast_rev.get_untracked();
+        let err = open_workspace_menu_target_with(&ui, &menu.workspace_path, |_| {
+            Err("本地目录不存在：D:\\WorkSpace\\Beta".to_owned())
+        });
+        assert!(err.is_err());
+        assert!(ui.toast.borrow().is_visible());
+        assert!(ui.signals.toast_rev.get_untracked() > toast_rev_before);
+
+        clear_sidebar_state_for(&ui);
+    });
+}
+
+#[test]
+fn sqlite_search_result_ids_preserves_body_hit_in_live_sidebar_projection() {
+    with_reactive_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.workspaces.push(make_workspace("ws-1", "Alpha"));
+        // Title does NOT contain "needle" and transcript is empty (collapsed thread matched in SQLite FTS).
+        model.threads.push(make_thread(
+            "t-body-hit",
+            "ws-1",
+            "普通会议记录",
+            None,
+            200,
+            ThreadRunState::Idle,
+        ));
+        model.threads.push(make_thread(
+            "t-other",
+            "ws-1",
+            "另一条无关会话",
+            None,
+            100,
+            ThreadRunState::Idle,
+        ));
+
+        let (ui, cx, _cmds) = make_test_ctx(model, 1440.0, 900.0);
+        install(&cx);
+        let state = sidebar_state_for(&ui);
+
+        state.search_query.set("needle".to_owned());
+        cx.dispatch(build_sidebar_search_intent("needle".to_owned(), false, 0));
+
+        let sidebar_page = ThreadSearchPage {
+            query: "needle".to_owned(),
+            inbox_only: false,
+            page: 0,
+            page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+            total_matches: 1,
+            has_more: false,
+            threads: vec![make_thread(
+                "t-body-hit",
+                "ws-1",
+                "普通会议记录",
+                None,
+                200,
+                ThreadRunState::Idle,
+            )],
+            results: Vec::new(),
+        };
+        let mut dirty = DirtyFlags::default();
+        let mut effects: Vec<EffectRequest> = Vec::new();
+        reduce(
+            &ui,
+            CoreEvent::SearchResults(sidebar_page),
+            &mut dirty,
+            &mut effects,
+        );
+        for eff in effects {
+            apply_ui_effect_immediate(&ui, eff);
+        }
+
+        // Observer confirmed the Sidebar SQLite search reply.
+        assert!(state.sqlite_search_matches("needle", false));
+
+        {
+            let m = ui.model.borrow();
+            // Both direct `build_sidebar_projection_with_unread(..., Some("needle"), Some(false))`
+            // and the live UI path `build_sidebar_projection_with_sqlite_search(..., true)` keep the FTS body hit.
+            let proj_direct = build_sidebar_projection_with_unread(
+                &m,
+                &BTreeSet::new(),
+                &SidebarHostFilter::Local,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                Some("needle"),
+                Some(false),
+            );
+            let direct_ids: Vec<&str> = proj_direct
+                .workspaces
+                .iter()
+                .filter_map(|sec| match sec {
+                    SidebarWorkspaceSection::Local(l) => Some(l),
+                    SidebarWorkspaceSection::Remote(_) => None,
+                })
+                .flat_map(|l| l.families.iter().map(|f| f.family.root.thread.id.as_str()))
+                .collect();
+            assert_eq!(
+                direct_ids,
+                vec!["t-body-hit"],
+                "SQLite body-hit thread must not be dropped when query_override is Some(...)"
+            );
+
+            let proj_live = build_sidebar_projection_with_sqlite_search(
+                &m,
+                &BTreeSet::new(),
+                &SidebarHostFilter::Local,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                Some("needle"),
+                Some(false),
+                state.sqlite_search_matches("needle", false),
+            );
+            let live_ids: Vec<&str> = proj_live
+                .workspaces
+                .iter()
+                .filter_map(|sec| match sec {
+                    SidebarWorkspaceSection::Local(l) => Some(l),
+                    SidebarWorkspaceSection::Remote(_) => None,
+                })
+                .flat_map(|l| l.families.iter().map(|f| f.family.root.thread.id.as_str()))
+                .collect();
+            assert_eq!(live_ids, vec!["t-body-hit"]);
+
+            // While a newer query is in-flight, `sqlite_search_matches` is false so stale IDs fall back cleanly.
+            assert!(!state.sqlite_search_matches("needle-next", false));
+            let proj_inflight = build_sidebar_projection_with_sqlite_search(
+                &m,
+                &BTreeSet::new(),
+                &SidebarHostFilter::Local,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                Some("needle-next"),
+                Some(false),
+                state.sqlite_search_matches("needle-next", false),
+            );
+            assert!(proj_inflight.workspaces.is_empty());
+        }
+
+        // Palette SearchResults must NOT overwrite Sidebar's confirmed SQLite query.
+        cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        cx.dispatch(UiIntent::SearchThreads {
+            consumer: SearchConsumer::Palette,
+            query: "palette-only".to_owned(),
+            inbox_only: false,
+            page: 0,
+            page_size: 20,
+        });
+        let palette_page = ThreadSearchPage {
+            query: "palette-only".to_owned(),
+            inbox_only: false,
+            page: 0,
+            page_size: 20,
+            total_matches: 1,
+            has_more: false,
+            threads: vec![make_thread(
+                "t-other",
+                "ws-1",
+                "另一条无关会话",
+                None,
+                100,
+                ThreadRunState::Idle,
+            )],
+            results: Vec::new(),
+        };
+        let mut dirty2 = DirtyFlags::default();
+        let mut effects2: Vec<EffectRequest> = Vec::new();
+        reduce(
+            &ui,
+            CoreEvent::SearchResults(palette_page),
+            &mut dirty2,
+            &mut effects2,
+        );
+        for eff in effects2 {
+            apply_ui_effect_immediate(&ui, eff);
+        }
+        assert!(state.sqlite_search_matches("needle", false));
+        assert!(!state.sqlite_search_matches("palette-only", false));
+
+        clear_sidebar_state_for(&ui);
+    });
+}
+
+#[test]
+fn rename_modal_over_narrow_drawer_closes_rename_first_on_esc_without_clobbering_external_confirm()
+{
+    with_reactive_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.workspaces.push(make_workspace("ws-1", "Alpha"));
+        model.threads.push(make_thread(
+            "thr-1",
+            "ws-1",
+            "旧标题",
+            None,
+            100,
+            ThreadRunState::Idle,
+        ));
+
+        let (ui, cx, _cmds) = make_test_ctx(model, 640.0, 680.0);
+        install(&cx);
+        let state = sidebar_state_for(&ui);
+
+        // 1. Open narrow sidebar drawer, then open rename modal on top of it.
+        cx.dispatch(UiIntent::ToggleSidebar);
+        assert!(ui.signals.narrow_sidebar_drawer_open.get_untracked());
+
+        state.open_rename_modal(&ui, "thr-1".to_owned(), "旧标题".to_owned());
+        assert!(ui.overlays.borrow().rename_modal_open);
+        assert!(
+            ui.overlays.borrow().dangerous_confirm_open,
+            "rename modal must arm dangerous_confirm_open so Esc closes it before lower layers"
+        );
+
+        // 2. First Esc must cancel the rename modal, keeping the narrow drawer open.
+        let mut esc_state_1 = ui.overlays.borrow().to_esc_stack_state(false, false);
+        esc_state_1.narrow_sidebar_drawer_open =
+            ui.signals.narrow_sidebar_drawer_open.get_untracked();
+        let action_1 = decide_main_window_esc_from_state(esc_state_1);
+        assert_eq!(action_1, MainWindowEscAction::CancelDangerousConfirm);
+        let intent_1 = intent_for_esc_action(action_1).expect("esc maps to intent");
+        cx.dispatch(intent_1);
+
+        assert!(state.rename_modal.get_untracked().is_none());
+        assert!(!ui.overlays.borrow().rename_modal_open);
+        assert!(!ui.overlays.borrow().dangerous_confirm_open);
+        assert!(
+            ui.signals.narrow_sidebar_drawer_open.get_untracked(),
+            "first Esc must NOT leak through to close the narrow drawer underneath"
+        );
+
+        // 3. Second Esc closes the narrow sidebar drawer.
+        let mut esc_state_2 = ui.overlays.borrow().to_esc_stack_state(false, false);
+        esc_state_2.narrow_sidebar_drawer_open =
+            ui.signals.narrow_sidebar_drawer_open.get_untracked();
+        let action_2 = decide_main_window_esc_from_state(esc_state_2);
+        assert_eq!(action_2, MainWindowEscAction::CloseNarrowSidebarDrawer);
+        let intent_2 = intent_for_esc_action(action_2).expect("esc maps to intent");
+        cx.dispatch(intent_2);
+        assert!(!ui.signals.narrow_sidebar_drawer_open.get_untracked());
+
+        // 4. External domain's `dangerous_confirm_open` must never be clobbered by sidebar menu ops.
+        ui.overlays.borrow_mut().dangerous_confirm_open = true;
+        state.open_new_thread_menu(&ui);
+        state.close_all_menus(&ui);
+        assert!(
+            ui.overlays.borrow().dangerous_confirm_open,
+            "sidebar must not clear dangerous_confirm_open raised by another domain"
+        );
+
+        clear_sidebar_state_for(&ui);
+    });
+}
+
+#[test]
+fn default_local_tab_peer_panel_projects_remote_sessions_and_reconciles_on_peers_loaded() {
+    with_reactive_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.workspaces.push(make_workspace("ws-1", "Alpha"));
+        model
+            .paired_peers
+            .push(make_peer("peer-rem", "Lab-Box", false));
+
+        let mut st = RemoteHostSidebarState::default();
+        st.status = PeerConnectionStatus::Online;
+        st.active_transport = Some(PeerTransportKind::Direct);
+        st.shared_workspaces.push(RemoteSharedWorkspaceInfo {
+            shared_workspace_id: "sw-core".to_owned(),
+            name: "Core-Repo".to_owned(),
+        });
+        st.threads.push(make_remote_thread(
+            "peer-rem",
+            "sw-core",
+            "r-normal",
+            "远端常规会话",
+            None,
+            500,
+            ThreadRunState::Idle,
+        ));
+        st.threads.push(make_remote_thread(
+            "peer-rem",
+            "sw-core",
+            "r-pinned",
+            "远端置顶会话",
+            None,
+            600,
+            ThreadRunState::Running {
+                action_summary: "测试中".to_owned(),
+            },
+        ));
+        st.pending_interactions.push(RemotePendingInteraction {
+            host_id: "peer-rem".to_owned(),
+            shared_workspace_id: "sw-core".to_owned(),
+            thread_id: "r-unloaded-pi".to_owned(),
+            thread_title: "未加载远端待办".to_owned(),
+            harness: HarnessKind::Agy,
+            interaction_id: "pi-rem-1".to_owned(),
+            kind: PendingInteractionKind::Approval,
+            summary: "需要审批".to_owned(),
+            updated_at_ms: 700,
+        });
+        model.remote_host_states.insert("peer-rem".to_owned(), st);
+
+        let (ui, cx, _cmds) = make_test_ctx(model, 1440.0, 900.0);
+        install(&cx);
+        let state = sidebar_state_for(&ui);
+
+        // Keep default `Local` tab and expand the peer card in `peer_host_groups`.
+        assert_eq!(state.host_filter.get_untracked(), SidebarHostFilter::Local);
+        {
+            let mut groups = state.peer_host_groups.get_untracked();
+            groups.toggle_remote_host("peer-rem");
+            state.peer_host_groups.set(groups);
+        }
+
+        let mut pinned = BTreeSet::new();
+        pinned.insert(remote_thread_pref_key("peer-rem", "r-pinned"));
+
+        {
+            let m = ui.model.borrow();
+            let remote_secs = project_peer_panel_remote_sections(
+                &m,
+                &BTreeSet::new(),
+                &SidebarHostFilter::Local,
+                &pinned,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                Some(""),
+                Some(false),
+            );
+            assert_eq!(remote_secs.len(), 1);
+            let sec = &remote_secs[0];
+            assert_eq!(sec.host_id, "peer-rem");
+            assert_eq!(sec.shared_workspace_id, "sw-core");
+            let thread_ids: Vec<&str> = sec
+                .families
+                .iter()
+                .map(|e| e.family.root.remote.thread_id.as_str())
+                .collect();
+            assert!(thread_ids.contains(&"r-normal"));
+            assert!(
+                thread_ids.contains(&"r-pinned"),
+                "pinned remote thread must stay visible in expanded Peer card under Local tab"
+            );
+            assert_eq!(sec.unloaded_pending.len(), 1);
+            assert_eq!(sec.unloaded_pending[0].thread_id, "r-unloaded-pi");
+        }
+
+        // Full sidebar render under default `Local` tab with expanded peer card succeeds cleanly.
+        let _rendered = render_sidebar_full_content(&cx, &state, &current_theme(), None, false);
+
+        // P2-4: `CoreEvent::PairedPeersLoaded` reconciles stale expanded peer state.
+        ui.model.borrow_mut().paired_peers.clear();
+        ui.event_observers
+            .notify(&ui, &CoreEvent::PairedPeersLoaded(Vec::new()));
+        assert!(
+            !state
+                .peer_host_groups
+                .get_untracked()
+                .is_remote_expanded("peer-rem")
+        );
+
+        clear_sidebar_state_for(&ui);
+    });
 }
