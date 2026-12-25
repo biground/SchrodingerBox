@@ -3102,10 +3102,10 @@ pub fn finish_expired_pending_create_verification(ui: &UiStore) -> bool {
     let Some(pending) = released else {
         return false;
     };
+    let expired_at = pending.expired_at().unwrap_or_else(Instant::now);
     if pending.origin == PendingCreateOrigin::Remote
         && let (Some(host_id), Some(sw_id)) = (pending.host_id, pending.shared_workspace_id)
     {
-        let expired_at = pending.expired_at().unwrap_or_else(Instant::now);
         let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
         let queue = unresolved.entry((host_id, sw_id)).or_default();
         if queue.len() >= crate::store::MAX_UNRESOLVED_EXPIRED_REMOTE_CREATES_PER_WORKSPACE {
