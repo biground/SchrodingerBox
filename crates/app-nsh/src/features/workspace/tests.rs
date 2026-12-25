@@ -1053,7 +1053,22 @@ fn session_context_reports_unknown_window_honestly_and_isolates_remote_from_loca
         },
     );
 
-    // Unknown window must report `TokenWindowSource::Unknown` with `window_tokens == 0` (never fake 128K).
+    // When model catalog provides a context window, report `ModelCatalog`.
+    if model
+        .selected_model()
+        .and_then(|m| m.context_window_tokens)
+        .is_some()
+    {
+        let bd_catalog = compute_context_token_breakdown(&model, None);
+        assert_eq!(bd_catalog.window_source, TokenWindowSource::ModelCatalog);
+        assert!(bd_catalog.window_tokens > 0);
+    }
+
+    // When neither harness metrics nor model catalog reports a window, report `Unknown`
+    // (`window_tokens == 0`, never fabricate 128K).
+    for m in &mut model.available_models {
+        m.context_window_tokens = None;
+    }
     let bd = compute_context_token_breakdown(&model, None);
     assert_eq!(bd.window_source, TokenWindowSource::Unknown);
     assert_eq!(bd.window_tokens, 0);

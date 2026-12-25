@@ -29,13 +29,14 @@ use super::session_context::render_context_subtab;
 
 /// Mounts the complete reactive right workspace panel tree under a single stable owner.
 pub fn mount_workspace_shell(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> AnyElement {
-    // Bind a real F6 focus target ElementRef and clear it immediately when unmounted (`cleanup`).
-    let focus_el_ref = element_ref();
-    ctl.attach_focus_ref(focus_el_ref);
+    // Bind a real F6 focus target ElementRef when inside a live NSH engine, and always track
+    // mount/unmount lifetime via `cleanup` so F6 returns `false` once unmounted.
+    let focus_el_ref = nsh_core::element::try_os().map(|_| element_ref());
+    ctl.attach_panel_mount(focus_el_ref);
     {
         let ctl_clean = Rc::clone(&ctl);
         cleanup(move || {
-            ctl_clean.detach_focus_ref(focus_el_ref);
+            ctl_clean.detach_panel_mount(focus_el_ref);
         });
     }
 
@@ -114,7 +115,7 @@ fn render_permanent_tab_bar(
     theme: &NshTheme,
     route: RightPanelRoute,
     panel_width: f32,
-    focus_el_ref: ElementRef,
+    focus_el_ref: Option<ElementRef>,
 ) -> AnyElement {
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
     let active_tab = route.tab();
@@ -220,8 +221,10 @@ fn render_permanent_tab_bar(
                 )
             });
 
-        if ix == 0 {
-            btn = btn.element_ref(&focus_el_ref);
+        if ix == 0
+            && let Some(rf) = focus_el_ref
+        {
+            btn = btn.element_ref(&rf);
         }
 
         with_neutral_focus(btn, theme).into_element()

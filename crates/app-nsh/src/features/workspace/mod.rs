@@ -29,7 +29,7 @@ pub mod shell;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -103,6 +103,7 @@ pub struct WorkspaceController {
     pub last_session_sub: RefCell<SessionSubTab>,
 
     /// Real F6 focus target when right panel is mounted; cleared on `cleanup`.
+    pub mounted_panel_count: Cell<usize>,
     pub mounted_focus_ref: RefCell<Option<ElementRef>>,
 
     /// Independent Diff annotation preflight reviewer coordinator (works even when panel closed).
@@ -166,6 +167,7 @@ impl WorkspaceController {
             last_review_sub: RefCell::new(ReviewSubTab::Pending),
             last_files_sub: RefCell::new(FilesSubTab::Library),
             last_session_sub: RefCell::new(SessionSubTab::Context),
+            mounted_panel_count: Cell::new(0),
             mounted_focus_ref: RefCell::new(None),
             preflight: Rc::new(DiffPreflightCoordinator::default()),
             pending_compare: RefCell::new(PendingCompareState::default()),
@@ -225,26 +227,35 @@ impl WorkspaceController {
 
     // ---- F6 Focus Consumer Management ----
 
-    pub fn attach_focus_ref(&self, rf: ElementRef) {
-        *self.mounted_focus_ref.borrow_mut() = Some(rf);
+    pub fn attach_panel_mount(&self, rf: Option<ElementRef>) {
+        self.mounted_panel_count
+            .set(self.mounted_panel_count.get().saturating_add(1));
+        if rf.is_some() {
+            *self.mounted_focus_ref.borrow_mut() = rf;
+        }
     }
 
-    pub fn detach_focus_ref(&self, rf: ElementRef) {
+    pub fn detach_panel_mount(&self, rf: Option<ElementRef>) {
+        let next = self.mounted_panel_count.get().saturating_sub(1);
+        self.mounted_panel_count.set(next);
         let mut slot = self.mounted_focus_ref.borrow_mut();
-        if slot.is_some_and(|current| current.node() == rf.node()) {
+        if next == 0
+            || (rf.is_some()
+                && slot.is_some_and(|current| rf.is_some_and(|r| current.node() == r.node())))
+        {
             *slot = None;
         }
     }
 
     /// Attempts to focus the mounted right-panel landmark. Returns `false` when closed/unmounted.
     pub fn focus_right_panel(&self, ui: &UiStore) -> bool {
-        if !ui.signals.right_panel_open.get_untracked() {
+        if !ui.signals.right_panel_open.get_untracked() || self.mounted_panel_count.get() == 0 {
             return false;
         }
-        let Some(rf) = *self.mounted_focus_ref.borrow() else {
-            return false;
-        };
         if nsh_core::element::try_os().is_some() {
+            let Some(rf) = *self.mounted_focus_ref.borrow() else {
+                return false;
+            };
             if rf.node().is_none() {
                 return false;
             }
