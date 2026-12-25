@@ -200,15 +200,25 @@ impl SearchCoordinatorState {
 
     pub fn clear_all_with_error(&mut self, reason: impl Into<String>) -> bool {
         let had_work = self.has_pending_work();
+        let was_fenced = self.lagged_fence_until_initial_snapshot;
         self.in_flight = None;
         self.pending_dispatch = None;
         self.queued_sidebar = None;
         self.queued_palette = None;
         self.lagged_fence_until_initial_snapshot = false;
+        let mut cleared_fence_notice = false;
         if had_work {
             self.last_error = Some(reason.into());
+        } else if was_fenced
+            && self
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("已暂停读后继"))
+        {
+            self.last_error = None;
+            cleared_fence_notice = true;
         }
-        had_work
+        had_work || cleared_fence_notice
     }
 
     pub fn take_next_queued(&mut self) -> Option<ActiveSearchRequest> {
@@ -292,6 +302,7 @@ impl PageCoordinatorState {
 
     pub fn clear_all_with_error(&mut self, reason: impl Into<String>) -> bool {
         let had_work = self.has_pending_work();
+        let was_fenced = self.lagged_fence_until_initial_snapshot;
         self.older_in_flight = None;
         self.older_pending_dispatch = None;
         self.newer_in_flight = None;
@@ -301,10 +312,19 @@ impl PageCoordinatorState {
         self.queued_newer_transcript = None;
         self.queued_newer_inspector = None;
         self.lagged_fence_until_initial_snapshot = false;
+        let mut cleared_fence_notice = false;
         if had_work {
             self.last_error = Some(reason.into());
+        } else if was_fenced
+            && self
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("已暂停读后继"))
+        {
+            self.last_error = None;
+            cleared_fence_notice = true;
         }
-        had_work
+        had_work || cleared_fence_notice
     }
 
     pub fn has_any_request(&self) -> bool {
@@ -453,12 +473,15 @@ pub enum PendingCreateLifecycle {
 /// `(host_id, shared_workspace_id)` (`R2-03`).
 pub const MAX_UNRESOLVED_EXPIRED_REMOTE_CREATES_PER_WORKSPACE: usize = 16;
 
+/// Bounded cap on `(host_id, shared_workspace_id, thread_id)` triples remembered as already
+/// consumed for expired-remote-create reconciliation/disambiguation (`R2-03`).
+pub const MAX_RECONCILED_EXPIRED_REMOTE_IDS: usize = 256;
+
 /// One manually-released unresolved expired remote creation retained for bounded disambiguation
 /// until reconciled by a late reply, error, authoritative snapshot, or explicit user open (`R2-03`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnresolvedExpiredRemoteCreate {
     pub preexisting_remote_thread_ids: HashSet<String>,
-    pub expired_at: std::time::Instant,
 }
 
 /// Registered identity for an in-flight local or remote thread creation (`R2-03`, `P2-08`, `P2-09`, `R2-P2-01`).
@@ -485,10 +508,15 @@ pub struct PendingThreadCreate {
     /// opens from hijacking creation without false-negatives if `RemoteHostThreadsLoaded` arrives
     /// before `RemoteThreadOpened` (`R2-P2-01`, `R2-P2-05`).
     pub preexisting_remote_thread_ids: HashSet<String>,
+    /// True if `unresolved_expired_remote_creates[(host_id, shared_workspace_id)]` was non-empty
+    /// when this remote creation was constructed (`R2-03`): once tainted at creation, ANY
+    /// unassociated `RemoteThreadOpened` on `(host_id, shared_workspace_id)` is strictly forbidden
+    /// from claiming this creation, wiping its draft, or switching active view/selection
+    /// regardless of whether Y's reply or an earlier expired X's reply arrives first.
+    pub tainted_at_creation: bool,
     /// Non-preexisting remote thread IDs observed on `(host_id, shared_workspace_id)` while this
-    /// creation was `AcceptedAwaitingReply` and consumed by the unresolved-expired disambiguation
-    /// queue (`R2-03`): prevents a self-sustaining timeout loop when an expired `X` silently
-    /// vanished and `Y`'s own reply was conservatively disambiguated as a background summary.
+    /// creation was `AcceptedAwaitingReply` and conservatively suppressed (`R2-03`): prevents a
+    /// self-sustaining timeout loop when an expired `X` silently vanished or replies raced.
     pub observed_tainted_remote_ids: HashSet<String>,
 }
 
@@ -947,6 +975,11 @@ pub struct UiStore {
     /// explicit user opens so zero leak or self-sustaining loop can occur.
     pub unresolved_expired_remote_creates:
         RefCell<BTreeMap<(String, String), VecDeque<UnresolvedExpiredRemoteCreate>>>,
+    /// Bounded deduplication set of `(host_id, shared_workspace_id, thread_id)` triples already
+    /// consumed by expired-remote-create reconciliation/disambiguation (`R2-03`), preventing a
+    /// thread consumed for an earlier expired `X1` from falsely popping a second queued `X2` on
+    /// subsequent snapshots or replies.
+    pub reconciled_expired_remote_ids: RefCell<HashSet<(String, String, String)>>,
     /// In-flight `(host_id, thread_id)` remote opens dispatched prior to receiving
     /// `RemoteThreadOpened` or `CoreEvent::Error("OpenRemoteThread(...)")` (`R2-P2-01`).
     pub in_flight_remote_opens: RefCell<HashSet<(String, String)>>,
@@ -1190,6 +1223,7 @@ impl UiStore {
             latest_selection: RefCell::new(None),
             pending_thread_create: RefCell::new(None),
             unresolved_expired_remote_creates: RefCell::new(BTreeMap::new()),
+            reconciled_expired_remote_ids: RefCell::new(HashSet::new()),
             in_flight_remote_opens: RefCell::new(HashSet::new()),
             pending_recovery_target: RefCell::new(None),
             pending_initial_hydration: RefCell::new(needs_hydration),
@@ -1238,6 +1272,46 @@ impl UiStore {
     pub fn with_start_in_new_thread_mode(self, enabled: bool) -> Self {
         *self.start_in_new_thread_mode.borrow_mut() = enabled;
         self
+    }
+
+    /// Returns whether `(host_id, shared_workspace_id, thread_id)` has already been consumed by
+    /// expired-remote-create reconciliation or disambiguation (`R2-03`).
+    pub fn is_reconciled_expired_remote_id(
+        &self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        thread_id: &str,
+    ) -> bool {
+        self.reconciled_expired_remote_ids.borrow().contains(&(
+            host_id.to_owned(),
+            shared_workspace_id.to_owned(),
+            thread_id.to_owned(),
+        ))
+    }
+
+    /// Records `(host_id, shared_workspace_id, thread_id)` as consumed for expired-remote-create
+    /// reconciliation/disambiguation with a bounded cap (`MAX_RECONCILED_EXPIRED_REMOTE_IDS`).
+    pub fn record_reconciled_expired_remote_id(
+        &self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        thread_id: &str,
+    ) {
+        let key = (
+            host_id.to_owned(),
+            shared_workspace_id.to_owned(),
+            thread_id.to_owned(),
+        );
+        let mut set = self.reconciled_expired_remote_ids.borrow_mut();
+        if set.contains(&key) {
+            return;
+        }
+        if set.len() >= MAX_RECONCILED_EXPIRED_REMOTE_IDS
+            && let Some(evict) = set.iter().next().cloned()
+        {
+            set.remove(&evict);
+        }
+        set.insert(key);
     }
 
     /// Updates blank new-thread boot mode before initial snapshot processing (`R2-06`, `P2-06`).

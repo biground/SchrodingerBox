@@ -1922,6 +1922,7 @@ pub fn reduce(
                 }
             };
             if reconciled_expired {
+                ui.record_reconciled_expired_remote_id(&host_id, &sw_id, &tid);
                 let mut model = ui.model.borrow_mut();
                 let entry = model.remote_host_states.entry(host_id.clone()).or_default();
                 if let Some(existing) = entry.threads.iter_mut().find(|t| t.thread_id == tid) {
@@ -1934,17 +1935,20 @@ pub fn reduce(
                 dirty.composer = true;
                 dirty.transient = true;
             } else {
-                // R2-03 (post-manual-verification disambiguation guard with zero leak):
-                // If `(H, W)` has manually-released unresolved expired remote creates and `tid`
-                // was NOT in the front entry's `preexisting_remote_thread_ids`:
-                // - When `explicitly_selected_remote` (user explicitly clicked X): pop the front
-                //   unresolved entry and continue opening `tid` normally.
-                // - When `is_preexisting_for_active_pending` (X already absorbed into Y's
-                //   `preexisting`): pop the front unresolved entry and continue without touching Y.
-                // - Otherwise (ambiguous with in-flight Y or idle): pop the front unresolved entry,
-                //   record `tid` in `Y.observed_tainted_remote_ids` (if Y is in-flight on the same
-                //   `(H, W)` so Y's 15s timeout cleanly reconciles instead of looping), and update
-                //   sidebar summary ONLY — NEVER claiming Y, NEVER wiping v2, NEVER switching to X!
+                // R2-03 (`tainted_at_creation` iron law + post-manual-verification disambiguation):
+                // 1. If `(H, W)` has unresolved expired remote creates and `tid` is neither in the
+                //    front entry's `preexisting_remote_thread_ids` nor already consumed in
+                //    `reconciled_expired_remote_ids`, pop the front entry and record `(H, W, tid)`
+                //    in `reconciled_expired_remote_ids`.
+                // 2. If `explicitly_selected_remote`, open `tid` normally without stealing any
+                //    tainted pending create `Y`.
+                // 3. If `is_preexisting_for_active_pending`, fall through without touching `Y`.
+                // 4. Otherwise, if an unresolved entry was popped OR the active in-flight remote
+                //    creation `Y` on `(H, W)` has `tainted_at_creation || !observed_tainted_remote_ids.is_empty()`,
+                //    STRICTLY FORBID claiming `Y`, clearing `v2`, writing `DraftSaved`, or switching
+                //    selection/active view — insert sidebar summary ONLY and record `tid` in
+                //    `Y.observed_tainted_remote_ids` (so `Y` reconciles cleanly on timeout with
+                //    zero self-sustaining loop, regardless of whether X or Y arrives first!).
                 let explicitly_selected_remote = ui
                     .latest_selection
                     .borrow()
@@ -1955,30 +1959,46 @@ pub fn reduce(
                     .borrow()
                     .as_ref()
                     .is_some_and(|p| p.preexisting_remote_thread_ids.contains(&tid));
-                let popped_unresolved = {
-                    let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
-                    let key = (host_id.clone(), sw_id.clone());
-                    let front_matches = unresolved
-                        .get(&key)
-                        .and_then(|q| q.front())
-                        .is_some_and(|entry| !entry.preexisting_remote_thread_ids.contains(&tid));
-                    if front_matches {
-                        if let Some(q) = unresolved.get_mut(&key) {
-                            let _ = q.pop_front();
-                            if q.is_empty() {
-                                unresolved.remove(&key);
+                let active_pending_is_tainted_for_target =
+                    ui.pending_thread_create.borrow().as_ref().is_some_and(|p| {
+                        p.origin == PendingCreateOrigin::Remote
+                            && p.is_accepted()
+                            && p.host_id.as_deref() == Some(host_id.as_str())
+                            && p.shared_workspace_id.as_deref() == Some(sw_id.as_str())
+                            && !p.preexisting_remote_thread_ids.contains(&tid)
+                            && (p.tainted_at_creation || !p.observed_tainted_remote_ids.is_empty())
+                    });
+                let popped_unresolved =
+                    {
+                        let already_reconciled =
+                            ui.is_reconciled_expired_remote_id(&host_id, &sw_id, &tid);
+                        let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
+                        let key = (host_id.clone(), sw_id.clone());
+                        let front_matches =
+                            !already_reconciled
+                                && unresolved.get(&key).and_then(|q| q.front()).is_some_and(
+                                    |entry| !entry.preexisting_remote_thread_ids.contains(&tid),
+                                );
+                        if front_matches {
+                            if let Some(q) = unresolved.get_mut(&key) {
+                                let _ = q.pop_front();
+                                if q.is_empty() {
+                                    unresolved.remove(&key);
+                                }
                             }
+                            true
+                        } else {
+                            false
                         }
-                        true
-                    } else {
-                        false
-                    }
-                };
-                let consumed_unresolved_taint = popped_unresolved
-                    && !explicitly_selected_remote
-                    && !is_preexisting_for_active_pending;
+                    };
+                if popped_unresolved {
+                    ui.record_reconciled_expired_remote_id(&host_id, &sw_id, &tid);
+                }
+                let suppress_tainted_claim = !explicitly_selected_remote
+                    && !is_preexisting_for_active_pending
+                    && (popped_unresolved || active_pending_is_tainted_for_target);
 
-                if consumed_unresolved_taint {
+                if suppress_tainted_claim {
                     {
                         let mut slot = ui.pending_thread_create.borrow_mut();
                         if let Some(ref mut pending) = *slot
@@ -2000,13 +2020,16 @@ pub fn reduce(
                     dirty.sidebar = true;
                 } else {
                     // R2-03 / R2-P2-01 / R2-P2-02 / R2-P2-05: claim an in-flight `CreateRemoteThread`
-                    // ONLY when `(host_id, shared_workspace_id)` matches AND `tid` was NOT in the
+                    // ONLY when `(host_id, shared_workspace_id)` matches, `!p.tainted_at_creation`,
+                    // `p.observed_tainted_remote_ids.is_empty()`, AND `tid` was NOT in the
                     // creation-time snapshot `preexisting_remote_thread_ids`.
                     let (matched_pending_create, released_switched_create) = {
                         let mut slot = ui.pending_thread_create.borrow_mut();
                         let matches_target = slot.as_ref().is_some_and(|p| {
                             p.origin == PendingCreateOrigin::Remote
                                 && p.is_accepted()
+                                && !p.tainted_at_creation
+                                && p.observed_tainted_remote_ids.is_empty()
                                 && p.host_id.as_deref() == Some(host_id.as_str())
                                 && p.shared_workspace_id.as_deref() == Some(sw_id.as_str())
                                 && !p.preexisting_remote_thread_ids.contains(&tid)
@@ -2772,23 +2795,45 @@ pub fn reduce(
                     cleared = true;
                 }
             }
-            // R2-03 (P1-1a): if `pending_thread_create` is already `None` (after manual `finish`)
-            // and `CreateRemoteThread` fails for `(H, W)`, pop one unresolved entry so it can
-            // NEVER leak and swallow a subsequent valid create `Y`!
-            if !cleared
-                && base_op == "CreateRemoteThread"
-                && ui.pending_thread_create.borrow().is_none()
-            {
+            // R2-03 (P1-1a / P2-2): if this `CreateRemoteThread` error did NOT match the active
+            // `pending_thread_create` slot (whether the slot is empty or occupied by a different
+            // `(H2, W2)` or local creation), pop one matching entry from
+            // `unresolved_expired_remote_creates` (excluding the active slot's own `(H2, W2)`).
+            if !cleared && base_op == "CreateRemoteThread" {
+                let active_slot_remote_key: Option<(String, String)> = {
+                    let slot = ui.pending_thread_create.borrow();
+                    slot.as_ref().and_then(|p| {
+                        if p.origin == PendingCreateOrigin::Remote {
+                            p.host_id
+                                .as_ref()
+                                .zip(p.shared_workspace_id.as_ref())
+                                .map(|(h, sw)| (h.clone(), sw.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                };
                 let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
+                let is_excluded = |k: &(String, String)| active_slot_remote_key.as_ref() == Some(k);
                 let matched_key = match target_arg {
                     Some(arg) => unresolved
                         .keys()
-                        .find(|(h, sw)| arg == format!("{h}/{sw}").as_str())
-                        .or_else(|| unresolved.keys().find(|(h, _)| arg == h.as_str()))
+                        .find(|k| !is_excluded(*k) && arg == format!("{}/{}", k.0, k.1).as_str())
+                        .or_else(|| {
+                            unresolved
+                                .keys()
+                                .find(|k| !is_excluded(*k) && arg == k.0.as_str())
+                        })
                         .cloned(),
-                    None => (unresolved.len() == 1)
-                        .then(|| unresolved.keys().next().cloned())
-                        .flatten(),
+                    None => {
+                        let mut candidates = unresolved.keys().filter(|k| !is_excluded(*k));
+                        let first = candidates.next().cloned();
+                        if candidates.next().is_none() {
+                            first
+                        } else {
+                            None
+                        }
+                    }
                 };
                 if let Some(key) = matched_key
                     && let Some(queue) = unresolved.get_mut(&key)
@@ -2944,15 +2989,23 @@ fn has_queued_read_backpressure(ui: &UiStore, meta: &ReadTrackMeta) -> bool {
         .any(|e| e.read_track.as_ref() == Some(meta))
 }
 
-/// Auto-reconciles a remote `ExpiredAwaitingVerification` creation AND drains matching entries
-/// in `unresolved_expired_remote_creates` once an authoritative `RemoteHostThreadsLoaded` or
-/// `InitialStateLoaded` snapshot reveals newly created remote thread(s) on `(host_id,
-/// shared_workspace_id)` not present in `preexisting_remote_thread_ids` (`R2-03`).
-/// Never touches current drafts or active selection.
+/// Auto-reconciles a remote `ExpiredAwaitingVerification` creation AND safely drains matching
+/// entries in `unresolved_expired_remote_creates` once an authoritative `RemoteHostThreadsLoaded`
+/// or `InitialStateLoaded` snapshot reveals newly created remote thread(s) on `(host_id,
+/// shared_workspace_id)` not present in `preexisting_remote_thread_ids` or
+/// `reconciled_expired_remote_ids` (`R2-03`).
+///
+/// Safety guards:
+/// - Refuses to drain `unresolved_expired_remote_creates[(H, W)]` while an active
+///   `QueuedUnaccepted` / `AcceptedAwaitingReply` remote creation exists on the same `(H, W)`,
+///   preventing an in-flight `Y`'s own newly listed thread from prematurely popping `X`.
+/// - Records every matched `(H, W, thread_id)` in `reconciled_expired_remote_ids` so a thread
+///   already consumed for an earlier expired `X1` can never pop a second queued `X2`.
+/// - Never touches current drafts or active selection.
 fn maybe_reconcile_expired_remote_create_from_model(ui: &UiStore) -> bool {
     let mut reconciled = false;
 
-    let should_clear_slot = {
+    let matched_slot_triple: Option<(String, String, String)> = {
         let slot = ui.pending_thread_create.borrow();
         if let Some(p) = slot.as_ref()
             && p.origin == PendingCreateOrigin::Remote
@@ -2961,41 +3014,62 @@ fn maybe_reconcile_expired_remote_create_from_model(ui: &UiStore) -> bool {
                 (p.host_id.as_deref(), p.shared_workspace_id.as_deref())
         {
             let model = ui.model.borrow();
-            model.remote_host_states.get(hid).is_some_and(|st| {
-                st.threads.iter().any(|t| {
-                    t.shared_workspace_id == sw_id
-                        && !p.preexisting_remote_thread_ids.contains(&t.thread_id)
-                })
+            model.remote_host_states.get(hid).and_then(|st| {
+                st.threads
+                    .iter()
+                    .find(|t| {
+                        t.shared_workspace_id == sw_id
+                            && !p.preexisting_remote_thread_ids.contains(&t.thread_id)
+                            && !ui.is_reconciled_expired_remote_id(hid, sw_id, &t.thread_id)
+                    })
+                    .map(|t| (hid.to_owned(), sw_id.to_owned(), t.thread_id.clone()))
             })
         } else {
-            false
+            None
         }
     };
-    if should_clear_slot {
+    if let Some((hid, sw_id, tid)) = matched_slot_triple {
         *ui.pending_thread_create.borrow_mut() = None;
         ui.transient.borrow_mut().last_submit_rejection = None;
+        ui.record_reconciled_expired_remote_id(&hid, &sw_id, &tid);
         reconciled = true;
     }
+
+    let active_pending_remote_key: Option<(String, String)> = {
+        let slot = ui.pending_thread_create.borrow();
+        slot.as_ref().and_then(|p| {
+            if p.origin == PendingCreateOrigin::Remote && !p.is_expired_awaiting_verification() {
+                p.host_id
+                    .as_ref()
+                    .zip(p.shared_workspace_id.as_ref())
+                    .map(|(h, sw)| (h.clone(), sw.clone()))
+            } else {
+                None
+            }
+        })
+    };
 
     {
         let model = ui.model.borrow();
         let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
         let keys: Vec<(String, String)> = unresolved.keys().cloned().collect();
         for key in keys {
+            if active_pending_remote_key.as_ref() == Some(&key) {
+                continue;
+            }
             let (ref hid, ref sw_id) = key;
             let Some(st) = model.remote_host_states.get(hid) else {
                 continue;
             };
             if let Some(queue) = unresolved.get_mut(&key) {
-                let mut matched_ids = std::collections::HashSet::new();
                 while let Some(front) = queue.front() {
                     let newly_seen = st.threads.iter().find(|t| {
                         t.shared_workspace_id == *sw_id
                             && !front.preexisting_remote_thread_ids.contains(&t.thread_id)
-                            && !matched_ids.contains(&t.thread_id)
+                            && !ui.is_reconciled_expired_remote_id(hid, sw_id, &t.thread_id)
                     });
                     if let Some(t) = newly_seen {
-                        matched_ids.insert(t.thread_id.clone());
+                        ui.record_reconciled_expired_remote_id(hid, sw_id, &t.thread_id);
                         let _ = queue.pop_front();
                         reconciled = true;
                     } else {

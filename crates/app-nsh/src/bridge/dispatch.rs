@@ -890,12 +890,15 @@ where
         {
             continue;
         }
-        // R2-04: drop superseded/cancelled read commands immediately without sending.
-        if let Some(ref rmeta) = entry.read_track
-            && !is_read_track_valid(ui, rmeta)
-        {
-            stale_reads_dropped.push(rmeta.clone());
-            continue;
+        // R2-04: drop fenced or superseded/cancelled read commands immediately without sending.
+        if let Some(ref rmeta) = entry.read_track {
+            if is_read_track_fenced(ui, rmeta) {
+                continue;
+            }
+            if !is_read_track_valid(ui, rmeta) {
+                stale_reads_dropped.push(rmeta.clone());
+                continue;
+            }
         }
         // R2-02: head-of-line block ALL mutating commands while any earlier mutating write is
         // waiting for manual retry or cancellation.
@@ -2857,6 +2860,16 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                 }
             }
         }
+        let tainted_at_creation = origin == PendingCreateOrigin::Remote
+            && host_id
+                .as_ref()
+                .zip(shared_workspace_id.as_ref())
+                .is_some_and(|(h, sw)| {
+                    ui.unresolved_expired_remote_creates
+                        .borrow()
+                        .get(&(h.clone(), sw.clone()))
+                        .is_some_and(|q| !q.is_empty())
+                });
         let command_id = ui.next_request_generation();
         let origin_draft_key = payload
             .submit_source
@@ -2876,6 +2889,7 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                 is_queued_submit: payload.submit_source.is_queued(),
                 created_at: Instant::now(),
                 preexisting_remote_thread_ids,
+                tainted_at_creation,
                 observed_tainted_remote_ids: std::collections::HashSet::new(),
             }),
             new_sel_candidate,
@@ -3088,6 +3102,44 @@ pub(crate) fn mark_pending_thread_create_uncertain_on_recovery(
 /// unassociated late `RemoteThreadOpened` from the expired creation is disambiguated as a
 /// background summary and NEVER steals a newer create `Y` or wipes `v2`!
 pub fn finish_expired_pending_create_verification(ui: &UiStore) -> bool {
+    let at_cap = {
+        let slot = ui.pending_thread_create.borrow();
+        let Some(p) = slot.as_ref() else {
+            return false;
+        };
+        if !p.is_expired_awaiting_verification() {
+            return false;
+        }
+        p.origin == PendingCreateOrigin::Remote
+            && p.host_id
+                .as_ref()
+                .zip(p.shared_workspace_id.as_ref())
+                .is_some_and(|(h, sw)| {
+                    ui.unresolved_expired_remote_creates
+                        .borrow()
+                        .get(&(h.clone(), sw.clone()))
+                        .is_some_and(|q| {
+                            q.len()
+                                >= crate::store::MAX_UNRESOLVED_EXPIRED_REMOTE_CREATES_PER_WORKSPACE
+                        })
+                })
+    };
+    if at_cap {
+        let notice =
+            "该远端工作区未决过期创建已达上限（16），请先刷新远端列表或等待旧结果对账后再放行"
+                .to_owned();
+        ui.transient.borrow_mut().last_submit_rejection = Some(notice.clone());
+        let id = ui.toast.borrow_mut().show(ToastTone::Warning, notice);
+        ui.signals.toast_action.set(None);
+        ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+        let mut dirty = DirtyFlags::default();
+        dirty.composer = true;
+        dirty.toast = true;
+        dirty.transient = true;
+        ui.commit_dirty(&dirty);
+        return false;
+    }
+
     let released = {
         let mut slot = ui.pending_thread_create.borrow_mut();
         if slot
@@ -3102,18 +3154,13 @@ pub fn finish_expired_pending_create_verification(ui: &UiStore) -> bool {
     let Some(pending) = released else {
         return false;
     };
-    let expired_at = pending.expired_at().unwrap_or_else(Instant::now);
     if pending.origin == PendingCreateOrigin::Remote
         && let (Some(host_id), Some(sw_id)) = (pending.host_id, pending.shared_workspace_id)
     {
         let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
         let queue = unresolved.entry((host_id, sw_id)).or_default();
-        if queue.len() >= crate::store::MAX_UNRESOLVED_EXPIRED_REMOTE_CREATES_PER_WORKSPACE {
-            let _ = queue.pop_front();
-        }
         queue.push_back(crate::store::UnresolvedExpiredRemoteCreate {
             preexisting_remote_thread_ids: pending.preexisting_remote_thread_ids,
-            expired_at,
         });
     }
     ui.transient.borrow_mut().last_submit_rejection = None;

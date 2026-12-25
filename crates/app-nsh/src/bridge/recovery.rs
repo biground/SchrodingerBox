@@ -794,7 +794,8 @@ impl RecoveryCoordinator {
                         let _ = decrement_stale_count(&mut self.stale_remote_to_drain, &remote_key);
                         return RecoveryEventDisposition::DropStale;
                     }
-                    // R2-05 (Core monotonic stream-generation guarantee): Core's
+                    // R2-05 (Core monotonic stream-generation guarantee — scoped strictly to
+                    // `OpenRemoteThread` recovery streams): Core's
                     // `crates/core/src/command/remote_views.rs:945-947` drops any earlier remote
                     // open signal once a newer `OpenRemoteThread` generation is active
                     // (`if active_gen != Some(generation) { return; }`), so real Core strictly
@@ -802,6 +803,12 @@ impl RecoveryCoordinator {
                     // `RemoteThreadOpened`. Bounding ambiguity with `DropAmbiguousAndRefetch`
                     // therefore deterministically converges both when Gen1 was dropped in `Lagged`
                     // and when Gen1 arrived ahead of Gen2.
+                    //
+                    // Note (R-205e P2-8): this `active_gen` ordering guarantee applies ONLY to
+                    // `OpenRemoteThread` recovery stream generations; it does NOT apply to
+                    // `CreateRemoteThread` completion callbacks invoking `dispatch_open_remote_thread`
+                    // (`crates/core/src/command/driver.rs:622-635`), which are guarded independently
+                    // by `R2-03`'s `tainted_at_creation` + `unresolved_expired_remote_creates`.
                     if decrement_stale_count(&mut self.stale_remote_to_drain, &remote_key) {
                         if matches!(self.stage_command_state, StageCommandState::Accepted { .. })
                             && self.confirm_refetch_count < MAX_CONFIRM_REFETCHES_PER_STAGE
