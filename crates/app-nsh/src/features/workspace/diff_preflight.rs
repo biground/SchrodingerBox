@@ -639,14 +639,21 @@ impl DiffPreflightCoordinator {
         buf
     }
 
-    /// Invalidates cached/in-flight verification and stale/rebind entries for `draft_key`.
+    /// Invalidates cached/in-flight preflight verification for `draft_key` while preserving
+    /// `observed_stale_ids` and `rebind_candidates` so `CoreEvent::DraftSaved` (including the
+    /// save round-trip triggered by latching `mark_stale`) never erases visible rebind actions (`P1-3`).
     pub fn invalidate_draft(&self, draft_key: &str) {
         self.in_flight.borrow_mut().remove(draft_key);
         self.cached.borrow_mut().remove(draft_key);
+    }
+
+    /// Explicitly clears all thread-scoped stale observations and rebind candidates (used on
+    /// full reset/cleanup, NOT on routine `DraftSaved` acknowledgements).
+    pub fn clear_thread_observations(&self, thread_id: &str) {
         self.rebind_candidates
             .borrow_mut()
-            .retain(|(tid, _), _| tid != draft_key);
-        self.observed_stale_ids.borrow_mut().remove(draft_key);
+            .retain(|(tid, _), _| tid != thread_id);
+        self.observed_stale_ids.borrow_mut().remove(thread_id);
     }
 
     /// Removes one rebind/stale entry when a user rebinds or deletes an annotation.

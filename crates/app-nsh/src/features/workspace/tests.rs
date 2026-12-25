@@ -32,7 +32,7 @@ use crate::contracts::{
     UiIntent, WindowScope,
 };
 use crate::shell::shortcuts::ShellFocusRegion;
-use crate::store::UiStore;
+use crate::store::{ActiveThreadSignal, UiStore};
 use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone, UiPreferences};
 
 use super::diff_preflight::{
@@ -49,6 +49,7 @@ use super::files_tree::{
     REMOTE_FILES_PERMISSION_DENIED_MESSAGE, RemoteFileBrowserState,
     collect_visible_local_tree_rows, render_workspace_tree_subtab,
 };
+use super::review_diff::DiffSectionMode;
 use super::review_pending::{
     PendingCompareState, PendingRequest, PendingTarget, collect_pending_requests,
     render_pending_subtab,
@@ -1475,6 +1476,22 @@ fn stale_diff_annotation_recheck_latches_mark_stale_preserves_blocked_priority_a
             .expect("expected MutateDraft UpsertAnnotation with latched stale");
         assert!(latched.stale);
 
+        // P1-3 regression: receiving `CoreEvent::DraftSaved` for `"thr-a"` (e.g. triggered by the
+        // `mark_stale` save round-trip or composer auto-save) MUST NOT erase `rebind_candidate`
+        // or `observed_stale_ids` so the "重新绑定" button remains visible!
+        cx.ports.event_observers.notify(
+            &cx.store,
+            &CoreEvent::DraftSaved {
+                draft_key: "thr-a".to_owned(),
+                version: 2,
+                saved_len: 16,
+                applied: true,
+            },
+        );
+        assert!(ctl.preflight.is_observed_stale("thr-a", "diff-1"));
+        assert!(ctl.preflight.rebind_candidate("thr-a", "diff-1").is_some());
+        assert_eq!(ctl.preflight.rebind_candidate("thr-b", "diff-1"), None);
+
         // 2. P2-1: Latched stale anchor MUST NOT short-circuit `Blocked` priority on sibling anchor
         //    AND must still populate rebind candidates for latched stale anchors!
         let mut latched_anchor = make_diff_anchor("thr-a", "src/latched.rs", 5, "old");
@@ -1781,9 +1798,15 @@ fn pending_rejection_note_isolates_by_target_approval_omits_note_and_blocks_doub
         assert_eq!(ctl.take_pending_reason_note_for(&key_b), None);
         assert_eq!(ctl.pending_reason_draft_for(&key_a), "拒绝理由 A");
 
-        // Double-submit guard blocks duplicate submit for same target.
+        // Double-submit guard blocks duplicate submit for BOTH same key and any other key,
+        // and `clear_selected_pending` (e.g. clicking Back) MUST NOT release an in-flight remote lock (`§3-6`).
         assert!(ctl.begin_pending_submit(key_b.clone()));
         assert!(!ctl.begin_pending_submit(key_b.clone()));
+        assert!(!ctl.begin_pending_submit(key_a.clone()));
+        ctl.clear_selected_pending();
+        assert!(!ctl.begin_pending_submit(key_a.clone()));
+        ctl.finish_local_pending_submit(&key_b);
+        assert!(ctl.begin_pending_submit(key_a.clone()));
 
         // Selecting a pinned compare target as primary deduplicates `pinned_compare` (`P2-9`).
         let mut cmp = PendingCompareState {
@@ -2005,19 +2028,147 @@ fn controller_registry_evicts_on_owner_dispose_and_history_pagination_is_single_
         assert!(request_library_older_history(&cx, &ctl));
         assert_eq!(dispatched.borrow().len(), 2);
 
-        // `maybe_mark_changes_read` clears `has_unread_changes` in memory AND dispatches command.
+        // `maybe_mark_changes_read` clears `has_unread_changes` in memory, bumps workspace/sidebar
+        // signals (`§3-4`), AND dispatches `MarkChangesRead`.
         cx.store.signals.right_panel_open.set(true);
         cx.store
             .signals
             .right_panel_route
             .set(RightPanelRoute::Review(ReviewSubTab::Diff));
         cx.store.signals.workbench_window_active.set(true);
+        let ws_rev_before = cx.store.signals.workspace_rev.get_untracked();
+        let sb_rev_before = cx.store.signals.sidebar_rev.get_untracked();
         assert!(ctl.maybe_mark_changes_read(&cx));
         assert!(!cx.store.model.borrow().threads[0].has_unread_changes);
+        assert!(cx.store.signals.workspace_rev.get_untracked() > ws_rev_before);
+        assert!(cx.store.signals.sidebar_rev.get_untracked() > sb_rev_before);
     });
     owner.dispose();
 
     // Registry entry MUST have been evicted automatically on `app_owner` disposal (`P2-14`)!
     let after_count = CONTROLLERS.with(|reg| reg.borrow().len());
     assert_eq!(after_count, before_count);
+}
+
+#[test]
+fn worktree_git_auto_refreshes_on_active_thread_switch_and_remote_diff_reentry_refreshes() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let base = std::env::temp_dir().join(format!("sb-wo211-git-switch-{}", std::process::id()));
+        let dir_a = base.join("repo_a");
+        let dir_b = base.join("repo_b");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir_a).expect("create dir_a");
+        std::fs::create_dir_all(&dir_b).expect("create dir_b");
+        let dir_a_str = dir_a.to_string_lossy().to_string();
+        let dir_b_str = dir_b.to_string_lossy().to_string();
+
+        let mut model = WorkbenchStore::empty_state();
+        model.workspaces.push(WorkspaceProject {
+            id: "ws-a".to_owned(),
+            name: "RepoA".to_owned(),
+            path: dir_a_str.clone(),
+            short_badge: "A".to_owned(),
+            last_active_label: "刚刚".to_owned(),
+            worktree_policy: WorktreePolicy::default(),
+            is_unity_project: false,
+        });
+        model.workspaces.push(WorkspaceProject {
+            id: "ws-b".to_owned(),
+            name: "RepoB".to_owned(),
+            path: dir_b_str.clone(),
+            short_badge: "B".to_owned(),
+            last_active_label: "刚刚".to_owned(),
+            worktree_policy: WorktreePolicy::default(),
+            is_unity_project: false,
+        });
+        model
+            .threads
+            .push(make_basic_thread("thr-a", "ws-a", "线程 A"));
+        model
+            .threads
+            .push(make_basic_thread("thr-b", "ws-b", "线程 B"));
+        model.active_thread_id = Some("thr-a".to_owned());
+
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, dispatched) = make_test_ctx(model, aux, cards);
+        install(&cx);
+        let ctl = controller_for_store(&cx.store);
+
+        // Open `Review(Diff)` in `WorktreeGit` mode and mount the reactive shell.
+        cx.store.signals.right_panel_open.set(true);
+        cx.store
+            .signals
+            .right_panel_route
+            .set(RightPanelRoute::Review(ReviewSubTab::Diff));
+        cx.store
+            .signals
+            .active_thread
+            .set(ActiveThreadSignal::local("thr-a"));
+        ctl.diff_section_mode.set(DiffSectionMode::WorktreeGit);
+
+        let _el = mount(cx.clone());
+        assert_eq!(
+            ctl.git_snapshot_scope.borrow().as_ref(),
+            Some(&("thr-a".to_owned(), dir_a_str))
+        );
+        assert!(ctl.git_snapshot.borrow().is_some());
+        let gen_after_a = ctl.git_request_gen.get();
+
+        // P1-5 regression: switching active thread from A to B while staying in `WorktreeGit`
+        // MUST automatically refresh and populate thread B's snapshot instead of getting stuck at None!
+        cx.store.model.borrow_mut().active_thread_id = Some("thr-b".to_owned());
+        cx.store
+            .signals
+            .active_thread
+            .set(ActiveThreadSignal::local("thr-b"));
+        assert!(ctl.git_request_gen.get() > gen_after_a);
+        assert_eq!(
+            ctl.git_snapshot_scope.borrow().as_ref(),
+            Some(&("thr-b".to_owned(), dir_b_str))
+        );
+        assert!(ctl.git_snapshot.borrow().is_some());
+        assert!(ctl.git_refreshing_scope.borrow().is_none());
+
+        // §3-3 regression: leaving `Review(Diff)` and re-entering triggers a fresh remote diff load.
+        cx.store.model.borrow_mut().active_remote_thread =
+            Some(make_remote_thread_state("peer-re", "sw-re", "rthr-re"));
+        cx.store
+            .signals
+            .active_thread
+            .set(ActiveThreadSignal::remote("peer-re", "rthr-re"));
+        let count_load_remote = || {
+            dispatched
+                .borrow()
+                .iter()
+                .filter(|intent| {
+                    matches!(
+                        intent,
+                        UiIntent::DispatchCore(cmd) if matches!(
+                            cmd.as_ref(),
+                            UiCommand::LoadRemoteThreadChanges { host_id, thread_id, .. }
+                                if host_id == "peer-re" && thread_id == "rthr-re"
+                        )
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_load_remote(), 1);
+
+        // Leave Review(Diff) -> re-enter Review(Diff) -> dispatches fresh load (count == 2).
+        cx.store
+            .signals
+            .right_panel_route
+            .set(RightPanelRoute::Files(FilesSubTab::Library));
+        cx.store
+            .signals
+            .right_panel_route
+            .set(RightPanelRoute::Review(ReviewSubTab::Diff));
+        assert_eq!(count_load_remote(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    });
+    owner.dispose();
 }

@@ -1151,6 +1151,7 @@ fn render_pending_detail_view(
                                     "已提交拒绝决定",
                                 );
                                 if !key_reject.remote {
+                                    ctl_reject.finish_local_pending_submit(&key_reject);
                                     ctl_reject.clear_selected_pending();
                                 }
                             })
@@ -1213,6 +1214,7 @@ fn render_pending_detail_view(
                             "已提交批准请求",
                         );
                         if !key_approve.remote {
+                            ctl_approve.finish_local_pending_submit(&key_approve);
                             ctl_approve.clear_selected_pending();
                         }
                     })

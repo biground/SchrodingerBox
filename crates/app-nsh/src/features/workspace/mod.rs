@@ -168,6 +168,7 @@ pub struct WorkspaceController {
     pub remote_changes_denied: RefCell<Option<(String, String)>>,
     pub requested_remote_changes_key: RefCell<Option<(String, String)>>,
     pub git_snapshot_scope: RefCell<Option<(String, String)>>,
+    pub git_refreshing_scope: RefCell<Option<(String, String)>>,
     pub git_request_gen: Cell<u64>,
     pub git_snapshot: RefCell<Option<Result<GitSnapshot, String>>>,
     pub selected_git_row: RefCell<Option<GitRow>>,
@@ -235,6 +236,7 @@ impl WorkspaceController {
             remote_changes_denied: RefCell::new(None),
             requested_remote_changes_key: RefCell::new(None),
             git_snapshot_scope: RefCell::new(None),
+            git_refreshing_scope: RefCell::new(None),
             git_request_gen: Cell::new(0),
             git_snapshot: RefCell::new(None),
             selected_git_row: RefCell::new(None),
@@ -382,7 +384,6 @@ impl WorkspaceController {
     pub fn clear_selected_pending(&self) {
         self.pending_compare.borrow_mut().primary = None;
         *self.pending_expanded_reason.borrow_mut() = None;
-        *self.pending_submitting.borrow_mut() = None;
         self.bump_local();
     }
 
@@ -442,13 +443,22 @@ impl WorkspaceController {
 
     pub fn begin_pending_submit(&self, key: PendingTarget) -> bool {
         let mut slot = self.pending_submitting.borrow_mut();
-        if slot.as_ref() == Some(&key) {
+        if slot.is_some() {
             return false;
         }
         *slot = Some(key);
         drop(slot);
         self.bump_local();
         true
+    }
+
+    pub fn finish_local_pending_submit(&self, key: &PendingTarget) {
+        if !key.remote {
+            let mut slot = self.pending_submitting.borrow_mut();
+            if slot.as_ref() == Some(key) {
+                *slot = None;
+            }
+        }
     }
 
     // ---- Confirmed Diff, Remote Changes & Worktree Git ----
@@ -490,10 +500,29 @@ impl WorkspaceController {
             let _ = model.mark_thread_changes_read(&tid);
             tid
         };
+        let next_ws = cx
+            .store
+            .signals
+            .workspace_rev
+            .get_untracked()
+            .saturating_add(1);
+        cx.store.signals.workspace_rev.set(next_ws);
+        let next_sb = cx
+            .store
+            .signals
+            .sidebar_rev
+            .get_untracked()
+            .saturating_add(1);
+        cx.store.signals.sidebar_rev.set(next_sb);
+        self.bump_local();
         cx.dispatch(UiIntent::DispatchCore(Box::new(
             UiCommand::MarkChangesRead { thread_id: tid },
         )));
         true
+    }
+
+    pub fn clear_remote_changes_visit_key(&self) {
+        *self.requested_remote_changes_key.borrow_mut() = None;
     }
 
     /// Loads confirmed remote thread changes via `UiCommand::LoadRemoteThreadChanges` when the
@@ -599,9 +628,34 @@ impl WorkspaceController {
         self.git_request_gen
             .set(self.git_request_gen.get().saturating_add(1));
         *self.git_snapshot_scope.borrow_mut() = next_scope;
+        *self.git_refreshing_scope.borrow_mut() = None;
         *self.git_snapshot.borrow_mut() = None;
         *self.selected_git_row.borrow_mut() = None;
         self.preflight.bump_git_epoch();
+        true
+    }
+
+    /// Automatically loads the active local thread's Worktree Git snapshot when viewing
+    /// `Review(Diff)` in `WorktreeGit` mode and no snapshot or in-flight request exists for the
+    /// current `(thread_id, dir)` scope (`P1-5`).
+    pub fn ensure_worktree_git_loaded_if_needed(&self, cx: &FeatureCtx) -> bool {
+        if !cx.store.signals.right_panel_open.get_untracked()
+            || cx.store.signals.right_panel_route.get_untracked()
+                != RightPanelRoute::Review(ReviewSubTab::Diff)
+            || self.diff_section_mode.get_untracked() != DiffSectionMode::WorktreeGit
+        {
+            return false;
+        }
+        let Some(scope) = self.current_git_scope(&cx.store) else {
+            return false;
+        };
+        let already_loaded = *self.git_snapshot_scope.borrow() == Some(scope.clone())
+            && self.git_snapshot.borrow().is_some();
+        let already_refreshing = *self.git_refreshing_scope.borrow() == Some(scope);
+        if already_loaded || already_refreshing {
+            return false;
+        }
+        self.refresh_git(cx, None);
         true
     }
 
@@ -629,6 +683,7 @@ impl WorkspaceController {
         let Some(scope) = self.current_git_scope(&cx.store) else {
             *self.git_snapshot.borrow_mut() = None;
             *self.git_snapshot_scope.borrow_mut() = None;
+            *self.git_refreshing_scope.borrow_mut() = None;
             self.bump_local();
             return;
         };
@@ -637,6 +692,7 @@ impl WorkspaceController {
             let model = cx.store.model.borrow();
             model.draft_annotations_for(Some(&tid)).to_vec()
         };
+        *self.git_refreshing_scope.borrow_mut() = Some(scope.clone());
 
         if nsh_core::element::try_os().is_some() {
             let ctl = controller_for_store(&cx.store);
@@ -666,6 +722,9 @@ impl WorkspaceController {
                     (snap_res, checks)
                 })
                 .await;
+                if ctl.git_request_gen.get() == req_gen {
+                    *ctl.git_refreshing_scope.borrow_mut() = None;
+                }
                 if let Ok((snap_res, checks)) = res {
                     if ctl.git_request_gen.get() != req_gen
                         || ctl.current_git_scope(&cx_bg.store).as_ref() != Some(&scope)
@@ -681,6 +740,7 @@ impl WorkspaceController {
             });
         } else {
             let snap_res = git_snapshot(&dir, effective_row.as_ref());
+            *self.git_refreshing_scope.borrow_mut() = None;
             if self.git_request_gen.get() != req_gen
                 || self.current_git_scope(&cx.store).as_ref() != Some(&scope)
             {
@@ -1522,6 +1582,22 @@ pub fn install(cx: &FeatureCtx) {
             CoreEvent::RemoteThreadChangesLoaded {
                 host_id, thread_id, ..
             } => {
+                // Allow a subsequent visit to `Review(Diff)` to refresh remote changes if we are
+                // not currently viewing `Review(Diff)` (while avoiding re-trigger loops when
+                // `workspace_rev` bumps during an active Diff view, `§3-3`).
+                let viewing_diff = ui.signals.right_panel_open.get_untracked()
+                    && ui.signals.right_panel_route.get_untracked()
+                        == RightPanelRoute::Review(ReviewSubTab::Diff);
+                if !viewing_diff {
+                    let clear_req = ctl_obs
+                        .requested_remote_changes_key
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(h, t)| h == host_id && t == thread_id);
+                    if clear_req {
+                        *ctl_obs.requested_remote_changes_key.borrow_mut() = None;
+                    }
+                }
                 let mut denied = ctl_obs.remote_changes_denied.borrow_mut();
                 if denied
                     .as_ref()
@@ -1652,13 +1728,24 @@ pub fn install(cx: &FeatureCtx) {
                 }
             }
             CoreEvent::TurnChangesUpdated { thread_id, .. } => {
-                // P1-2: bump preflight git epoch when confirmed turn changes update.
+                // P1-2 & P1-5: bump preflight git epoch and refresh WorktreeGit snapshot if active.
                 ctl_obs.preflight.bump_git_epoch();
                 ctl_obs
                     .marked_changes_read_threads
                     .borrow_mut()
                     .remove(thread_id);
-                ctl_obs.bump_local();
+                let matches_git_thread = ctl_obs
+                    .git_snapshot_scope
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(tid, _)| tid == thread_id);
+                if matches_git_thread {
+                    *ctl_obs.git_snapshot.borrow_mut() = None;
+                    *ctl_obs.git_refreshing_scope.borrow_mut() = None;
+                }
+                if !ctl_obs.ensure_worktree_git_loaded_if_needed(&cx_obs) {
+                    ctl_obs.bump_local();
+                }
             }
             CoreEvent::DraftSaved { draft_key, .. } => {
                 ctl_obs.preflight.invalidate_draft(draft_key);

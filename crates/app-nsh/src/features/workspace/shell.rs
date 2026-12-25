@@ -65,7 +65,13 @@ pub fn mount_workspace_shell(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
                     let _ = ctl_eff.request_remote_thread_changes_if_eligible(&cx_eff);
                 } else if diff_mode == DiffSectionMode::ConfirmedChanges {
                     let _ = ctl_eff.maybe_mark_changes_read(&cx_eff);
+                } else if diff_mode == DiffSectionMode::WorktreeGit {
+                    let _ = ctl_eff.ensure_worktree_git_loaded_if_needed(&cx_eff);
                 }
+            } else {
+                // Leaving `Review(Diff)` or closing the right panel clears the per-visit remote
+                // changes dedup key so re-entering Diff refreshes cleanly without looping (`§3-3`).
+                ctl_eff.clear_remote_changes_visit_key();
             }
         });
     }
