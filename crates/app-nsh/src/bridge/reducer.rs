@@ -579,7 +579,6 @@ pub fn reduce(
                     });
                     ui.notify_recovery_target(Some(tid.clone()), None, None);
                     let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
-                    prune_remote_disambiguation_effects(effects, None, None, None);
                     for (req, sw_id) in drain_remote_pages_and_prune_backpressure(ui, None, true) {
                         effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
                             &req,
@@ -587,6 +586,7 @@ pub fn reduce(
                             "远端会话视图已切换或关闭，历史分页已取消",
                         )));
                     }
+                    prune_remote_page_effects(ui, effects);
                     let pref_key = local_thread_pref_key(&tid);
                     let _ = clear_thread_unread_preference(&pref_key);
                     if !ui.open_and_activate_session_tab(pref_key) {
@@ -653,8 +653,7 @@ pub fn reduce(
                     dirty.transient = true;
                 }
                 // C01 + G01: switching to an active local thread closes any remote view; drain all
-                // tracked remote pagination waits and prune pending disambiguation confirms.
-                prune_remote_disambiguation_effects(effects, None, None, None);
+                // tracked remote pagination waits and prune pending remote page effects.
                 for (req, sw_id) in drain_remote_pages_and_prune_backpressure(ui, None, true) {
                     effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
                         &req,
@@ -662,6 +661,7 @@ pub fn reduce(
                         "远端会话视图已切换或关闭，历史分页已取消",
                     )));
                 }
+                prune_remote_page_effects(ui, effects);
                 // R2-04: invalidate/re-queue any in-flight Transcript pagination whose cursor no
                 // longer matches the newly landed transcript window boundaries.
                 reconcile_transcript_pagination_on_window_replace(ui, &tid, effects);
@@ -2194,7 +2194,6 @@ pub fn reduce(
             // remote views & stream scope!
             if !revoked_hosts.is_empty() {
                 ui.clear_remote_opens_for_hosts(&revoked_hosts);
-                prune_remote_disambiguation_effects(effects, None, None, Some(&revoked_hosts));
                 for (req, sw_id) in
                     drain_remote_pages_for_hosts_and_prune_backpressure(ui, &revoked_hosts, false)
                 {
@@ -2204,6 +2203,7 @@ pub fn reduce(
                         "远端主机已吊销，历史分页已取消",
                     )));
                 }
+                prune_remote_page_effects(ui, effects);
                 if ui.remove_remote_hosts_from_session_tabs_authoritative(&revoked_hosts) {
                     dirty.session_tabs = true;
                 }
@@ -2315,6 +2315,7 @@ pub fn reduce(
                     "远端主机已移除，历史分页已取消",
                 )));
             }
+            prune_remote_page_effects(ui, effects);
             let _ = ui.remove_remote_hosts_from_session_tabs_authoritative(&removed_hosts);
             let prefix = format!("remote:{host_id}:");
             let _ = clear_unread_prefix_preference(&prefix);
@@ -2762,8 +2763,7 @@ pub fn reduce(
                                 }
                             }
                             // C01 + G01: fresh remote view snapshot replaces the active remote window;
-                            // drain all prior remote pagination waits and prune pending confirms.
-                            prune_remote_disambiguation_effects(effects, None, None, None);
+                            // drain all prior remote pagination waits and prune pending remote page effects.
                             for (req, sw_opt) in
                                 drain_remote_pages_and_prune_backpressure(ui, None, true)
                             {
@@ -2773,6 +2773,7 @@ pub fn reduce(
                                     "远端会话视图已切换或重新打开，历史分页已取消",
                                 )));
                             }
+                            prune_remote_page_effects(ui, effects);
                             if matched_pending_create.is_some() {
                                 // R2-03: transition `latest_selection` from remote `NewThread` -> concrete remote `Thread`!
                                 let next_gen = ui.next_request_generation();
@@ -3137,7 +3138,7 @@ pub fn reduce(
                     (decision, prune_bp, next_cmd)
                 };
                 if let Some((ph, pt, pdir, pcursor)) = prune_confirm_bp {
-                    prune_remote_disambiguation_effects(effects, Some(&ph), Some(&pt), None);
+                    prune_remote_page_effects(ui, effects);
                     ui.pending_backpressure.borrow_mut().retain(|entry| {
                         !matches!(
                             &entry.command,
@@ -3195,8 +3196,7 @@ pub fn reduce(
             let _ = ui.consume_opened_remote_stream(&host_id, &thread_id);
             let _ = ui.consume_uncertain_opened_stream(&host_id, &thread_id);
             // C01 + G01: always drain any tracked remote pagination waits and prune pending
-            // disambiguation confirm effects for the closed view.
-            prune_remote_disambiguation_effects(effects, Some(&host_id), Some(&thread_id), None);
+            // remote page / disambiguation confirm effects for the closed view.
             for (req, sw_id) in
                 drain_remote_pages_for_target_and_prune_backpressure(ui, &host_id, &thread_id, true)
             {
@@ -3206,6 +3206,7 @@ pub fn reduce(
                     "远端会话视图已关闭，历史分页已取消",
                 )));
             }
+            prune_remote_page_effects(ui, effects);
             if ui
                 .model
                 .borrow_mut()
@@ -3634,7 +3635,9 @@ pub fn reduce(
                     ImportOutcomeAttribution::ActiveBatch { .. }
                     | ImportOutcomeAttribution::Unattributed => {
                         tr.import_terminal_failure = None;
-                        tr.last_import_dispatch_receipt = None;
+                        if !receipt_is_queued_unaccepted {
+                            tr.last_import_dispatch_receipt = None;
+                        }
                         tr.accepted_in_flight_import_seq = None;
                         tr.import_lagged_while_in_flight = false;
                         tr.import_uncertain_outcome = None;
@@ -4334,7 +4337,7 @@ pub fn reduce(
                         suppress_isolated_page_observer = true;
                     }
                     if let Some((ph, pt, pdir, pcursor)) = prune_confirm_bp {
-                        prune_remote_disambiguation_effects(effects, Some(&ph), Some(&pt), None);
+                        prune_remote_page_effects(ui, effects);
                         ui.pending_backpressure.borrow_mut().retain(|entry| {
                             !matches!(
                                 &entry.command,
@@ -4400,29 +4403,33 @@ pub fn reduce(
     }
 }
 
-/// Immediately prunes any not-yet-dispatched `DispatchRemoteDisambiguationConfirm` effects
-/// from the current batch's `effects` once the underlying disambiguating pending slot has been
-/// settled or drained (`G01`).
-fn prune_remote_disambiguation_effects(
-    effects: &mut Vec<EffectRequest>,
-    host_id: Option<&str>,
-    thread_id: Option<&str>,
-    hosts: Option<&[String]>,
-) {
+/// Immediately prunes any not-yet-dispatched remote page effects (both
+/// `DispatchRemoteDisambiguationConfirm` and ordinary `DispatchCommand(LoadRemoteTranscriptPage)`)
+/// whose backing slot in `PageCoordinatorState` has already been settled or drained (`G01`, `P1-1`, `P2-3`).
+fn prune_remote_page_effects(ui: &UiStore, effects: &mut Vec<EffectRequest>) {
+    let coord = ui.page_coordinator.borrow();
     effects.retain(|eff| match eff {
         EffectRequest::DispatchRemoteDisambiguationConfirm {
-            host_id: h,
-            thread_id: t,
+            host_id,
+            thread_id,
+            direction,
+            generation,
             ..
-        } => {
-            if let Some(hs) = hosts {
-                !hs.iter().any(|target| target == h)
-            } else if let (Some(th), Some(tt)) = (host_id, thread_id) {
-                !(h == th && t == tt)
-            } else {
-                false
+        } => coord.has_remote_disambiguating_pending(host_id, thread_id, *direction, *generation),
+        EffectRequest::DispatchCommand(cmd) => match &**cmd {
+            UiCommand::LoadRemoteTranscriptPage {
+                host_id,
+                thread_id,
+                before_seq,
+                after_seq,
+                ..
+            } => {
+                let (dir, cursor) =
+                    super::dispatch::remote_page_direction_and_cursor(*before_seq, *after_seq);
+                coord.has_remote_pending_slot(host_id, thread_id, dir, cursor)
             }
-        }
+            _ => true,
+        },
         _ => true,
     });
 }
@@ -5058,7 +5065,6 @@ fn reconcile_authoritative_paired_peers(
             dirty.workspace = true;
         }
         ui.clear_remote_opens_for_hosts(&invalid_hosts);
-        prune_remote_disambiguation_effects(effects, None, None, Some(&invalid_hosts));
         for (req, sw_id) in
             drain_remote_pages_for_hosts_and_prune_backpressure(ui, &invalid_hosts, false)
         {
@@ -5068,6 +5074,7 @@ fn reconcile_authoritative_paired_peers(
                 "远端主机已移除或吊销，历史分页已取消",
             )));
         }
+        prune_remote_page_effects(ui, effects);
         if ui.remove_remote_hosts_from_session_tabs_authoritative(&invalid_hosts) {
             dirty.session_tabs = true;
         }
@@ -5444,7 +5451,25 @@ pub fn apply_ui_effect_immediate(ui: &UiStore, effect: EffectRequest) {
             ui.signals.toast_rev.set(next);
         }
         EffectRequest::DispatchCommand(cmd) => {
-            let _ = super::dispatch::dispatch_core_command(ui, *cmd);
+            let allow = match &*cmd {
+                UiCommand::LoadRemoteTranscriptPage {
+                    host_id,
+                    thread_id,
+                    before_seq,
+                    after_seq,
+                    ..
+                } => {
+                    let (dir, cursor) =
+                        super::dispatch::remote_page_direction_and_cursor(*before_seq, *after_seq);
+                    ui.page_coordinator
+                        .borrow()
+                        .has_remote_pending_slot(host_id, thread_id, dir, cursor)
+                }
+                _ => true,
+            };
+            if allow {
+                let _ = super::dispatch::dispatch_core_command(ui, *cmd);
+            }
         }
         EffectRequest::DispatchRemoteDisambiguationConfirm {
             host_id,

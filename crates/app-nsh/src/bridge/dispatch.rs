@@ -337,7 +337,7 @@ pub(crate) fn notify_failed_pages(
     }
 }
 
-fn remote_page_direction_and_cursor(
+pub(crate) fn remote_page_direction_and_cursor(
     before_seq: Option<i64>,
     after_seq: Option<i64>,
 ) -> (PageDirection, i64) {
@@ -509,15 +509,20 @@ pub(crate) fn dispatch_solicited_interaction_reconcile(
 /// Safe read-only state verification trigger exposed to interaction cards (`C06`, `C07`, `E05`, `F13`).
 /// Never replays any write command (`ResolveApproval` / `ResolveQuestion` / `ResolveRemoteInteraction`).
 pub fn request_manual_interaction_reconcile(ui: &UiStore, key: &SharedInteractionKey) -> bool {
-    if *ui.transport_disconnected.borrow() || *ui.event_channel_closed.borrow() {
+    if *ui.transport_disconnected.borrow()
+        || *ui.event_channel_closed.borrow()
+        || !has_live_command_transport(ui)
+    {
+        return false;
+    }
+    if let Some(ref host_id) = key.host_id
+        && !ui.is_remote_host_valid_for_open(host_id)
+    {
         return false;
     }
     let ticket = ui.next_reconcile_ticket();
     ui.record_manual_reconcile_ticket(ticket);
     if let Some(ref host_id) = key.host_id {
-        if !ui.is_remote_host_valid_for_open(host_id) {
-            return false;
-        }
         // E05 + H11: when manually refreshing a remote card that is not the currently viewed remote
         // thread, explicitly switch `latest_selection` to `(host_id, thread_id)` and invalidate
         // both stale local Transcript pagination and remote pagination cleanly.
@@ -1700,8 +1705,10 @@ where
         }
     }
 
-    // G01: before sending any `LoadRemoteTranscriptPage` (including disambiguation confirm reads
-    // or queued successors), verify its pending slot still exists in `remote_pending_dispatch_pages`.
+    // G01 + R-213m P1-1: before sending any `LoadRemoteTranscriptPage` (including disambiguation
+    // confirm reads or queued successors), verify its pending slot still exists in
+    // `remote_pending_dispatch_pages`. If already settled or drained, silently skip as a no-op
+    // (`0` sends, NEVER returning `Disconnected` or triggering global transport-disconnect cleanup!).
     if let UiCommand::LoadRemoteTranscriptPage {
         host_id,
         thread_id,
@@ -1716,7 +1723,7 @@ where
             .borrow()
             .has_remote_pending_slot(host_id, thread_id, dir, cursor)
         {
-            return Err(CommandSendError::Disconnected);
+            return Ok(SendDisposition::Coalesced);
         }
     }
 

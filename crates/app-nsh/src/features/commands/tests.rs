@@ -3349,10 +3349,11 @@ fn e07_late_uncertain_import_batch_a_never_settles_or_steals_focus_from_active_b
                 skipped_samples: Vec::new(),
             }),
         );
-        state
-            .import_sessions
-            .borrow_mut()
-            .toggle_selection(HarnessKind::Codex, "ext-b");
+        {
+            let mut imp = state.import_sessions.borrow_mut();
+            imp.selected_keys.clear();
+            imp.toggle_selection(HarnessKind::Codex, "ext-b");
+        }
         submit_import_selected_sessions(&h.cx, &state);
         assert!(state.import_sessions.borrow().importing);
         let b_origin = state.import_sessions.borrow().import_origin_target.clone();

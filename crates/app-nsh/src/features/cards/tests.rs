@@ -4700,7 +4700,7 @@ fn g03_recovery_pinned_hydration_blocks_same_batch_before_dispatch_and_refetches
         &store,
         vec![SubscriberFrame::Event(SequencedEvent {
             seq: 7,
-            event: CoreEvent::InitialStateLoaded(make_snap(vec![thr_page0])),
+            event: CoreEvent::InitialStateLoaded(make_snap(vec![thr_page0.clone()])),
         })],
         6,
     );
@@ -4712,7 +4712,7 @@ fn g03_recovery_pinned_hydration_blocks_same_batch_before_dispatch_and_refetches
         vec![SubscriberFrame::Event(SequencedEvent {
             seq: 8,
             event: CoreEvent::PinnedThreadsHydrated {
-                threads: vec![thr_a],
+                threads: vec![thr_a.clone()],
             },
         })],
         7,
@@ -4738,6 +4738,113 @@ fn g03_recovery_pinned_hydration_blocks_same_batch_before_dispatch_and_refetches
     assert!(
         store.interaction_submission_state(&key_b).is_none(),
         "G03: archived/absent B must clear its lingering local interaction lock"
+    );
+
+    // Sub-case 2c (R-213m P1-2): `prefs` contains `{A, B}`, `InitialStateLoaded` page 0 directly
+    // contains active `A` while `B` is archived (holding an accepted uncertain local approval lock):
+    // `HydratePinnedThreads([A, B])` returns `[A]` -> MUST NOT be dropped as `DropStale` by E04!
+    // Emits 1 bounded refetch `[B]` -> returns `[]` -> cleanly reaches `Idle` with 0 timeout,
+    // `pending_initial_hydration == false`, `B`'s lock cleared, and `B`'s archived tab pruned!
+    let mut prefs_2c = UiPreferences::default();
+    prefs_2c.pinned_threads.insert("local:thr-g03-a".to_owned());
+    prefs_2c.session_tabs.push("local:thr-g03-a".to_owned());
+    prefs_2c.session_tabs.push("local:thr-g03-b".to_owned());
+    crate::theme::preferences::reset_test_ui_preferences(prefs_2c);
+    store.model.borrow_mut().threads.push(thr_b);
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-g03-b".to_owned(),
+            interaction_id: "ia-g03-b".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_b),
+        Some(SharedSubmissionState::InFlight)
+    );
+    let lag3 = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Lagged {
+            missed_from_seq: 10,
+        }],
+        9,
+    );
+    for rcmd in lag3.post_ack_commands {
+        let _ = dispatch_recovery_command(&store, rcmd);
+    }
+    let init3 = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 11,
+            event: CoreEvent::InitialStateLoaded(make_snap(vec![thr_page0, thr_a.clone()])),
+        })],
+        10,
+    );
+    assert_eq!(init3.recovery_commands.len(), 1);
+    for rcmd in init3.recovery_commands {
+        let _ = dispatch_recovery_command(&store, rcmd);
+    }
+    sent_hydrates.borrow_mut().clear();
+    // Core filters archived B and returns `[A]` (where A was already on page 0!).
+    let hyd3 = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 12,
+            event: CoreEvent::PinnedThreadsHydrated {
+                threads: vec![thr_a],
+            },
+        })],
+        11,
+    );
+    assert_eq!(
+        hyd3.recovery_commands.len(),
+        1,
+        "P1-2: [A] matching requested_recovery_hydrate_ids MUST NOT be dropped as DropStale; must emit 1 bounded [B] refetch"
+    );
+    for rcmd in hyd3.recovery_commands {
+        let _ = dispatch_recovery_command(&store, rcmd);
+    }
+    assert_eq!(
+        sent_hydrates.borrow().last(),
+        Some(&vec!["thr-g03-b".to_owned()])
+    );
+    // Refetch `[B]` returns `[]` -> immediate clean completion to Idle with 0 timeout!
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 13,
+            event: CoreEvent::PinnedThreadsHydrated {
+                threads: Vec::new(),
+            },
+        })],
+        12,
+    );
+    assert_eq!(
+        drv.borrow().recovery.stage,
+        RecoveryStage::Idle,
+        "P1-2: recovery must reach Idle cleanly without waiting for timeout"
+    );
+    assert!(
+        !*store.pending_initial_hydration.borrow(),
+        "P1-2: pending_initial_hydration must reset to false on completion"
+    );
+    assert!(
+        store.interaction_submission_state(&key_b).is_none(),
+        "P1-2: archived B's lingering local approval lock must be cleared"
+    );
+    assert!(
+        !store
+            .session_tabs
+            .borrow()
+            .tabs
+            .iter()
+            .any(|k| k == "local:thr-g03-b"),
+        "P1-2: archived B's stale session tab must be pruned on completion"
     );
 }
 

@@ -4063,18 +4063,31 @@ impl UiStore {
         ticket: u64,
     ) {
         let mut tr = self.transient.borrow_mut();
-        let q = tr
-            .accepted_remote_reconcile_opens
-            .entry((host_id, thread_id))
-            .or_default();
-        if let Some((front_skip, front_ticket)) = q.front_mut()
-            && *front_skip == 0
-        {
-            *front_ticket = (*front_ticket).max(ticket);
-            return;
-        }
-        if !q.iter().any(|(_, t)| *t == ticket) {
-            q.push_front((0, ticket));
+        let coalesced = {
+            let q = tr
+                .accepted_remote_reconcile_opens
+                .entry((host_id, thread_id))
+                .or_default();
+            if let Some((front_skip, front_ticket)) = q.front_mut()
+                && *front_skip == 0
+            {
+                let old_t = *front_ticket;
+                let merged_t = old_t.max(ticket);
+                *front_ticket = merged_t;
+                Some((old_t, merged_t))
+            } else {
+                if !q.iter().any(|(_, t)| *t == ticket) {
+                    q.push_front((0, ticket));
+                }
+                None
+            }
+        };
+        if let Some((old_t, merged_t)) = coalesced {
+            let was_manual = tr.manual_reconcile_tickets.remove(&old_t)
+                || tr.manual_reconcile_tickets.contains(&ticket);
+            if was_manual {
+                tr.manual_reconcile_tickets.insert(merged_t);
+            }
         }
     }
 
@@ -4362,20 +4375,34 @@ impl UiStore {
         ticket: u64,
     ) {
         let mut tr = self.transient.borrow_mut();
-        let queue = tr
-            .accepted_remote_reconcile_opens
-            .entry((host_id, thread_id))
-            .or_default();
-        // H12: Core cancels superseded `OpenRemoteThread` streams, so coalesce consecutive
-        // `skip_prior_opens == 0` entries into the latest max ticket instead of stacking stale ones.
-        if skip_prior_opens == 0
-            && let Some((last_skip, last_ticket)) = queue.back_mut()
-            && *last_skip == 0
-        {
-            *last_ticket = (*last_ticket).max(ticket);
-            return;
+        // H12 + P2-4: Core cancels superseded `OpenRemoteThread` streams, so coalesce consecutive
+        // `skip_prior_opens == 0` entries into the latest max ticket while preserving manual
+        // refresh privilege if either ticket originated from manual card refresh.
+        let coalesced = {
+            let queue = tr
+                .accepted_remote_reconcile_opens
+                .entry((host_id, thread_id))
+                .or_default();
+            if skip_prior_opens == 0
+                && let Some((last_skip, last_ticket)) = queue.back_mut()
+                && *last_skip == 0
+            {
+                let old_t = *last_ticket;
+                let merged_t = old_t.max(ticket);
+                *last_ticket = merged_t;
+                Some((old_t, merged_t))
+            } else {
+                queue.push_back((skip_prior_opens, ticket));
+                None
+            }
+        };
+        if let Some((old_t, merged_t)) = coalesced {
+            let was_manual = tr.manual_reconcile_tickets.remove(&old_t)
+                || tr.manual_reconcile_tickets.contains(&ticket);
+            if was_manual {
+                tr.manual_reconcile_tickets.insert(merged_t);
+            }
         }
-        queue.push_back((skip_prior_opens, ticket));
     }
 
     /// Consumes one arriving `RemoteThreadOpened(host_id, thread_id)` against pending reconcile
@@ -5574,10 +5601,6 @@ impl UiStore {
             .iter()
             .flat_map(|b| b.external_ids.iter().cloned())
             .collect();
-        let has_uncertain_batches = tr
-            .accepted_import_batches
-            .iter()
-            .any(|b| b.marked_uncertain);
 
         let is_batch_compatible = |batch: &AcceptedImportBatch| -> bool {
             // Law B1: positive imported session-key veto.
@@ -5603,17 +5626,9 @@ impl UiStore {
                     }
                 }
             }
-            // Law B3: total item-count veto (strict equality whenever competing uncertain batches
-            // exist or when no positive session keys exist; when sole active batch has a positive
-            // key subset match, still reject outcomes exceeding its requested `item_count`).
-            if batch.item_count > 0 && outcome_total > 0 {
-                if has_uncertain_batches || outcome_keys.is_empty() {
-                    if outcome_total != batch.item_count {
-                        return false;
-                    }
-                } else if outcome_total > batch.item_count {
-                    return false;
-                }
+            // Law B3 (P2-1): strict total item-count hard veto across all cases.
+            if batch.item_count > 0 && outcome_total > 0 && outcome_total != batch.item_count {
+                return false;
             }
             true
         };

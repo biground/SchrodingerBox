@@ -319,6 +319,10 @@ pub struct RecoveryCoordinator {
     /// Expected local thread IDs requested during `RecoveryStage::AwaitingPinnedHydration` so
     /// unrelated delegated child thread summaries arriving mid-recovery never end the stage (`E04`).
     expected_recovery_hydrate_ids: BTreeSet<String>,
+    /// Full set of local thread IDs actually requested in the current `AwaitingPinnedHydration`
+    /// command (retaining page-0-covered IDs so a reply containing active page-0 targets while
+    /// remaining off-page targets are archived is never misclassified as unrelated by E04, `P1-2`).
+    requested_recovery_hydrate_ids: BTreeSet<String>,
     /// True after `AwaitingPinnedHydration` has emitted its single bounded refetch for remaining
     /// uncovered target IDs following a partial `PinnedThreadsHydrated` summary (`G03`).
     recovery_hydrate_partial_refetched: bool,
@@ -365,6 +369,7 @@ impl Default for RecoveryCoordinator {
             last_accepted_hydrate_reconcile_ticket: None,
             last_matched_hydrate_permit: None,
             expected_recovery_hydrate_ids: BTreeSet::new(),
+            requested_recovery_hydrate_ids: BTreeSet::new(),
             recovery_hydrate_partial_refetched: false,
             last_recovery_hydrate_partial: false,
             last_recovery_hydrate_absent_ids: Vec::new(),
@@ -594,10 +599,11 @@ impl RecoveryCoordinator {
     }
 
     /// Appends extra uncertain local thread IDs merged into `AwaitingPinnedHydration`'s
-    /// `HydratePinnedThreads` command so recovery accepts them (`E04`).
+    /// `HydratePinnedThreads` command so recovery accepts them (`E04`, `P1-2`).
     pub fn add_expected_recovery_hydrate_ids(&mut self, ids: &[String]) {
         for id in ids {
             self.expected_recovery_hydrate_ids.insert(id.clone());
+            self.requested_recovery_hydrate_ids.insert(id.clone());
         }
     }
 
@@ -969,14 +975,17 @@ impl RecoveryCoordinator {
                 };
                 self.last_recovery_hydrate_partial = false;
                 self.last_recovery_hydrate_absent_ids.clear();
-                // E04: during `AwaitingPinnedHydration`, ignore unrelated unsolicited delegated
-                // child summaries whose thread IDs have ZERO intersection with the requested
-                // recovery hydration set (never prematurely advance or drain stale counters!).
+                // E04 + R-213m P1-2: during `AwaitingPinnedHydration`, ignore unrelated unsolicited
+                // delegated child summaries whose thread IDs intersect NEITHER the requested
+                // hydration IDs (including active page-0 members when off-page members are archived)
+                // NOR the remaining expected IDs!
                 if !threads.is_empty()
-                    && !self.expected_recovery_hydrate_ids.is_empty()
-                    && threads
-                        .iter()
-                        .all(|t| !self.expected_recovery_hydrate_ids.contains(&t.id))
+                    && (!self.requested_recovery_hydrate_ids.is_empty()
+                        || !self.expected_recovery_hydrate_ids.is_empty())
+                    && threads.iter().all(|t| {
+                        !self.requested_recovery_hydrate_ids.contains(&t.id)
+                            && !self.expected_recovery_hydrate_ids.contains(&t.id)
+                    })
                 {
                     return RecoveryEventDisposition::DropStale;
                 }
@@ -1289,6 +1298,7 @@ impl RecoveryCoordinator {
         self.block_unsolicited_idle_remote_reload = None;
         self.clear_solicited_idle_hydrate_tickets();
         self.expected_recovery_hydrate_ids.clear();
+        self.requested_recovery_hydrate_ids.clear();
         self.recovery_hydrate_partial_refetched = false;
         self.last_recovery_hydrate_partial = false;
         self.last_recovery_hydrate_absent_ids.clear();
@@ -1339,6 +1349,7 @@ impl RecoveryCoordinator {
         self.last_recovery_hydrate_absent_ids.clear();
         if !hydrate_ids.is_empty() {
             self.expected_recovery_hydrate_ids = hydrate_ids.iter().cloned().collect();
+            self.requested_recovery_hydrate_ids = hydrate_ids.iter().cloned().collect();
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
             self.stage = RecoveryStage::AwaitingPinnedHydration {
                 generation,
@@ -1353,6 +1364,7 @@ impl RecoveryCoordinator {
             });
         }
         self.expected_recovery_hydrate_ids.clear();
+        self.requested_recovery_hydrate_ids.clear();
         self.advance_to_active_thread_reload(generation)
     }
 
@@ -1376,6 +1388,7 @@ impl RecoveryCoordinator {
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
             let uncovered: Vec<String> =
                 self.expected_recovery_hydrate_ids.iter().cloned().collect();
+            self.requested_recovery_hydrate_ids = self.expected_recovery_hydrate_ids.clone();
             if !uncovered.is_empty() {
                 return Some(RecoveryCommand {
                     generation,
@@ -1387,6 +1400,7 @@ impl RecoveryCoordinator {
             }
         }
         self.expected_recovery_hydrate_ids.clear();
+        self.requested_recovery_hydrate_ids.clear();
         self.recovery_hydrate_partial_refetched = false;
         self.last_recovery_hydrate_partial = false;
         self.stage_command_state = StageCommandState::PendingDispatch;
@@ -1610,6 +1624,7 @@ impl RecoveryCoordinator {
         self.stale_local_to_drain.clear();
         self.stale_remote_to_drain.clear();
         self.expected_recovery_hydrate_ids.clear();
+        self.requested_recovery_hydrate_ids.clear();
         self.recovery_hydrate_partial_refetched = false;
         self.last_recovery_hydrate_partial = false;
         self.last_recovery_hydrate_absent_ids.clear();

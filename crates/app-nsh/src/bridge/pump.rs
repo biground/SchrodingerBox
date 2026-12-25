@@ -678,7 +678,29 @@ impl PumpDriver {
                     self.stopped = true;
                 }
                 EffectRequest::DispatchCommand(cmd) => {
-                    outcome.push_command(*cmd);
+                    // G01 + P1-1: re-verify live remote pending slot before pushing ordinary
+                    // `LoadRemoteTranscriptPage` successors to `outcome.commands` as well!
+                    let allow = match &*cmd {
+                        UiCommand::LoadRemoteTranscriptPage {
+                            host_id,
+                            thread_id,
+                            before_seq,
+                            after_seq,
+                            ..
+                        } => {
+                            let (dir, cursor) = super::dispatch::remote_page_direction_and_cursor(
+                                *before_seq,
+                                *after_seq,
+                            );
+                            ui.page_coordinator
+                                .borrow()
+                                .has_remote_pending_slot(host_id, thread_id, dir, cursor)
+                        }
+                        _ => true,
+                    };
+                    if allow {
+                        outcome.push_command(*cmd);
+                    }
                 }
                 EffectRequest::DispatchRemoteDisambiguationConfirm {
                     host_id,
@@ -6106,6 +6128,166 @@ mod wave2b_r2_tests {
                 assert!(
                     coord.remote_duplicate_twin_counts.len() <= 32,
                     "H10: remote_duplicate_twin_counts must stay strictly <= 32 even with active slots"
+                );
+            }
+
+            // 4. Sub-case D & E (R-213m P1-1): Same-batch `[P ok promoting queued Q, ThreadSelected(local)]`
+            //    AND `[P ok promoting queued Q, RemoteThreadClosed]`:
+            //    Q MUST be pruned from `out.commands` (0 sends), `transport_disconnected` MUST
+            //    stay `false`, NO `"core-disconnected"` Toast, and pre-queued approval/import locks
+            //    MUST stay intact; direct stale `dispatch_core_command(LoadRemoteTranscriptPage)`
+            //    also returns `Ok(Coalesced)` with 0 sends and 0 disconnect side effects!
+            for close_via_local_select in [true, false] {
+                let host = if close_via_local_select {
+                    "peer-g01d"
+                } else {
+                    "peer-g01e"
+                };
+                let tid = if close_via_local_select {
+                    "thr-g01d"
+                } else {
+                    "thr-g01e"
+                };
+                let mut m = make_remote_model(host, tid);
+                let local_thr = make_local_thread_with_window("thr-local-switch", 1, 10);
+                m.threads.push(local_thr.clone());
+                let ui = make_ui(m);
+                let sent_pages = Rc::new(Cell::new(0usize));
+                {
+                    let sp_c = Rc::clone(&sent_pages);
+                    *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                        if matches!(cmd, UiCommand::LoadRemoteTranscriptPage { .. }) {
+                            sp_c.set(sp_c.get() + 1);
+                        }
+                        Ok(SendDisposition::Queued)
+                    }));
+                }
+
+                // Pre-arm a queued approval lock to verify no fake disconnect wipes it!
+                let queued_key = crate::store::SharedInteractionKey {
+                    host_id: None,
+                    shared_workspace_id: None,
+                    thread_id: "thr-local-switch".to_owned(),
+                    interaction_id: "ia-keep".to_owned(),
+                };
+                let tok = ui
+                    .begin_interaction_submission_with_token(queued_key.clone())
+                    .expect("acquire keep lock");
+                ui.record_queued_approval_attempt(queued_key.clone(), tok);
+
+                // P(before=50) in flight, Q(before=40) queued.
+                handle_intent(
+                    &ui,
+                    UiIntent::DispatchCore(Box::new(UiCommand::LoadRemoteTranscriptPage {
+                        host_id: host.to_owned(),
+                        shared_workspace_id: Some("sw-g01".to_owned()),
+                        thread_id: tid.to_owned(),
+                        before_seq: Some(50),
+                        after_seq: None,
+                        limit: 10,
+                    })),
+                );
+                handle_intent(
+                    &ui,
+                    UiIntent::DispatchCore(Box::new(UiCommand::LoadRemoteTranscriptPage {
+                        host_id: host.to_owned(),
+                        shared_workspace_id: Some("sw-g01".to_owned()),
+                        thread_id: tid.to_owned(),
+                        before_seq: Some(40),
+                        after_seq: None,
+                        limit: 10,
+                    })),
+                );
+                sent_pages.set(0);
+
+                let second_event = if close_via_local_select {
+                    CoreEvent::ThreadSelected {
+                        thread: local_thr,
+                        tail_page: TranscriptPage {
+                            thread_id: "thr-local-switch".to_owned(),
+                            items: make_seq_items("loc", 1..=10),
+                            total_items: 10,
+                            earliest_seq: Some(1),
+                            latest_seq: Some(10),
+                            has_more: false,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        },
+                        draft: String::new(),
+                        usage: None,
+                    }
+                } else {
+                    CoreEvent::RemoteThreadClosed {
+                        host_id: host.to_owned(),
+                        thread_id: tid.to_owned(),
+                    }
+                };
+                let mut drv = PumpDriver::new();
+                let out = drv.process_frames(
+                    &ui,
+                    vec![
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 1,
+                            event: CoreEvent::RemoteThreadResynced {
+                                host_id: host.to_owned(),
+                                thread_id: tid.to_owned(),
+                                items: make_seq_items("g01de", 40..=49),
+                                latest_seq: Some(59),
+                                thread: None,
+                                pending_interactions: Vec::new(),
+                                reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+                            },
+                        }),
+                        SubscriberFrame::Event(SequencedEvent {
+                            seq: 2,
+                            event: second_event,
+                        }),
+                    ],
+                    1,
+                );
+                assert!(
+                    !out.commands
+                        .iter()
+                        .any(|c| matches!(c, UiCommand::LoadRemoteTranscriptPage { .. })),
+                    "P1-1: drained successor Q must be pruned from out.commands"
+                );
+                for cmd in out.commands {
+                    assert!(dispatch_core_command(&ui, cmd).is_ok());
+                }
+                // Even a direct stale dispatch of Q must return Ok(Coalesced) with 0 sends and
+                // ZERO global transport-disconnect side effects!
+                let stale_res = dispatch_core_command(
+                    &ui,
+                    UiCommand::LoadRemoteTranscriptPage {
+                        host_id: host.to_owned(),
+                        shared_workspace_id: Some("sw-g01".to_owned()),
+                        thread_id: tid.to_owned(),
+                        before_seq: Some(40),
+                        after_seq: None,
+                        limit: 10,
+                    },
+                );
+                assert!(matches!(stale_res, Ok(SendDisposition::Coalesced)));
+                assert_eq!(
+                    sent_pages.get(),
+                    0,
+                    "P1-1: drained successor Q must send 0 times"
+                );
+                assert!(
+                    !*ui.transport_disconnected.borrow(),
+                    "P1-1: drained remote page MUST NOT set transport_disconnected = true"
+                );
+                assert!(
+                    ui.toast
+                        .borrow()
+                        .current()
+                        .is_none_or(|t| !t.message.contains("后台核心已断开")),
+                    "P1-1: drained remote page MUST NOT emit core-disconnected Toast"
+                );
+                assert_eq!(
+                    ui.interaction_submission_state(&queued_key),
+                    Some(crate::store::SharedSubmissionState::InFlight),
+                    "P1-1: pre-queued approval lock MUST remain intact"
                 );
             }
         });
