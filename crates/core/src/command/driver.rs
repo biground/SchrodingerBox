@@ -1166,6 +1166,7 @@ pub(super) fn run_worker_loop(
     } else {
         db.get_peer_relay_url().ok().flatten()
     };
+    let initial_peer_relay_token = db.get_peer_relay_token().ok().flatten();
 
     let initial_long_session_policy = db.get_long_session_policy().unwrap_or_default();
     let initial_long_session_enabled_threads: HashSet<String> = db
@@ -1295,6 +1296,7 @@ pub(super) fn run_worker_loop(
         remote_stream_gen: 0,
         remote_watch_subscribers: HashMap::new(),
         peer_relay_url: initial_peer_relay_url,
+        peer_relay_token: initial_peer_relay_token,
         peer_relay_tls,
         peer_disable_direct_for_test,
         next_local_import_batch_id: 0,

@@ -260,8 +260,13 @@ pub struct SettingsWindow {
     prose_font_error: Option<String>,
     code_font_error: Option<String>,
     pairing_code_input: Entity<InputState>,
+    relay_link_input: Entity<InputState>,
+    relay_link_error: Option<String>,
     relay_url_input: Entity<InputState>,
     relay_url_guard: DraftFieldGuard<String>,
+    relay_token_input: Entity<InputState>,
+    relay_token_guard: DraftFieldGuard<String>,
+    relay_token_revealed: bool,
     custom_public_addr_input: Entity<InputState>,
     custom_public_addr: Option<String>,
     mcp_port_input: Entity<InputState>,
@@ -329,6 +334,7 @@ pub struct SettingsWindow {
 impl Drop for SettingsWindow {
     fn drop(&mut self) {
         self.monitor_live.stop();
+        self.relay_token_revealed = false;
         self.mcp_token_revealed = false;
         self.pending_rotate_mcp_token = false;
         self.pairing_countdown_task = None;
@@ -353,6 +359,7 @@ impl SettingsWindow {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let initial_relay = snapshot.peer_relay_url.clone().unwrap_or_default();
+        let initial_relay_token = snapshot.peer_relay_token.clone().unwrap_or_default();
         let prefs = current_ui_preferences(cx);
         let engine_probes = collect_engine_probes(cx);
         let initial_sampled_at = snapshot
@@ -403,12 +410,26 @@ impl SettingsWindow {
             grant_manual_model_inputs.insert(harness, gen_input);
             edit_grant_manual_model_inputs.insert(harness, edit_input);
         }
+        let relay_link_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("粘贴 sb-relay link 输出的 sbrelay://... 链接")
+                .clean_on_escape()
+        });
         let relay_url_input = cx.new(|cx| {
             let mut state = InputState::new(window, cx)
                 .placeholder("wss://relay.example.com（出站 443，留空关闭）")
                 .clean_on_escape();
             if !initial_relay.is_empty() {
                 state.set_value(initial_relay.clone(), window, cx);
+            }
+            state
+        });
+        let relay_token_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("可选：自建中继鉴权 Token（导入链接时自动填入）")
+                .clean_on_escape();
+            if !initial_relay_token.is_empty() {
+                state.set_value(initial_relay_token.clone(), window, cx);
             }
             state
         });
@@ -564,6 +585,21 @@ impl SettingsWindow {
                 },
             ),
             cx.subscribe_in(
+                &relay_link_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        if this.relay_link_error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.import_relay_link(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
                 &relay_url_input,
                 window,
                 |this, state, event: &InputEvent, window, cx| match event {
@@ -571,6 +607,23 @@ impl SettingsWindow {
                         let value = state.read(cx).value().to_string();
                         if this.relay_url_guard.draft() != &value {
                             this.relay_url_guard.on_user_edit(value);
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.save_relay_url(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &relay_token_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let value = state.read(cx).value().to_string();
+                        if this.relay_token_guard.draft() != &value {
+                            this.relay_token_guard.on_user_edit(value);
                             cx.notify();
                         }
                     }
@@ -714,8 +767,13 @@ impl SettingsWindow {
             prose_font_error: None,
             code_font_error: None,
             pairing_code_input,
+            relay_link_input,
+            relay_link_error: None,
             relay_url_input,
             relay_url_guard: DraftFieldGuard::new(initial_relay),
+            relay_token_input,
+            relay_token_guard: DraftFieldGuard::new(initial_relay_token),
+            relay_token_revealed: false,
             custom_public_addr_input,
             custom_public_addr: initial_custom_addr,
             mcp_port_input,
@@ -884,12 +942,32 @@ impl SettingsWindow {
         &self.pairing_code_input
     }
 
+    pub fn relay_link_input(&self) -> &Entity<InputState> {
+        &self.relay_link_input
+    }
+
+    pub fn relay_link_error(&self) -> Option<&str> {
+        self.relay_link_error.as_deref()
+    }
+
     pub fn relay_url_input(&self) -> &Entity<InputState> {
         &self.relay_url_input
     }
 
     pub fn relay_url_guard(&self) -> &DraftFieldGuard<String> {
         &self.relay_url_guard
+    }
+
+    pub fn relay_token_input(&self) -> &Entity<InputState> {
+        &self.relay_token_input
+    }
+
+    pub fn relay_token_guard(&self) -> &DraftFieldGuard<String> {
+        &self.relay_token_guard
+    }
+
+    pub fn is_relay_token_revealed(&self) -> bool {
+        self.relay_token_revealed
     }
 
     pub fn custom_public_addr_input(&self) -> &Entity<InputState> {
@@ -1116,6 +1194,7 @@ impl SettingsWindow {
         }
         if outcome.failed_relay_submit {
             self.relay_url_guard.on_submit_failed();
+            self.relay_token_guard.on_submit_failed();
         }
         if outcome.failed_mcp_bridge_submit {
             self.mcp_port_guard.on_submit_failed();
@@ -1124,6 +1203,15 @@ impl SettingsWindow {
             && let Some(synced) = self.relay_url_guard.on_external_update(next_relay).cloned()
         {
             self.relay_url_input
+                .update(cx, |input, cx| input.set_value(synced, window, cx));
+        }
+        if let Some(next_token) = outcome.relay_token_update
+            && let Some(synced) = self
+                .relay_token_guard
+                .on_external_update(next_token)
+                .cloned()
+        {
+            self.relay_token_input
                 .update(cx, |input, cx| input.set_value(synced, window, cx));
         }
         if let Some(next_mcp_port) = outcome.mcp_bridge_port_update
@@ -2023,8 +2111,9 @@ impl SettingsWindow {
                 && !relay_url.trim().is_empty()
             {
                 started_relay = crate::dispatch_settings_command(
-                    UiCommand::SetPeerRelayUrl {
+                    UiCommand::SetPeerRelayConfig {
                         relay_url: Some(relay_url),
+                        relay_token: self.snapshot.peer_relay_token.clone(),
                     },
                     cx,
                 );
@@ -2042,6 +2131,14 @@ impl SettingsWindow {
 
     pub fn toggle_relay_config_expanded(&mut self, cx: &mut Context<Self>) {
         self.relay_config_expanded = !self.relay_config_expanded;
+        if !self.relay_config_expanded {
+            self.relay_token_revealed = false;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_relay_token_revealed(&mut self, cx: &mut Context<Self>) {
+        self.relay_token_revealed = !self.relay_token_revealed;
         cx.notify();
     }
 
@@ -3363,16 +3460,129 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub fn import_relay_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut raw = self.relay_link_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            if let Some(clip_text) = cx.read_from_clipboard().and_then(|c| c.text())
+                && !clip_text.trim().is_empty()
+            {
+                raw = clip_text;
+                self.relay_link_input
+                    .update(cx, |input, cx| input.set_value(raw.clone(), window, cx));
+            } else {
+                let msg =
+                    "请先在输入框粘贴 sbrelay:// 链接，或复制 sb-relay link 输出后再点击导入"
+                        .to_string();
+                self.relay_link_error = Some(msg.clone());
+                self.show_toast(crate::theme::ToastTone::Warning, msg, cx);
+                cx.notify();
+                return;
+            }
+        }
+
+        match workbench_core::peer::parse_relay_connection_link(&raw) {
+            Ok(parsed) => {
+                self.relay_link_error = None;
+                let url = parsed.relay_url;
+                let token = parsed.token;
+
+                self.relay_url_input
+                    .update(cx, |input, cx| input.set_value(url.clone(), window, cx));
+                self.relay_url_guard.on_user_edit(url.clone());
+                let submitted_url = self.relay_url_guard.begin_submit();
+
+                self.relay_token_input
+                    .update(cx, |input, cx| input.set_value(token.clone(), window, cx));
+                self.relay_token_guard.on_user_edit(token.clone());
+                let submitted_token = self.relay_token_guard.begin_submit();
+
+                self.relay_link_input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                self.relay_token_revealed = false;
+
+                if crate::dispatch_settings_command(
+                    UiCommand::SetPeerRelayConfig {
+                        relay_url: Some(submitted_url.clone()),
+                        relay_token: Some(submitted_token.clone()),
+                    },
+                    cx,
+                ) {
+                    self.snapshot.peer_relay_connected = false;
+                    self.snapshot.peer_relay_status_message = Some("Relay 连接中…".to_string());
+                    self.show_toast(
+                        crate::theme::ToastTone::Success,
+                        format!("已导入并保存中继链接（{submitted_url}），正在检测连通性…"),
+                        cx,
+                    );
+                } else {
+                    self.snapshot.peer_relay_url = Some(submitted_url.clone());
+                    self.snapshot.peer_relay_token = Some(submitted_token.clone());
+                    self.snapshot.peer_relay_connected = false;
+                    self.snapshot.peer_relay_status_message =
+                        Some("回放模式已导入中继配置（未连接真实中继）".to_string());
+                    let _ = self.relay_url_guard.on_async_confirmed(&submitted_url);
+                    let _ = self.relay_token_guard.on_async_confirmed(&submitted_token);
+                    self.show_toast(
+                        crate::theme::ToastTone::Info,
+                        format!("回放模式已导入中继链接：{submitted_url}"),
+                        cx,
+                    );
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.relay_link_error = Some(msg.clone());
+                self.show_toast(crate::theme::ToastTone::Warning, msg, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn save_relay_url(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.relay_url_input.read(cx).value().trim().to_string();
-        self.relay_url_guard.on_user_edit(raw);
-        let submitted = self.relay_url_guard.begin_submit();
-        let relay_url = (!submitted.is_empty()).then_some(submitted);
-        if !crate::dispatch_settings_command(UiCommand::SetPeerRelayUrl { relay_url: relay_url.clone() }, cx) {
-            let ack = relay_url.clone().unwrap_or_default();
+        let raw_url = self.relay_url_input.read(cx).value().trim().to_string();
+        let raw_token = self.relay_token_input.read(cx).value().trim().to_string();
+        if !raw_url.is_empty()
+            && let Err(err) = workbench_core::peer::validate_relay_url(&raw_url)
+        {
+            let msg = format!("中继 URL 格式无效：{err}");
+            self.relay_link_error = Some(msg.clone());
+            self.show_toast(crate::theme::ToastTone::Warning, msg, cx);
+            cx.notify();
+            return;
+        }
+        if !raw_token.is_empty()
+            && let Err(err) = workbench_core::peer::validate_relay_token(&raw_token)
+        {
+            let msg = err.to_string();
+            self.relay_link_error = Some(msg.clone());
+            self.show_toast(crate::theme::ToastTone::Warning, msg, cx);
+            cx.notify();
+            return;
+        }
+        self.relay_link_error = None;
+        self.relay_url_guard.on_user_edit(raw_url);
+        self.relay_token_guard.on_user_edit(raw_token);
+        let submitted_url = self.relay_url_guard.begin_submit();
+        let submitted_token = self.relay_token_guard.begin_submit();
+        let relay_url = (!submitted_url.is_empty()).then_some(submitted_url);
+        let relay_token = (!submitted_token.is_empty()).then_some(submitted_token);
+        if !crate::dispatch_settings_command(
+            UiCommand::SetPeerRelayConfig {
+                relay_url: relay_url.clone(),
+                relay_token: relay_token.clone(),
+            },
+            cx,
+        ) {
+            let ack_url = relay_url.clone().unwrap_or_default();
+            let ack_token = relay_token.clone().unwrap_or_default();
             self.snapshot.peer_relay_url = relay_url;
-            let _ = self.relay_url_guard.on_async_confirmed(&ack);
+            self.snapshot.peer_relay_token = relay_token;
+            let _ = self.relay_url_guard.on_async_confirmed(&ack_url);
+            let _ = self.relay_token_guard.on_async_confirmed(&ack_token);
             self.feedback = Some((false, "回放模式已更新 Relay 预览值".to_string()));
+        } else if relay_url.is_some() {
+            self.snapshot.peer_relay_connected = false;
+            self.snapshot.peer_relay_status_message = Some("Relay 连接中…".to_string());
         }
         cx.notify();
     }
@@ -3488,7 +3698,9 @@ impl SettingsWindow {
             || self.prose_font_input.read(cx).is_composing()
             || self.code_font_input.read(cx).is_composing()
             || self.pairing_code_input.read(cx).is_composing()
+            || self.relay_link_input.read(cx).is_composing()
             || self.relay_url_input.read(cx).is_composing()
+            || self.relay_token_input.read(cx).is_composing()
             || self.custom_public_addr_input.read(cx).is_composing()
             || self.codex_path_input.read(cx).is_composing()
             || self.pi_path_input.read(cx).is_composing()
@@ -3529,7 +3741,11 @@ impl SettingsWindow {
     }
 
     fn has_unsaved_edits(&self, cx: &gpui::App) -> bool {
-        if self.relay_url_guard.is_dirty() || self.mcp_port_guard.is_dirty() {
+        if self.relay_url_guard.is_dirty()
+            || self.relay_token_guard.is_dirty()
+            || self.mcp_port_guard.is_dirty()
+            || !self.relay_link_input.read(cx).value().trim().is_empty()
+        {
             return true;
         }
         let prefs = current_ui_preferences(cx);
@@ -3568,6 +3784,17 @@ impl SettingsWindow {
             self.relay_url_input
                 .update(cx, |inp, cx| inp.set_value(saved_relay, window, cx));
         }
+        if self.relay_token_guard.is_dirty() {
+            let saved_token = self.snapshot.peer_relay_token.clone().unwrap_or_default();
+            self.relay_token_guard = DraftFieldGuard::new(saved_token.clone());
+            self.relay_token_input
+                .update(cx, |inp, cx| inp.set_value(saved_token, window, cx));
+        }
+        if !self.relay_link_input.read(cx).value().trim().is_empty() {
+            self.relay_link_input
+                .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+        }
+        self.relay_link_error = None;
         if self.mcp_port_guard.is_dirty() {
             let saved_port = self.snapshot.mcp_bridge.port.to_string();
             self.mcp_port_guard = DraftFieldGuard::new(saved_port.clone());

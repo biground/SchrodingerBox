@@ -1861,6 +1861,7 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
         remote_stream_gen: 0,
         remote_watch_subscribers: HashMap::new(),
         peer_relay_url: None,
+        peer_relay_token: None,
         peer_relay_tls: RelayTlsConfig::SystemRoots,
         peer_disable_direct_for_test: false,
         next_local_import_batch_id: 0,

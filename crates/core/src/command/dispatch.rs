@@ -1638,6 +1638,9 @@ impl CoreWorker {
                     if snap.peer_relay_url.is_none() {
                         snap.peer_relay_url = self.peer_relay_url.clone();
                     }
+                    if snap.peer_relay_token.is_none() {
+                        snap.peer_relay_token = self.peer_relay_token.clone();
+                    }
                     snap.mcp_bridge = self.mcp_bridge_status_snapshot(now);
                     Some(CoreEvent::InitialStateLoaded(snap))
                 })
@@ -2369,6 +2372,23 @@ impl CoreWorker {
                         .map_err(|e| e.to_string())?;
                     Ok(Some(CoreEvent::PeerRelayConfigUpdated { relay_url: saved }))
                 }),
+            UiCommand::SetPeerRelayConfig {
+                relay_url,
+                relay_token,
+            } => (|| -> Result<Option<CoreEvent>, String> {
+                let (saved_url, saved_token) = self
+                    .db
+                    .set_peer_relay_config(relay_url.as_deref(), relay_token.as_deref(), now)
+                    .map_err(|e| e.to_string())?;
+                self.peer_relay_url = saved_url.clone();
+                self.peer_relay_token = saved_token.clone();
+                self.start_or_update_relay_registration()
+                    .map_err(|e| e.to_string())?;
+                Ok(Some(CoreEvent::PeerRelayAuthUpdated {
+                    relay_url: saved_url,
+                    relay_token: saved_token,
+                }))
+            })(),
             UiCommand::LoadRemoteHostThreads {
                 host_id,
                 shared_workspace_id,

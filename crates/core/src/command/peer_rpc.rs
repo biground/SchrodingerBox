@@ -134,8 +134,9 @@ impl CoreWorker {
         }
         let tx = self.async_result_tx.clone();
         let peer_shared = Arc::clone(&self.peer_shared);
-        self.peer_net.start_relay_registration(
+        self.peer_net.start_relay_registration_with_token(
             relay_url,
+            self.peer_relay_token.clone(),
             self.peer_relay_tls.clone(),
             self.host_identity.clone(),
             acceptor,
@@ -186,10 +187,16 @@ impl CoreWorker {
                 "remote host '{trimmed}' has no reachable endpoints or configured relay_url"
             )));
         }
+        let relay_auth_token = crate::peer::relay_token_for_target_url(
+            self.peer_relay_url.as_deref(),
+            self.peer_relay_token.as_deref(),
+            relay_url.as_deref(),
+        );
         Ok(PeerDialTarget {
             host_id: peer.host_id,
             endpoints: peer.endpoints,
             relay_url,
+            relay_auth_token,
             relay_tls: self.peer_relay_tls.clone(),
             disable_direct: self.peer_disable_direct_for_test,
         })
