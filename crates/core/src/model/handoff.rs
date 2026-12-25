@@ -1647,7 +1647,7 @@ mod tests {
             drift_summary: None,
             carried_preview: None,
         };
-        let episodes = compute_chain_episodes(&segs, &[edge1.clone(), edge2.clone()]);
+        let episodes = compute_chain_episodes("t1", &segs, &[edge1.clone(), edge2.clone()]);
         assert_eq!(episodes.len(), 3);
         assert_eq!(episodes[0].thread_id, "t1");
         assert_eq!(episodes[0].seq_start, 1);

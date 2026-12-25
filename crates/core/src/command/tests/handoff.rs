@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 
 use crate::model::{
     HandoffMode, HandoffTriggerKind, HarnessKind, PayloadBlobKind, PayloadSlice, PayloadSliceRange,
-    SubmitOrigin, ThinkingLevel, ToolCallRecord, ToolCategory, ToolPayload, ToolStatus,
-    TranscriptItem, WorkbenchStore,
+    SubmitOrigin, ThinkingLevel, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
+    WorkbenchStore,
 };
+use crate::theme::ToolCategory;
 use crate::peer::{PairedPeerRecord, PeerCapabilities, PeerGrantDraft};
 use crate::store::{
     CommitHandoffParams, HandoffUserPromptAppend, WorkbenchDb, schema, unix_epoch_ms,

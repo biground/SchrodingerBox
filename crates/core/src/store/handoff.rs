@@ -170,7 +170,7 @@ impl WorkbenchDb {
                  FROM thread_handoffs
                  WHERE chain_id = ?1 AND to_thread_id = ?2",
                 params![&chain_id, thread_id],
-                |row| row.get(0),
+                |row| row.get::<_, Option<i64>>(0),
             )
             .optional()?
             .flatten();
@@ -217,7 +217,7 @@ impl WorkbenchDb {
                  WHERE id = ?1 OR handoff_chain_id = ?1
                  LIMIT 1",
                 params![thread_or_chain_id],
-                |row| row.get(0),
+                |row| row.get::<_, Option<String>>(0),
             )
             .optional()?
             .flatten()

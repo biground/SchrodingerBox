@@ -1488,7 +1488,7 @@ impl CoreWorker {
                     if !will_retry {
                         self.record_codex_rate_limit_error(
                             &local_tid,
-                            turn_id.as_deref(),
+                            (!turn_id.trim().is_empty()).then_some(turn_id.as_str()),
                             codex_error_info.as_deref(),
                             &message,
                             now,

@@ -7050,6 +7050,7 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
         long_session_policy: Default::default(),
         long_session_enabled_threads: HashSet::new(),
         long_session_states: HashMap::new(),
+        handoff_state: handoff::HandoffRuntimeState::default(),
         thread_mailbox: long_session::ThreadMailbox::new(),
         mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
         mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
@@ -7362,6 +7363,7 @@ pub(super) fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) 
         long_session_policy: Default::default(),
         long_session_enabled_threads: HashSet::new(),
         long_session_states: HashMap::new(),
+        handoff_state: handoff::HandoffRuntimeState::default(),
         thread_mailbox: long_session::ThreadMailbox::new(),
         mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
         mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
