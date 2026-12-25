@@ -15,8 +15,9 @@ use workbench_core::theme::SignalPriority;
 
 use crate::contracts::{FeatureCtx, SettingsExtraSection, UiIntent, WindowScope};
 use crate::theme::{
-    MIN_DANGEROUS_HIT_SIZE, NshTheme, ToastTone, combined_preferences_persist_status,
-    current_theme, render_toast_overlay, retry_all_preferences_persistence, with_neutral_focus,
+    MIN_DANGEROUS_HIT_SIZE, NshTheme, TOAST_TOP_OFFSET_DEFAULT_PX, ToastTone,
+    combined_preferences_persist_status, current_theme, retry_all_preferences_persistence,
+    with_neutral_focus,
 };
 use crate::window::{SettingsGroup, SettingsSection};
 
@@ -50,13 +51,29 @@ pub fn mount_settings_shell(cx: FeatureCtx) -> AnyElement {
     let store = Rc::clone(&settings_cx.store);
     let state = ensure_settings_state(&store);
 
-    // Ensure archived threads are loaded on initial open when landing directly on Archived.
-    if store.signals.settings_section.get_untracked() == SettingsSection::Archived {
-        *state.last_loaded_archived_section.borrow_mut() = true;
-        settings_cx.dispatch(UiIntent::DispatchCore(Box::new(
-            UiCommand::ListArchivedThreads,
-        )));
-    }
+    // Re-derive drafts from authoritative `UiPreferences` and clear stale transient state on open.
+    state.reset_for_window_open(&store);
+
+    // Clear ephemeral modals/toasts/IME flags cleanly when the Settings window unmounts.
+    let st_cleanup = Rc::downgrade(&state);
+    cleanup(move || {
+        if let Some(st) = st_cleanup.upgrade() {
+            st.reset_ephemeral_on_close();
+        }
+    });
+
+    // Idempotently request archived threads once per mount when landing on `Archived`.
+    let st_arch = Rc::clone(&state);
+    let cx_arch = settings_cx.clone();
+    effect(move || {
+        if cx_arch.store.signals.settings_section.get() == SettingsSection::Archived
+            && st_arch.claim_initial_archived_load()
+        {
+            cx_arch.dispatch(UiIntent::DispatchCore(Box::new(
+                UiCommand::ListArchivedThreads,
+            )));
+        }
+    });
 
     dynamic(move || {
         let section = store.signals.settings_section.get();
@@ -194,6 +211,7 @@ fn render_nav_rail(
                     .items_center()
                     .gap(px(8.))
                     .on_press(move || {
+                        *state_nav.input_composing.borrow_mut() = false;
                         if section != SettingsSection::Monitor {
                             cx_nav.store.signals.monitor_live_enabled.set(false);
                         }
@@ -202,6 +220,7 @@ fn render_nav_rail(
                             let prefs = cx_nav.store.preferences.get_untracked();
                             state_nav.refresh_engine_probes(&prefs);
                         } else if section == SettingsSection::Archived {
+                            *state_nav.archived_loaded_for_mount.borrow_mut() = true;
                             cx_nav.dispatch(UiIntent::DispatchCore(Box::new(
                                 UiCommand::ListArchivedThreads,
                             )));
@@ -274,6 +293,29 @@ fn render_nav_rail(
         .into_element()
 }
 
+/// Routes a [`SettingsSection`] to its concrete page body (5 core pages owned by `WO-214`,
+/// and `Peers` / `Usage` / `Monitor` strictly delegated to `cx.ports.settings_extra`).
+pub(crate) fn render_section_body(
+    cx: &FeatureCtx,
+    state: &Rc<SettingsShellState>,
+    theme: &NshTheme,
+    section: SettingsSection,
+) -> AnyElement {
+    match SettingsExtraSection::from_section(section) {
+        Some(extra) => cx.ports.settings_extra.render_extra_section(cx, extra),
+        None => match section {
+            SettingsSection::Appearance => appearance::render_page(cx, state, theme),
+            SettingsSection::Engines => engines::render_page(cx, state, theme),
+            SettingsSection::Background => background::render_page(cx, state, theme),
+            SettingsSection::Workspaces => workspaces::render_page(cx, state, theme),
+            SettingsSection::Archived => archived::render_page(cx, state, theme),
+            SettingsSection::Peers | SettingsSection::Usage | SettingsSection::Monitor => {
+                unreachable!("delegated to cx.ports.settings_extra")
+            }
+        },
+    }
+}
+
 fn render_page_area(
     cx: &FeatureCtx,
     state: &Rc<SettingsShellState>,
@@ -290,20 +332,7 @@ fn render_page_area(
     };
 
     let header = render_page_header(theme, section, header_actions);
-
-    let page_body: AnyElement = match SettingsExtraSection::from_section(section) {
-        Some(extra) => cx.ports.settings_extra.render_extra_section(cx, extra),
-        None => match section {
-            SettingsSection::Appearance => appearance::render_page(cx, state, theme),
-            SettingsSection::Engines => engines::render_page(cx, state, theme),
-            SettingsSection::Background => background::render_page(cx, state, theme),
-            SettingsSection::Workspaces => workspaces::render_page(cx, state, theme),
-            SettingsSection::Archived => archived::render_page(cx, state, theme),
-            SettingsSection::Peers | SettingsSection::Usage | SettingsSection::Monitor => {
-                unreachable!("delegated to cx.ports.settings_extra")
-            }
-        },
-    };
+    let page_body = render_section_body(cx, state, theme, section);
 
     let state_retry = Rc::clone(state);
     let hover_bg = theme.hover;
@@ -732,6 +761,21 @@ pub(crate) fn execute_confirm_modal(
 fn render_settings_toast(state: &Rc<SettingsShellState>, theme: &NshTheme) -> Option<AnyElement> {
     let item = state.toast.borrow().current().cloned()?;
     let st = Rc::clone(state);
+    let ui_font = ui_font_px(theme);
+    let sig = theme.signal(item.tone.priority());
+    let icon_color = if item.tone == ToastTone::Info {
+        theme.text_muted
+    } else {
+        sig.ink
+    };
+    let border_color = if item.tone == ToastTone::Info {
+        theme.line_strong
+    } else {
+        sig.border
+    };
+    let hover_bg = theme.hover;
+    let press_bg = theme.press_bg();
+
     Some(
         view()
             .test_id("settings-toast-layer")
@@ -741,9 +785,61 @@ fn render_settings_toast(state: &Rc<SettingsShellState>, theme: &NshTheme) -> Op
             .left(px(0.))
             .right(px(0.))
             .pointer_events(PointerEvents::BoxNone)
-            .child(render_toast_overlay(theme, &item, "settings", move || {
-                st.dismiss_toast();
-            }))
+            .child(
+                view()
+                    .test_id("settings-toast-host")
+                    .absolute()
+                    .top(px(TOAST_TOP_OFFSET_DEFAULT_PX))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .flex()
+                    .justify_center()
+                    .px(px(16.))
+                    .child(
+                        view()
+                            .test_id("settings-toast-pill")
+                            .max_w(px(520.))
+                            .min_h(px(36.))
+                            .px(px(14.))
+                            .py(px(8.))
+                            .rounded(theme.r_control)
+                            .bg(theme.floating)
+                            .border_1()
+                            .border_color(border_color)
+                            .shadow(theme.sh_floating.clone())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(press_bg))
+                            .on_press(move || {
+                                st.dismiss_toast();
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                text(item.tone.glyph())
+                                    .text_size(ui_font)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(icon_color)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text(SharedString::from(item.message))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(ui_font)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text),
+                            )
+                            .child(
+                                text("Esc")
+                                    .text_size(ui_font)
+                                    .text_color(theme.text_faint)
+                                    .flex_shrink_0(),
+                            ),
+                    ),
+            )
             .into_element(),
     )
 }
@@ -993,6 +1089,7 @@ pub(crate) fn render_text_input(
     let ui_font = ui_font_px(theme);
     let err_sig = theme.signal(SignalPriority::Error);
     let st_comp = Rc::clone(state);
+    let st_blur = Rc::clone(state);
     let mut field = input()
         .test_id(test_id)
         .w_full()
@@ -1014,6 +1111,9 @@ pub(crate) fn render_text_input(
         .auto_correct(false)
         .on_composition_change(move |comp: &Composition| {
             *st_comp.input_composing.borrow_mut() = comp.composing;
+        })
+        .on_blur(move || {
+            *st_blur.input_composing.borrow_mut() = false;
         })
         .on_change(on_change);
 

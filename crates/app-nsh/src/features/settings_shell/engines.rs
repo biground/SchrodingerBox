@@ -920,7 +920,7 @@ fn render_engine_probe_row(
                         st_change.bump();
                     },
                     Some(Rc::new(move |_val: &str| {
-                        save_harness_binary_path(&cx_sub, &st_sub, harness);
+                        let _ = save_harness_binary_path(&cx_sub, &st_sub, harness);
                     })),
                 ))
                 .child(
@@ -945,7 +945,7 @@ fn render_engine_probe_row(
                         .justify_center()
                         .flex_shrink_0()
                         .on_press(move || {
-                            save_harness_binary_path(&cx_save, &st_save, harness);
+                            let _ = save_harness_binary_path(&cx_save, &st_save, harness);
                         })
                         .child(
                             text(if path_saved {
@@ -1132,6 +1132,7 @@ fn render_slash_template_manager_section(
     let st_model = Rc::clone(state);
     let st_body = Rc::clone(state);
     let st_comp_body = Rc::clone(state);
+    let st_blur_body = Rc::clone(state);
     let cx_save = cx.clone();
     let st_save = Rc::clone(state);
 
@@ -1302,6 +1303,9 @@ fn render_slash_template_manager_section(
                         .value(body_val)
                         .on_composition_change(move |comp: &Composition| {
                             *st_comp_body.input_composing.borrow_mut() = comp.composing;
+                        })
+                        .on_blur(move || {
+                            *st_blur_body.input_composing.borrow_mut() = false;
                         })
                         .on_change(move |v: &str| {
                             st_body.drafts.borrow_mut().tpl_body_input = v.to_owned();
@@ -1510,14 +1514,26 @@ pub(crate) fn save_harness_binary_path(
     cx: &FeatureCtx,
     state: &Rc<SettingsShellState>,
     harness: HarnessKind,
-) {
+) -> Result<Option<String>, String> {
     let raw = state
         .drafts
         .borrow()
         .harness_path(harness)
         .trim()
+        .trim_matches('"')
+        .trim()
         .to_string();
     let cleaned = (!raw.is_empty()).then_some(raw);
+
+    if let Some(ref p) = cleaned
+        && !workbench_core::process::discovery::executable_file(std::path::Path::new(p))
+    {
+        let err = format!("{} 自定义路径不存在或不是可执行文件：{p}", harness.label());
+        state.set_feedback(true, err.clone());
+        state.show_toast(ToastTone::Error, err.clone());
+        return Err(err);
+    }
+
     cx.dispatch(UiIntent::UpdatePreferencePatch(
         UiPreferencePatch::HarnessBinaryOverride {
             harness,
@@ -1528,8 +1544,9 @@ pub(crate) fn save_harness_binary_path(
         .drafts
         .borrow_mut()
         .set_harness_path(harness, cleaned.clone().unwrap_or_default());
-    let prefs = cx.store.preferences.get_untracked();
-    state.refresh_engine_probes(&prefs);
+    let mut updated_prefs = cx.store.preferences.get_untracked();
+    updated_prefs.set_custom_binary_path(harness, cleaned.clone());
+    state.refresh_engine_probes(&updated_prefs);
     state.clear_feedback();
     state.mark_inline_check(format!("settings-save-path-{}", harness.code()));
     let msg = if cleaned.is_some() {
@@ -1544,6 +1561,7 @@ pub(crate) fn save_harness_binary_path(
         )
     };
     state.show_toast(ToastTone::Success, msg);
+    Ok(cleaned)
 }
 
 pub(crate) fn reset_harness_binary_path(
@@ -1561,8 +1579,9 @@ pub(crate) fn reset_harness_binary_path(
         .drafts
         .borrow_mut()
         .set_harness_path(harness, String::new());
-    let prefs = cx.store.preferences.get_untracked();
-    state.refresh_engine_probes(&prefs);
+    let mut updated_prefs = cx.store.preferences.get_untracked();
+    updated_prefs.set_custom_binary_path(harness, None);
+    state.refresh_engine_probes(&updated_prefs);
     state.clear_feedback();
     state.show_toast(
         ToastTone::Info,

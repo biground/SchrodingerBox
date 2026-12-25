@@ -16,6 +16,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use nsh_core::element::create_root;
 use nsh_core::element::reactive::Runtime;
@@ -37,7 +38,7 @@ use crate::contracts::{
 };
 use crate::features;
 use crate::store::UiStore;
-use crate::theme::UiPreferences;
+use crate::theme::{FontConfig, NshTheme, ToastTone, UiDensity, UiPreferences};
 use crate::window::{SettingsGroup, SettingsSection};
 
 use super::appearance::{
@@ -50,7 +51,9 @@ use super::engines::{
     apply_default_thinking_level, apply_manual_default_model, reset_harness_binary_path,
     save_harness_binary_path, save_slash_template_form,
 };
-use super::shell::execute_confirm_modal;
+use super::shell::{
+    code_font_px, execute_confirm_modal, heading_font_px, render_section_body, ui_font_px,
+};
 use super::state::{
     SettingsCloseAction, SettingsConfirmModal, WorkspaceSortMode, decide_settings_close_action,
     ensure_settings_state, filter_and_sort_workspaces, filter_archived_threads,
@@ -62,7 +65,7 @@ use super::updater::{
     install_status, summarize_release_notes,
 };
 use super::workspaces::submit_workspace_path;
-use super::{install, mount};
+use super::{STARTUP_UPDATE_CHECK_DELAY, install, is_settings_error_operation, mount};
 
 struct SpySettingsExtraPort {
     rendered: Rc<RefCell<Vec<SettingsExtraSection>>>,
@@ -227,6 +230,31 @@ fn sample_release() -> UpdateReleaseInfo {
     }
 }
 
+fn create_temp_executable_file(prefix: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir for executable");
+    let exe_name = if cfg!(windows) { "tool.cmd" } else { "tool" };
+    let exe_path = dir.join(exe_name);
+    std::fs::write(&exe_path, "@echo off\n").expect("write temp executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&exe_path)
+            .expect("metadata for temp executable")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exe_path, perms).expect("chmod +x temp executable");
+    }
+    (dir, exe_path)
+}
+
 #[test]
 fn three_groups_eight_sections_navigation_and_settings_extra_delegation() {
     assert_eq!(SettingsGroup::ALL.len(), 3);
@@ -251,20 +279,39 @@ fn three_groups_eight_sections_navigation_and_settings_extra_delegation() {
         }
     }
 
-    // Verify strict delegation of Peers / Usage / Monitor to `cx.ports.settings_extra`.
+    // Verify 15px UI font floor, 18px heading floor, and 13px code floor across every density & theme.
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        for density in UiDensity::ALL {
+            let mut prefs = UiPreferences::default();
+            prefs.density = density;
+            let theme =
+                NshTheme::with_preferences(mode, FontConfig::platform_default(), &prefs, false);
+            assert!(
+                ui_font_px(&theme).0 >= 15.0,
+                "ui_font_px must stay >= 15px for {mode:?}/{density:?}"
+            );
+            assert!(
+                heading_font_px(&theme).0 >= 18.0,
+                "heading_font_px must stay >= 18px for {mode:?}/{density:?}"
+            );
+            assert!(
+                code_font_px(&theme).0 >= 13.0,
+                "code_font_px must stay >= 13px for {mode:?}/{density:?}"
+            );
+        }
+    }
+
+    // Directly exercise the real production section router across all 8 sections (`P2-7`):
+    // - All 5 core pages (`Appearance`, `Engines`, `Background`, `Workspaces`, `Archived`) render cleanly;
+    // - `Peers` / `Usage` / `Monitor` are genuinely routed to `cx.ports.settings_extra`.
     let harness = TestHarness::new(WorkbenchStore::empty_state(), UiPreferences::default());
     let _entered = harness._rt.enter();
+    let state = ensure_settings_state(&harness.ui);
+    let theme = NshTheme::new(ThemeMode::Dark, FontConfig::platform_default());
 
     for sec in SettingsSection::ALL {
         harness.ui.signals.settings_section.set(sec);
-        let expected_extra = SettingsExtraSection::from_section(sec);
-        if let Some(extra) = expected_extra {
-            let _ = harness
-                .cx
-                .ports
-                .settings_extra
-                .render_extra_section(&harness.cx, extra);
-        }
+        let _body = render_section_body(&harness.cx, &state, &theme, sec);
     }
     assert_eq!(
         *harness.extra_rendered.borrow(),
@@ -275,13 +322,14 @@ fn three_groups_eight_sections_navigation_and_settings_extra_delegation() {
         ]
     );
 
-    // Mount the Settings shell tree itself across core sections without panicking.
+    // Mount the Settings shell tree itself cleanly inside a reactive root.
     harness
         .ui
         .signals
         .settings_section
         .set(SettingsSection::Appearance);
-    let _root_el = mount(harness.cx.clone());
+    let (mount_owner, _root_el) = create_root(|| mount(harness.cx.clone()));
+    mount_owner.dispose();
 }
 
 #[test]
@@ -319,12 +367,18 @@ fn preference_mutations_strictly_dispatch_field_patches_and_never_full_override(
         HarnessKind::Agy,
         Some(ThinkingLevel::High),
     );
+    let (tmp_dir, valid_pi_exe) = create_temp_executable_file("wo214-pref-patch-pi");
+    let valid_pi_str = valid_pi_exe.to_string_lossy().to_string();
     state
         .drafts
         .borrow_mut()
-        .set_harness_path(HarnessKind::Pi, r"C:\Tools\pi.cmd".to_owned());
-    save_harness_binary_path(&harness.cx, &state, HarnessKind::Pi);
+        .set_harness_path(HarnessKind::Pi, valid_pi_str.clone());
+    assert_eq!(
+        save_harness_binary_path(&harness.cx, &state, HarnessKind::Pi),
+        Ok(Some(valid_pi_str.clone()))
+    );
     reset_harness_binary_path(&harness.cx, &state, HarnessKind::Pi);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 
     let intents = harness.take_intents();
     assert!(!intents.is_empty());
@@ -359,7 +413,7 @@ fn preference_mutations_strictly_dispatch_field_patches_and_never_full_override(
     assert!(intents.contains(&UiIntent::UpdatePreferencePatch(
         UiPreferencePatch::HarnessBinaryOverride {
             harness: HarnessKind::Pi,
-            path: Some(r"C:\Tools\pi.cmd".to_owned()),
+            path: Some(valid_pi_str),
         }
     )));
     assert!(intents.contains(&UiIntent::UpdatePreferencePatch(
@@ -368,6 +422,191 @@ fn preference_mutations_strictly_dispatch_field_patches_and_never_full_override(
             path: None,
         }
     )));
+}
+
+#[test]
+fn save_harness_binary_path_rejects_invalid_and_accepts_valid_or_empty() {
+    let harness = TestHarness::new(WorkbenchStore::empty_state(), UiPreferences::default());
+    let _entered = harness._rt.enter();
+    let state = ensure_settings_state(&harness.ui);
+
+    // 1. Non-existent path must be rejected before dispatching, preserving draft and showing error feedback.
+    let bogus_path = r"Z:\__wo214_nonexistent_dir__\missing_codex.exe".to_owned();
+    state
+        .drafts
+        .borrow_mut()
+        .set_harness_path(HarnessKind::Codex, bogus_path.clone());
+    let err = save_harness_binary_path(&harness.cx, &state, HarnessKind::Codex)
+        .expect_err("non-existent binary path must fail validation");
+    assert!(err.contains("不存在或不是可执行文件"));
+    assert!(
+        harness.take_intents().is_empty(),
+        "invalid binary path must NOT dispatch HarnessBinaryOverride"
+    );
+    assert_eq!(
+        state.drafts.borrow().harness_path(HarnessKind::Codex),
+        bogus_path,
+        "user draft must remain intact so typo can be fixed"
+    );
+    assert!(
+        !state.is_inline_checked("settings-save-path-codex"),
+        "invalid save must NEVER show inline checkmark"
+    );
+    assert!(matches!(
+        state.feedback.borrow().as_ref(),
+        Some((true, msg)) if msg == &err
+    ));
+    assert_eq!(
+        state.toast.borrow().current().map(|t| t.tone),
+        Some(ToastTone::Error)
+    );
+
+    // 2. Valid executable file (even wrapped in surrounding quotes) succeeds and dispatches patch.
+    let (tmp_dir, valid_exe) = create_temp_executable_file("wo214-valid-codex");
+    let expected_path = valid_exe.to_string_lossy().to_string();
+    state
+        .drafts
+        .borrow_mut()
+        .set_harness_path(HarnessKind::Codex, format!("  \"{expected_path}\"  "));
+    let saved = save_harness_binary_path(&harness.cx, &state, HarnessKind::Codex)
+        .expect("real executable file must pass validation");
+    assert_eq!(saved.as_deref(), Some(expected_path.as_str()));
+    assert_eq!(
+        harness.take_intents(),
+        vec![UiIntent::UpdatePreferencePatch(
+            UiPreferencePatch::HarnessBinaryOverride {
+                harness: HarnessKind::Codex,
+                path: Some(expected_path.clone()),
+            }
+        )]
+    );
+    assert_eq!(
+        state.drafts.borrow().harness_path(HarnessKind::Codex),
+        expected_path
+    );
+    assert!(state.is_inline_checked("settings-save-path-codex"));
+    assert!(state.feedback.borrow().is_none());
+    assert_eq!(
+        state.toast.borrow().current().map(|t| t.tone),
+        Some(ToastTone::Success)
+    );
+
+    // 3. Empty string clears custom override cleanly.
+    state
+        .drafts
+        .borrow_mut()
+        .set_harness_path(HarnessKind::Codex, "   ".to_owned());
+    let cleared = save_harness_binary_path(&harness.cx, &state, HarnessKind::Codex)
+        .expect("empty path should clear override");
+    assert_eq!(cleared, None);
+    assert_eq!(
+        harness.take_intents(),
+        vec![UiIntent::UpdatePreferencePatch(
+            UiPreferencePatch::HarnessBinaryOverride {
+                harness: HarnessKind::Codex,
+                path: None,
+            }
+        )]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn reopen_settings_resets_dirty_drafts_ephemeral_modals_toast_and_composing() {
+    let harness = TestHarness::new(WorkbenchStore::empty_state(), UiPreferences::default());
+    let _entered = harness._rt.enter();
+    let state = ensure_settings_state(&harness.ui);
+
+    // Pollute state with dirty drafts, active modal, error feedback, visible toast, and stuck IME flag.
+    {
+        let mut d = state.drafts.borrow_mut();
+        d.prose_font_input = "99".into();
+        d.workspace_path_input = r"D:\Stale\unsaved".into();
+        d.set_harness_path(HarnessKind::Codex, r"C:\stale\codex.exe".into());
+    }
+    state.set_confirm_modal(Some(SettingsConfirmModal::PurgeAllArchived { count: 7 }));
+    state.set_feedback(true, "旧错误横幅");
+    state.show_toast(ToastTone::Error, "旧错误提示");
+    *state.input_composing.borrow_mut() = true;
+    assert!(
+        harness
+            .ui
+            .settings_close_interceptors
+            .intercept(&harness.ui, true),
+        "stuck input_composing blocks Esc before reopen reset"
+    );
+
+    // Authoritative preferences change while Settings window is closed.
+    let mut updated_prefs = UiPreferences::default();
+    updated_prefs.prose_size_px_x10 = Some(175);
+    updated_prefs.default_harness = HarnessKind::Agy;
+    harness.ui.preferences.set(updated_prefs);
+
+    // Reopen on Archived via `mount`: drafts re-derive from new authoritative prefs,
+    // all ephemeral overlays/IME flags reset, Esc works again, and Archived loads idempotently once.
+    harness
+        .ui
+        .signals
+        .settings_section
+        .set(SettingsSection::Archived);
+    let (mount_owner, _el) = create_root(|| mount(harness.cx.clone()));
+
+    {
+        let d = state.drafts.borrow();
+        assert_eq!(d.prose_font_input, "17.5");
+        assert_eq!(d.default_model_harness, HarnessKind::Agy);
+        assert!(d.workspace_path_input.is_empty());
+        assert!(d.harness_path(HarnessKind::Codex).is_empty());
+    }
+    assert!(state.confirm_modal.borrow().is_none());
+    assert!(state.feedback.borrow().is_none());
+    assert!(!state.toast.borrow().is_visible());
+    assert!(!*state.input_composing.borrow());
+    assert!(
+        !harness
+            .ui
+            .settings_close_interceptors
+            .intercept(&harness.ui, true),
+        "Esc must allow clean close once reopened state is reset"
+    );
+    assert_eq!(
+        harness.take_intents(),
+        vec![UiIntent::DispatchCore(Box::new(
+            UiCommand::ListArchivedThreads
+        ))],
+        "initial Archived mount dispatches ListArchivedThreads exactly once"
+    );
+    assert!(
+        !state.claim_initial_archived_load(),
+        "duplicate initial Archived claim in same mount must be ignored"
+    );
+
+    // Simulate dirtying ephemeral state and unmounting: `cleanup` resets transient overlays & IME.
+    state.set_confirm_modal(Some(SettingsConfirmModal::DiscardUnsavedAndClose));
+    state.show_toast(ToastTone::Info, "未清理提示");
+    *state.input_composing.borrow_mut() = true;
+    mount_owner.dispose();
+    assert!(state.confirm_modal.borrow().is_none());
+    assert!(!state.toast.borrow().is_visible());
+    assert!(!*state.input_composing.borrow());
+
+    // Also verify `settings_open` false -> true / true -> false edges handled by root effect.
+    state.drafts.borrow_mut().workspace_path_input = r"D:\DirtyBeforeEdge".into();
+    *state.input_composing.borrow_mut() = true;
+    let mut prefs_edge = UiPreferences::default();
+    prefs_edge.prose_size_px_x10 = Some(190);
+    harness.ui.preferences.set(prefs_edge);
+    harness.ui.signals.settings_open.set(true);
+    assert_eq!(state.drafts.borrow().prose_font_input, "19");
+    assert!(state.drafts.borrow().workspace_path_input.is_empty());
+    assert!(!*state.input_composing.borrow());
+
+    state.set_confirm_modal(Some(SettingsConfirmModal::PurgeAllArchived { count: 2 }));
+    *state.input_composing.borrow_mut() = true;
+    harness.ui.signals.settings_open.set(false);
+    assert!(state.confirm_modal.borrow().is_none());
+    assert!(!*state.input_composing.borrow());
 }
 
 #[test]
@@ -539,6 +778,14 @@ fn updater_reads_sb_app_version_and_validates_state_machine_and_topbar_pill() {
     let _entered = harness._rt.enter();
     let state = ensure_settings_state(&harness.ui);
 
+    // Startup delay matches GPUI baseline (5s), and headless calls (`try_os().is_none()`) must
+    // NEVER wedge updater status permanently in `Checking` or `Downloading` (`P2-2`).
+    assert_eq!(STARTUP_UPDATE_CHECK_DELAY, Duration::from_secs(5));
+    state
+        .updater
+        .trigger_check(Rc::clone(&state), Rc::clone(&harness.ui), false);
+    assert_eq!(state.updater.status(), AppUpdateStatus::Idle);
+
     let full_rel = sample_release();
     let avail = check_status(
         Ok(UpdateCheckOutcome::UpdateAvailable {
@@ -548,6 +795,14 @@ fn updater_reads_sb_app_version_and_validates_state_machine_and_topbar_pill() {
         false,
     );
     state.updater.set_status(&harness.ui, avail.clone());
+    state
+        .updater
+        .trigger_download_and_install(Rc::clone(&state), harness.cx.clone());
+    assert_eq!(
+        state.updater.status(),
+        avail,
+        "headless trigger_download_and_install must not wedge in Downloading"
+    );
     assert_eq!(
         format_update_pill_label(&avail).as_deref(),
         Some("更新 v2.4.0")
@@ -724,7 +979,8 @@ fn slash_template_save_rename_and_core_event_bidirectional_sync() {
         ]
     );
 
-    // Bidirectional sync from `208` via `CoreEvent::SlashTemplatesUpdated`: external update refreshes form.
+    // Bidirectional sync from `208` via `CoreEvent::SlashTemplatesUpdated`:
+    // 1. Clean editor form refreshes cleanly from external update.
     let updated_from_208 = SlashPromptTemplate {
         name: "code-review".into(),
         description: "来自主窗 208 更新".into(),
@@ -736,14 +992,61 @@ fn slash_template_save_rename_and_core_event_bidirectional_sync() {
     harness.ui.event_observers.notify(
         &harness.ui,
         &CoreEvent::SlashTemplatesUpdated {
-            templates: vec![updated_from_208],
+            templates: vec![updated_from_208.clone()],
         },
     );
     assert_eq!(state.drafts.borrow().tpl_desc_input, "来自主窗 208 更新");
     assert_eq!(state.drafts.borrow().tpl_body_input, "新的审查正文");
     assert_eq!(state.drafts.borrow().tpl_harness, Some(HarnessKind::Codex));
 
-    // External deletion clears the editor form cleanly.
+    // 2. Dirty editor form (user edited description/body/thinking WITHOUT renaming) must NEVER
+    // be clobbered by external `SlashTemplatesUpdated` (`P2-4`).
+    {
+        let mut d = state.drafts.borrow_mut();
+        d.tpl_desc_input = "用户正在编辑的简介".into();
+        d.tpl_body_input = "用户未保存的正文草稿".into();
+        d.tpl_thinking = Some(ThinkingLevel::High);
+    }
+    let another_external_update = SlashPromptTemplate {
+        name: "code-review".into(),
+        description: "远端覆盖简介".into(),
+        body: "远端覆盖正文".into(),
+        harness: Some(HarnessKind::Pi),
+        model: Some("pi-fast".into()),
+        thinking: Some(ThinkingLevel::Low),
+    };
+    harness.ui.event_observers.notify(
+        &harness.ui,
+        &CoreEvent::SlashTemplatesUpdated {
+            templates: vec![another_external_update.clone()],
+        },
+    );
+    {
+        let d = state.drafts.borrow();
+        assert_eq!(d.tpl_desc_input, "用户正在编辑的简介");
+        assert_eq!(d.tpl_body_input, "用户未保存的正文草稿");
+        assert_eq!(d.tpl_thinking, Some(ThinkingLevel::High));
+        assert_eq!(d.tpl_baseline.as_ref(), Some(&another_external_update));
+    }
+
+    // 3. External deletion while dirty preserves typed user content and detaches original name.
+    harness.ui.event_observers.notify(
+        &harness.ui,
+        &CoreEvent::SlashTemplatesUpdated {
+            templates: Vec::new(),
+        },
+    );
+    {
+        let d = state.drafts.borrow();
+        assert!(d.tpl_editing_original_name.is_none());
+        assert_eq!(d.tpl_body_input, "用户未保存的正文草稿");
+    }
+
+    // 4. External deletion while clean resets the editor form cleanly.
+    state
+        .drafts
+        .borrow_mut()
+        .load_template_form(&updated_from_208);
     harness.ui.event_observers.notify(
         &harness.ui,
         &CoreEvent::SlashTemplatesUpdated {
@@ -752,6 +1055,66 @@ fn slash_template_save_rename_and_core_event_bidirectional_sync() {
     );
     assert!(state.drafts.borrow().tpl_editing_original_name.is_none());
     assert!(state.drafts.borrow().tpl_name_input.is_empty());
+}
+
+#[test]
+fn core_event_error_observer_surfaces_all_settings_operations() {
+    for op in [
+        "UpsertSlashTemplate",
+        "DeleteSlashTemplate",
+        "OpenWorkspace",
+        "RemoveWorkspaceMigrateToUncategorized",
+        "SetProjectWorktreePolicy",
+        "SetSharedWorkspaceEnabled",
+        "UnarchiveThread",
+        "ListArchivedThreads",
+        "PurgeAllArchivedThreads",
+        "UpdateLongSessionPolicy",
+        "RefreshModels",
+        "SetHarnessDefaults",
+        "SyncAllHarnessDefaults",
+        "SetWatchdogConfig",
+        "SetBackgroundHostMode",
+    ] {
+        assert!(
+            is_settings_error_operation(op),
+            "{op} must be in Settings error whitelist"
+        );
+    }
+    assert!(!is_settings_error_operation("SendMessage"));
+
+    let harness = TestHarness::new(WorkbenchStore::empty_state(), UiPreferences::default());
+    let _entered = harness._rt.enter();
+    let state = ensure_settings_state(&harness.ui);
+
+    harness.ui.event_observers.notify(
+        &harness.ui,
+        &CoreEvent::Error {
+            operation: "RefreshModels".into(),
+            message: "同步 Codex 模型列表失败".into(),
+        },
+    );
+    assert_eq!(
+        *state.feedback.borrow(),
+        Some((true, "同步 Codex 模型列表失败".to_owned()))
+    );
+    assert_eq!(
+        state.toast.borrow().current().map(|t| t.tone),
+        Some(ToastTone::Error)
+    );
+
+    // Unrelated core errors do not pollute Settings feedback/toast.
+    state.clear_feedback();
+    state.dismiss_toast();
+    harness.ui.event_observers.notify(
+        &harness.ui,
+        &CoreEvent::Error {
+            operation: "SendMessage".into(),
+            message: "主对话错误".into(),
+        },
+    );
+    assert!(state.feedback.borrow().is_none());
+    assert!(!state.toast.borrow().is_visible());
 }
 
 #[test]
@@ -889,6 +1252,7 @@ fn static_source_audit_enforces_15px_ui_floor_patch_only_and_read_only_model() {
             "theme.fonts.caption(",
             "theme.fonts.ui_sm(",
             "theme.fonts.engine_badge(",
+            "render_toast_overlay(",
         ] {
             assert!(
                 !src.contains(forbidden_token),

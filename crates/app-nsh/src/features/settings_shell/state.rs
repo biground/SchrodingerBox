@@ -405,6 +405,7 @@ pub struct SettingsFormDrafts {
     pub manual_model_input: String,
 
     pub tpl_editing_original_name: Option<String>,
+    pub tpl_baseline: Option<SlashPromptTemplate>,
     pub tpl_name_input: String,
     pub tpl_desc_input: String,
     pub tpl_model_input: String,
@@ -416,7 +417,7 @@ pub struct SettingsFormDrafts {
     pub workspace_search_query: String,
     pub workspace_show_hidden: bool,
     pub workspace_sort_mode: WorkspaceSortMode,
-    pub default_workspace_id: Option<String>,
+    pub marked_workspace_id: Option<String>,
 
     pub archived_search_query: String,
 }
@@ -438,6 +439,7 @@ impl SettingsFormDrafts {
                 .unwrap_or("")
                 .to_string(),
             tpl_editing_original_name: None,
+            tpl_baseline: None,
             tpl_name_input: String::new(),
             tpl_desc_input: String::new(),
             tpl_model_input: String::new(),
@@ -448,7 +450,7 @@ impl SettingsFormDrafts {
             workspace_search_query: String::new(),
             workspace_show_hidden: true,
             workspace_sort_mode: WorkspaceSortMode::DefaultOrder,
-            default_workspace_id: None,
+            marked_workspace_id: None,
             archived_search_query: String::new(),
         }
     }
@@ -471,6 +473,7 @@ impl SettingsFormDrafts {
 
     pub fn clear_template_form(&mut self) {
         self.tpl_editing_original_name = None;
+        self.tpl_baseline = None;
         self.tpl_name_input.clear();
         self.tpl_desc_input.clear();
         self.tpl_model_input.clear();
@@ -481,6 +484,7 @@ impl SettingsFormDrafts {
 
     pub fn load_template_form(&mut self, tpl: &SlashPromptTemplate) {
         self.tpl_editing_original_name = Some(tpl.name.clone());
+        self.tpl_baseline = Some(tpl.clone());
         self.tpl_name_input = tpl.name.clone();
         self.tpl_desc_input = tpl.description.clone();
         self.tpl_model_input = tpl.model.clone().unwrap_or_default();
@@ -500,6 +504,16 @@ impl SettingsFormDrafts {
         Option<ThinkingLevel>,
         String,
     ) {
+        if let Some(tpl) = self.tpl_baseline.as_ref() {
+            return (
+                tpl.name.clone(),
+                tpl.description.clone(),
+                tpl.harness,
+                tpl.model.clone().unwrap_or_default(),
+                tpl.thinking,
+                tpl.body.clone(),
+            );
+        }
         if let Some(orig) = self.tpl_editing_original_name.as_deref()
             && let Some(tpl) = templates.iter().find(|t| t.name.eq_ignore_ascii_case(orig))
         {
@@ -522,6 +536,18 @@ impl SettingsFormDrafts {
         )
     }
 
+    /// Returns `true` when any slash template editor field differs from its loaded baseline.
+    pub fn has_slash_template_unsaved_edits(&self, templates: &[SlashPromptTemplate]) -> bool {
+        let (base_name, base_desc, base_harness, base_model, base_thinking, base_body) =
+            self.slash_template_baseline(templates);
+        self.tpl_name_input != base_name
+            || self.tpl_desc_input != base_desc
+            || self.tpl_harness != base_harness
+            || self.tpl_model_input != base_model
+            || self.tpl_thinking != base_thinking
+            || self.tpl_body_input != base_body
+    }
+
     /// Returns `true` when any editable Settings form field differs from its persisted baseline.
     pub fn has_unsaved_edits(
         &self,
@@ -540,15 +566,7 @@ impl SettingsFormDrafts {
         if self.manual_model_input.trim() != saved_manual_model.trim() {
             return true;
         }
-        let (base_name, base_desc, base_harness, base_model, base_thinking, base_body) =
-            self.slash_template_baseline(templates);
-        if self.tpl_name_input != base_name
-            || self.tpl_desc_input != base_desc
-            || self.tpl_harness != base_harness
-            || self.tpl_model_input != base_model
-            || self.tpl_thinking != base_thinking
-            || self.tpl_body_input != base_body
-        {
+        if self.has_slash_template_unsaved_edits(templates) {
             return true;
         }
         if !self.workspace_path_input.trim().is_empty() {
@@ -602,7 +620,7 @@ pub struct SettingsShellState {
     pub copied_key: RefCell<Option<String>>,
     pub input_composing: RefCell<bool>,
     pub updater: AppUpdaterState,
-    pub last_loaded_archived_section: RefCell<bool>,
+    pub archived_loaded_for_mount: RefCell<bool>,
 }
 
 impl SettingsShellState {
@@ -614,7 +632,7 @@ impl SettingsShellState {
         let mut drafts = SettingsFormDrafts::from_preferences(&prefs);
         let active_ws = ui.model.borrow().active_workspace_id.clone();
         if !active_ws.trim().is_empty() {
-            drafts.default_workspace_id = Some(active_ws);
+            drafts.marked_workspace_id = Some(active_ws);
         }
         Self {
             rev: signal(0),
@@ -629,8 +647,55 @@ impl SettingsShellState {
             copied_key: RefCell::new(None),
             input_composing: RefCell::new(false),
             updater: AppUpdaterState::new(),
-            last_loaded_archived_section: RefCell::new(false),
+            archived_loaded_for_mount: RefCell::new(false),
         }
+    }
+
+    /// Idempotently claims the one-time initial `ListArchivedThreads` dispatch per mount cycle.
+    pub fn claim_initial_archived_load(&self) -> bool {
+        let mut loaded = self.archived_loaded_for_mount.borrow_mut();
+        if *loaded {
+            return false;
+        }
+        *loaded = true;
+        true
+    }
+
+    /// Re-derives all editable form drafts from the current authoritative `UiPreferences`,
+    /// clears every transient modal/toast/feedback/IME flag, and refreshes engine probes when
+    /// the Settings window opens or re-mounts (`DECISION-MEMO §6.4`).
+    pub fn reset_for_window_open(&self, ui: &UiStore) {
+        let prefs = ui.preferences.get_untracked();
+        let mut next_drafts = SettingsFormDrafts::from_preferences(&prefs);
+        let active_ws = ui.model.borrow().active_workspace_id.clone();
+        if !active_ws.trim().is_empty() {
+            next_drafts.marked_workspace_id = Some(active_ws);
+        }
+        *self.drafts.borrow_mut() = next_drafts;
+        *self.confirm_modal.borrow_mut() = None;
+        *self.feedback.borrow_mut() = None;
+        self.toast.borrow_mut().dismiss();
+        *self.inline_check.borrow_mut() = InlineCheckState::default();
+        *self.copied_key.borrow_mut() = None;
+        *self.input_composing.borrow_mut() = false;
+        *self.archived_loaded_for_mount.borrow_mut() = false;
+        *self.engine_probes.borrow_mut() = collect_engine_probes(&prefs);
+        if let Some(ref path) = self.project_harness_prefs_path {
+            *self.project_default_harnesses.borrow_mut() =
+                load_project_default_harnesses(Some(path.as_path()));
+        }
+        self.bump();
+    }
+
+    /// Clears transient Settings-window UI overlays, toasts, and IME flags on close/unmount.
+    pub fn reset_ephemeral_on_close(&self) {
+        *self.confirm_modal.borrow_mut() = None;
+        *self.feedback.borrow_mut() = None;
+        self.toast.borrow_mut().dismiss();
+        *self.inline_check.borrow_mut() = InlineCheckState::default();
+        *self.copied_key.borrow_mut() = None;
+        *self.input_composing.borrow_mut() = false;
+        *self.archived_loaded_for_mount.borrow_mut() = false;
     }
 
     pub fn bump(&self) {
@@ -780,17 +845,25 @@ impl SettingsShellState {
         let Some(orig_name) = drafts.tpl_editing_original_name.clone() else {
             return;
         };
+        let is_dirty = drafts.has_slash_template_unsaved_edits(templates);
         if let Some(found) = templates
             .iter()
             .find(|t| t.name.eq_ignore_ascii_case(&orig_name))
         {
-            // Keep baseline clean when user hasn't modified fields away from the template name.
-            if drafts.tpl_name_input.eq_ignore_ascii_case(&orig_name) {
+            if !is_dirty {
                 drafts.load_template_form(found);
+            } else {
+                // Keep user's unsaved form edits intact; update baseline for dirty/revert tracking.
+                drafts.tpl_baseline = Some(found.clone());
             }
-        } else {
-            // Template was deleted externally (e.g. from `208`). Reset the editor form cleanly.
+        } else if !is_dirty {
+            // Template was deleted externally (e.g. from `208`) while clean. Reset editor cleanly.
             drafts.clear_template_form();
+        } else {
+            // Template was deleted externally while user had unsaved edits: preserve typed content
+            // and detach original name so user can still save as a new template.
+            drafts.tpl_editing_original_name = None;
+            drafts.tpl_baseline = None;
         }
         drop(drafts);
         if let Some(SettingsConfirmModal::DeleteSlashTemplate { name }) =

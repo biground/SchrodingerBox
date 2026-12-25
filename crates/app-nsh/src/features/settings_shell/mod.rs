@@ -17,7 +17,9 @@ pub mod workspaces;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use nsh_core::element::try_os;
 use nsh_core::prelude::*;
@@ -28,6 +30,31 @@ use crate::store::UiStore;
 use crate::theme::ToastTone;
 
 use state::{SettingsConfirmModal, ensure_settings_state};
+
+/// Delay before the startup silent update check fires (parity with `crates/app/src/main.rs`).
+pub const STARTUP_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(5);
+
+/// Operations whose `CoreEvent::Error` failures surface directly in the Settings feedback banner & Toast.
+pub fn is_settings_error_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "UpsertSlashTemplate"
+            | "DeleteSlashTemplate"
+            | "OpenWorkspace"
+            | "RemoveWorkspaceMigrateToUncategorized"
+            | "SetProjectWorktreePolicy"
+            | "SetSharedWorkspaceEnabled"
+            | "UnarchiveThread"
+            | "ListArchivedThreads"
+            | "PurgeAllArchivedThreads"
+            | "UpdateLongSessionPolicy"
+            | "RefreshModels"
+            | "SetHarnessDefaults"
+            | "SyncAllHarnessDefaults"
+            | "SetWatchdogConfig"
+            | "SetBackgroundHostMode"
+    )
+}
 
 /// One-time root installation hook for WO-214.
 ///
@@ -72,17 +99,7 @@ pub fn install(cx: &FeatureCtx) {
                     st_obs.bump();
                 }
                 CoreEvent::Error { operation, message } => {
-                    if matches!(
-                        operation.as_str(),
-                        "UpsertSlashTemplate"
-                            | "DeleteSlashTemplate"
-                            | "OpenWorkspace"
-                            | "RemoveWorkspaceMigrateToUncategorized"
-                            | "SetProjectWorktreePolicy"
-                            | "UnarchiveThread"
-                            | "PurgeAllArchivedThreads"
-                            | "UpdateLongSessionPolicy"
-                    ) {
+                    if is_settings_error_operation(operation.as_str()) {
                         st_obs.set_feedback(true, message.clone());
                         st_obs.show_toast(ToastTone::Error, message.clone());
                     }
@@ -92,13 +109,44 @@ pub fn install(cx: &FeatureCtx) {
         });
     }
 
-    // Startup silent update check (guarded strictly against unit tests & automation runs).
-    let auto_check = cx.store.preferences.get_untracked().auto_check_updates;
+    // Synchronize Settings window open/close lifecycle edges (`DECISION-MEMO §6.4` / `P1-2`):
+    // re-derive drafts from authoritative `UiPreferences` on `false -> true` and clear ephemeral
+    // overlays/IME flags on `true -> false`, without mutating signals synchronously in `install`.
+    {
+        let st_open = Rc::clone(&state);
+        let ui_open = Rc::clone(&cx.store);
+        let prev_open = RefCell::new(ui_open.signals.settings_open.get_untracked());
+        effect(move || {
+            let is_open = ui_open.signals.settings_open.get();
+            let was_open = std::mem::replace(&mut *prev_open.borrow_mut(), is_open);
+            if is_open && !was_open {
+                st_open.reset_for_window_open(&ui_open);
+            } else if !is_open && was_open {
+                st_open.reset_ephemeral_on_close();
+            }
+        });
+    }
+
+    // Startup silent update check after 5s delay without mutating signals synchronously in `install`
+    // (re-checks `auto_check_updates` and `shutdown_closing` after the delay; `P2-2`).
     let polling_disabled = *cx.store.automation_disable_polling.borrow();
-    if auto_check && !polling_disabled && try_os().is_some() {
-        let st_upd = Rc::clone(&state);
-        let ui_upd = Rc::clone(&cx.store);
-        st_upd.updater.trigger_check(st_upd.clone(), ui_upd, true);
+    if !polling_disabled && try_os().is_some() {
+        let st_weak = Rc::downgrade(&state);
+        let ui_weak = Rc::downgrade(&cx.store);
+        spawn(async move {
+            timer(STARTUP_UPDATE_CHECK_DELAY).await;
+            let (Some(st_upd), Some(ui_upd)) = (st_weak.upgrade(), ui_weak.upgrade()) else {
+                return;
+            };
+            if *ui_upd.shutdown_closing.borrow() {
+                return;
+            }
+            if ui_upd.preferences.get_untracked().auto_check_updates {
+                st_upd
+                    .updater
+                    .trigger_check(Rc::clone(&st_upd), ui_upd, true);
+            }
+        });
     }
 }
 

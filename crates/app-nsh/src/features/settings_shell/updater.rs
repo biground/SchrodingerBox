@@ -201,10 +201,10 @@ impl AppUpdaterState {
         if !self.status.borrow().can_check(silent) {
             return;
         }
-        self.set_status(&ui, AppUpdateStatus::Checking);
         if try_os().is_none() {
             return;
         }
+        self.set_status(&ui, AppUpdateStatus::Checking);
         spawn(async move {
             let version = current_app_version().to_owned();
             let (tx, rx) = flume::bounded(1);
@@ -236,15 +236,15 @@ impl AppUpdaterState {
             } if download_issue(release).is_none() => release.clone(),
             _ => return,
         };
+        if try_os().is_none() {
+            return;
+        }
         self.set_status(
             &cx.store,
             AppUpdateStatus::Downloading {
                 release: release.clone(),
             },
         );
-        if try_os().is_none() {
-            return;
-        }
         spawn(async move {
             let rel_bg = release.clone();
             let (tx, rx) = flume::bounded(1);

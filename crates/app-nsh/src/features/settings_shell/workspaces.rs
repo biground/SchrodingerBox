@@ -57,14 +57,14 @@ pub fn render_page(
             model.shared_workspaces.clone(),
         )
     };
-    let (path_input, search_query, show_hidden, sort_mode, default_ws_id) = {
+    let (path_input, search_query, show_hidden, sort_mode, marked_ws_id) = {
         let d = state.drafts.borrow();
         (
             d.workspace_path_input.clone(),
             d.workspace_search_query.clone(),
             d.workspace_show_hidden,
             d.workspace_sort_mode,
-            d.default_workspace_id
+            d.marked_workspace_id
                 .clone()
                 .or_else(|| active_workspace_id.clone()),
         )
@@ -96,7 +96,7 @@ pub fn render_page(
             workspaces.len(),
             &prefs,
             active_workspace_id.as_deref(),
-            default_ws_id.as_deref(),
+            marked_ws_id.as_deref(),
             &default_harnesses,
             &shared_workspaces,
             copied_key.as_deref(),
@@ -227,7 +227,7 @@ fn render_workspaces_list_section(
     total_count: usize,
     prefs: &crate::theme::UiPreferences,
     main_active_id: Option<&str>,
-    default_ws_id: Option<&str>,
+    marked_ws_id: Option<&str>,
     default_harnesses: &std::collections::BTreeMap<String, HarnessKind>,
     shared_workspaces: &[SharedWorkspaceRecord],
     copied_key: Option<&str>,
@@ -332,7 +332,7 @@ fn render_workspaces_list_section(
     for (idx, ws) in workspaces.iter().enumerate() {
         let is_last = idx + 1 == len;
         let is_main_active = main_active_id == Some(ws.id.as_str());
-        let is_default = default_ws_id == Some(ws.id.as_str());
+        let is_marked = marked_ws_id == Some(ws.id.as_str());
         let is_hidden = prefs.is_workspace_hidden(&ws.id);
         let default_harness = default_harnesses.get(&ws.id).copied();
         let shared_record = shared_workspaces.iter().find(|sw| sw.project_id == ws.id);
@@ -343,7 +343,7 @@ fn render_workspaces_list_section(
             idx,
             ws,
             is_main_active,
-            is_default,
+            is_marked,
             is_hidden,
             default_harness,
             shared_record,
@@ -363,7 +363,7 @@ fn render_workspace_row(
     idx: usize,
     ws: &WorkspaceProject,
     is_main_active: bool,
-    is_default: bool,
+    is_marked: bool,
     is_hidden: bool,
     default_harness: Option<HarnessKind>,
     shared_record: Option<&SharedWorkspaceRecord>,
@@ -384,8 +384,8 @@ fn render_workspace_row(
     let is_copied = copied_key == Some(copy_key.as_str());
 
     let ws_id_new = ws.id.clone();
-    let ws_id_default = ws.id.clone();
-    let ws_name_default = ws.name.clone();
+    let ws_id_mark = ws.id.clone();
+    let ws_name_mark = ws.name.clone();
     let ws_path_dir = ws.path.clone();
     let ws_path_term = ws.path.clone();
     let ws_id_hide = ws.id.clone();
@@ -582,10 +582,10 @@ fn render_workspace_row(
                                         theme.brand,
                                     ))
                                 })
-                                .when(is_default, |row| {
+                                .when(is_marked && !is_main_active, |row| {
                                     row.child(badge_chip(
                                         theme,
-                                        "默认工作区",
+                                        "当前标记",
                                         theme.panel,
                                         theme.line_strong,
                                         theme.text,
@@ -663,19 +663,21 @@ fn render_workspace_row(
                                 );
                             },
                         ))
-                        .when(!is_default, |row| {
+                        .when(!is_marked, |row| {
                             row.child(action_chip(
-                                &format!("settings-ws-set-default-{idx}"),
-                                "设为默认",
+                                &format!("settings-ws-mark-current-{idx}"),
+                                "标记关注",
                                 theme,
                                 hover_bg,
                                 press_bg,
                                 move || {
-                                    st_def.drafts.borrow_mut().default_workspace_id =
-                                        Some(ws_id_default.clone());
+                                    st_def.drafts.borrow_mut().marked_workspace_id =
+                                        Some(ws_id_mark.clone());
                                     st_def.show_toast(
-                                        ToastTone::Success,
-                                        format!("已将「{ws_name_default}」设为默认工作区"),
+                                        ToastTone::Info,
+                                        format!(
+                                            "已在当前设置窗标记「{ws_name_mark}」（仅本次展示，不影响全局默认持久化）"
+                                        ),
                                     );
                                 },
                             ))
