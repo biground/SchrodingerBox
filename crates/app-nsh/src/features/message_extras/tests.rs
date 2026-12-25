@@ -37,36 +37,47 @@ use workbench_core::peer::remote_view::RemoteResyncReason;
 use workbench_core::peer::rpc::RemoteThreadSummary;
 use workbench_core::theme::ThemeMode;
 
+use crate::contracts::ports::{
+    ACTION_DOMAIN_AUXILIARY, ACTION_ENQUEUE_BTW_SELECTION, BtwSelectionPayload,
+    SYNTHETIC_QUOTE_BTW_CONCLUSION, SYNTHETIC_QUOTE_BTW_CONCLUSION_LEGACY,
+    SYNTHETIC_QUOTE_SCRATCHPAD_NOTE,
+};
 use crate::contracts::{
     CardTargetContext, FeatureCtx, LightboxOpenRequest, LightboxTargetKind, MessageHostContext,
     OverlayDismissTarget, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
     PreflightRevalidateNotice, PreflightReviewOutcome, PreflightReviewPort, PreflightReviewRequest,
-    PromptRailHostContext, RevealAnnotationRequest, UiIntent, WindowScope,
+    PromptRailHostContext, RevealAnnotationRequest, RightPanelRoute, UiIntent, WindowScope,
     wrap_table_scroll_with_viewport_hook,
 };
 use crate::features::build_feature_ports;
-use crate::features::transcript::coords::format_user_message_markdown;
-use crate::store::{RowKey, UiStore};
+use crate::features::transcript::coords::{
+    SelectionPlainSpan, StructuredAnnotationSelectionPayload, format_user_message_markdown,
+};
+use crate::store::{DirtyFlags, RowKey, UiStore};
 use crate::theme::{FontConfig, NshTheme, UiPreferences};
 use crate::window::Backdrop;
 
 use super::annotations::{
-    DisplayProjection, MAX_SOURCEMAP_RESYNC_ATTEMPTS, PRIORITY_DRAFT, PRIORITY_FOCUSED,
-    PRIORITY_SEARCH, PRIORITY_SUBMITTED, build_item_range_highlights,
-    build_item_range_highlights_detailed, plain_range_to_raw_ranges, raw_range_to_plain_ranges,
-    render_message_annotation_extras, resolve_reveal_plain_range, sync_message_annotations_host,
+    AnnotationPopoverState, DisplayProjection, MAX_SOURCEMAP_RESYNC_ATTEMPTS, PRIORITY_DRAFT,
+    PRIORITY_FOCUSED, PRIORITY_SEARCH, PRIORITY_SUBMITTED, build_item_range_highlights,
+    build_item_range_highlights_detailed, dispatch_popover_send_to_btw, matches_reveal_request,
+    plain_range_to_raw_ranges, raw_range_to_plain_ranges, render_message_annotation_extras,
+    resolve_reveal_plain_range, sync_message_annotations_host,
 };
 use super::lightbox::{
     LightboxContent, clamp_image_pan, close_lightbox, image_wheel, is_allowed_inline_image_uri,
     open_lightbox, resolve_image_lightbox_state, table_lightbox_shift_wheel_target,
 };
-use super::preflight::{notify_preflight_page_loaded, source_slice_matches_quote};
+use super::preflight::{
+    MAX_PREFLIGHT_PAGE_STEPS, notify_preflight_page_loaded, source_slice_matches_quote,
+};
 use super::prompt_rail::{
     MAX_VISIBLE_TICKS, PROMPT_RAIL_PREVIEW_MARGIN, PromptAnchorTickState, RAIL_RIGHT_EDGE,
     RAIL_RIGHT_MIN, TICK_PITCH_DEFAULT, TICK_WIDTH_ACTIVE_REST, TICK_WIDTH_REST, TICK_WIDTH_WAVE_0,
     clamp_preview_card_top, compute_active_prompt_anchor_id, compute_compact_rail_layout,
     compute_wave_tick_metrics, dispatch_prompt_anchor_jump, first_loaded_anchor_index,
-    is_prompt_anchor_loaded, mix_hsla, rail_right, resolve_prompt_anchor_tick_state,
+    is_active_prompt_rail_target, is_prompt_anchor_loaded, mix_hsla, rail_right,
+    resolve_active_prompt_anchor_for_viewport, resolve_prompt_anchor_tick_state,
     resolve_prompt_rail_data, should_show_prompt_anchor_rail,
 };
 use super::table_scroll::{
@@ -1178,13 +1189,32 @@ fn wo210_r1_p0_reactive_annotations_rev_and_composer_rev_toggle_popover_and_chip
     let runs_0 = render_runs.get();
     assert_eq!(runs_0, 1);
 
-    // 1. Selection `Annotate` action opens popover -> `annotations_rev` invalidates reactive memo.
+    // 1. Selection `Annotate` action opens popover via structured JSON + SourceMap ->
+    //    `annotations_rev` invalidates reactive memo.
+    ctrl.register_test_source_map(
+        rk.clone(),
+        build_test_sourcemap_with_links("关键结论与实现细节"),
+    );
+    let structured_sel = StructuredAnnotationSelectionPayload {
+        row_key: rk.clone(),
+        content_version: 0,
+        start_utf16: 0,
+        end_utf16: 4,
+        selected_text: "关键结论".to_owned(),
+        spans: vec![SelectionPlainSpan {
+            row_key: rk.clone(),
+            content_version: 0,
+            start_utf16: 0,
+            end_utf16: 4,
+        }],
+    };
+    let encoded_sel = structured_sel.encode().expect("encode selection");
     let opened = cx.store.intent_handlers.dispatch(
         &cx.store,
         &UiIntent::Custom {
             domain: "message_extras",
             action: "open_annotation_popover".to_owned(),
-            payload: Some("a-react|关键结论".to_owned()),
+            payload: Some(encoded_sel.clone()),
         },
     );
     assert!(opened);
@@ -1233,7 +1263,7 @@ fn wo210_r1_p0_reactive_annotations_rev_and_composer_rev_toggle_popover_and_chip
         &UiIntent::Custom {
             domain: "message_extras",
             action: "open_annotation_popover".to_owned(),
-            payload: Some("a-react|关键结论".to_owned()),
+            payload: Some(encoded_sel),
         },
     );
     *ctrl.focused_annotation_id.borrow_mut() = Some("ann-draft-r1".to_owned());
@@ -1994,4 +2024,948 @@ fn wo210_r1_p1_5_image_lightbox_intent_restores_focus_and_p2_5_uri_allowlist() {
     );
     assert!(blocked.resolved_uri.is_none());
     assert!(blocked.error.is_some());
+}
+
+fn build_test_sourcemap_with_links(raw: &str) -> Rc<SourceMap> {
+    let bytes = raw.as_bytes();
+    let mut pieces = Vec::new();
+    let mut i = 0usize;
+    let mut u16_cursor = 0u32;
+
+    let push_visible =
+        |slice: &str, base_byte: usize, pieces: &mut Vec<Piece>, u16_cur: &mut u32| {
+            for (rel, ch) in slice.char_indices() {
+                let b_start = base_byte + rel;
+                let b_end = b_start + ch.len_utf8();
+                let u_end = *u16_cur + ch.len_utf16() as u32;
+                let kind = if ch.is_ascii() {
+                    MapKind::Literal
+                } else {
+                    MapKind::Decoded
+                };
+                pieces.push(Piece {
+                    src: b_start..b_end,
+                    plain: *u16_cur..u_end,
+                    kind,
+                });
+                *u16_cur = u_end;
+            }
+        };
+
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(rb_rel) = raw[i + 1..].find("](")
+        {
+            let rb = i + 1 + rb_rel;
+            if let Some(rp_rel) = raw[rb + 2..].find(')') {
+                let rp = rb + 2 + rp_rel;
+                pieces.push(Piece {
+                    src: i..(i + 1),
+                    plain: u16_cursor..u16_cursor,
+                    kind: MapKind::Hidden,
+                });
+                push_visible(&raw[(i + 1)..rb], i + 1, &mut pieces, &mut u16_cursor);
+                pieces.push(Piece {
+                    src: rb..(rp + 1),
+                    plain: u16_cursor..u16_cursor,
+                    kind: MapKind::Hidden,
+                });
+                i = rp + 1;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().expect("valid char");
+        let b_end = i + ch.len_utf8();
+        let u_end = u16_cursor + ch.len_utf16() as u32;
+        pieces.push(Piece {
+            src: i..b_end,
+            plain: u16_cursor..u_end,
+            kind: if ch.is_ascii() {
+                MapKind::Literal
+            } else {
+                MapKind::Decoded
+            },
+        });
+        u16_cursor = u_end;
+        i = b_end;
+    }
+
+    Rc::new(SourceMap::from_blocks(
+        1,
+        raw.len(),
+        u16_cursor,
+        vec![BlockMap::new(0, 0, Rc::from(pieces))],
+    ))
+}
+
+#[test]
+fn wo213d_p1_02_synthetic_quotes_pass_new_and_existing_sessions_while_corrupt_blocked() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-exist",
+        vec![TranscriptItem::assistant("a-1", "正文消息", "10:00", false)],
+        Some(1),
+        false,
+    ));
+    let (cx, _) = make_ctx(model);
+    let reviewer = cx.store.preflight_review.borrow().clone();
+
+    // 1. Known 212 synthetic quotes pass in BOTH brand-new session (`thread_id: None`) AND existing session.
+    for target_id in [
+        SYNTHETIC_QUOTE_BTW_CONCLUSION,
+        SYNTHETIC_QUOTE_BTW_CONCLUSION_LEGACY,
+        SYNTHETIC_QUOTE_SCRATCHPAD_NOTE,
+        "file-preview:src/main.rs",
+    ] {
+        let ann = DraftAnnotation::new("syn-1", target_id, 0..10, "有效摘录", "");
+        for tid in [None, Some("thr-exist".to_owned())] {
+            let req = PreflightReviewRequest {
+                request_id: 10,
+                draft_key: tid.clone().unwrap_or_default(),
+                draft_version: 1,
+                host_id: None,
+                thread_id: tid,
+                annotations: vec![ann.clone()],
+            };
+            assert_eq!(
+                reviewer.review_before_submit(&cx.store, &req),
+                PreflightReviewOutcome::Ready,
+                "synthetic target `{target_id}` must pass preflight"
+            );
+        }
+    }
+
+    // 2. Unknown target_item_id, empty quote, broken range, and corrupted extra_ranges MUST be Blocked.
+    let bad_cases = [
+        DraftAnnotation::new("bad-unknown", "unknown-item-99", 0..6, "摘录", "批注"),
+        DraftAnnotation::new(
+            "bad-range",
+            SYNTHETIC_QUOTE_BTW_CONCLUSION,
+            4..4,
+            "摘录",
+            "",
+        ),
+        DraftAnnotation::new(
+            "bad-quote",
+            SYNTHETIC_QUOTE_SCRATCHPAD_NOTE,
+            0..4,
+            "   ",
+            "",
+        ),
+        DraftAnnotation::new(
+            "bad-extra",
+            SYNTHETIC_QUOTE_BTW_CONCLUSION,
+            0..4,
+            "摘录",
+            "",
+        )
+        .with_extra_ranges(vec![AnnotationSourceSpan {
+            target_item_id: "unknown-extra".to_owned(),
+            source_start: 0,
+            source_end: 3,
+        }]),
+    ];
+    for ann in bad_cases {
+        let req = PreflightReviewRequest {
+            request_id: 11,
+            draft_key: "thr-exist".to_owned(),
+            draft_version: 2,
+            host_id: None,
+            thread_id: Some("thr-exist".to_owned()),
+            annotations: vec![ann],
+        };
+        assert!(
+            matches!(
+                reviewer.review_before_submit(&cx.store, &req),
+                PreflightReviewOutcome::Blocked { .. }
+            ),
+            "corrupted or unknown annotation must remain fail-closed Blocked"
+        );
+    }
+}
+
+#[test]
+fn wo213d_p1_03_structured_selection_reverse_map_duplicates_cjk_emoji_links_and_unready_cleanup() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let raw_dup = "foo xx foo";
+    let raw_emoji = "你好🚀测试";
+    let raw_link = "请看 [设计文档](https://example.com/spec) 细节";
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-p103",
+        vec![
+            TranscriptItem::assistant("a-dup", raw_dup, "10:00", false),
+            TranscriptItem::assistant("a-emoji", raw_emoji, "10:01", false),
+            TranscriptItem::assistant("a-link", raw_link, "10:02", false),
+        ],
+        Some(1),
+        false,
+    ));
+    model.active_thread_id = Some("thr-p103".to_owned());
+
+    let (cx, _) = make_ctx(model);
+    let ctrl = ensure_controller(&cx.store);
+    let reviewer = cx.store.preflight_review.borrow().clone();
+    let theme = make_theme(ThemeMode::Dark);
+
+    // 1. SourceMap unready -> open_annotation_popover fails closed & recycles `annotation_popover_open`.
+    cx.store.overlays.borrow_mut().annotation_popover_open = true;
+    let rk_dup = RowKey::local("thr-p103", "a-dup");
+    let unready_payload = StructuredAnnotationSelectionPayload {
+        row_key: rk_dup.clone(),
+        content_version: 0,
+        start_utf16: 7,
+        end_utf16: 10,
+        selected_text: "foo".to_owned(),
+        spans: vec![SelectionPlainSpan {
+            row_key: rk_dup.clone(),
+            content_version: 0,
+            start_utf16: 7,
+            end_utf16: 10,
+        }],
+    }
+    .encode()
+    .expect("encode");
+    let opened_unready = cx.store.intent_handlers.dispatch(
+        &cx.store,
+        &UiIntent::Custom {
+            domain: "message_extras",
+            action: "open_annotation_popover".to_owned(),
+            payload: Some(unready_payload.clone()),
+        },
+    );
+    assert!(!opened_unready);
+    assert!(
+        !cx.store.overlays.borrow().annotation_popover_open,
+        "unready SourceMap must recycle overlays.annotation_popover_open"
+    );
+
+    // 2. Duplicate word `"foo xx foo"` selecting SECOND `"foo"` (`7..10`) -> exact raw `7..10`,
+    //    highlight matches `7..10`, preflight returns `Ready`.
+    let sm_dup = build_test_sourcemap_with_links(raw_dup);
+    ctrl.register_test_source_map(rk_dup.clone(), Rc::clone(&sm_dup));
+    assert!(cx.store.intent_handlers.dispatch(
+        &cx.store,
+        &UiIntent::Custom {
+            domain: "message_extras",
+            action: "open_annotation_popover".to_owned(),
+            payload: Some(unready_payload),
+        },
+    ));
+    let pop_dup = ctrl.annotation_popover.borrow().clone().expect("popover");
+    assert_eq!(pop_dup.source_range, 7..10);
+    let ann_dup = DraftAnnotation::new(
+        "ann-dup-2",
+        "a-dup",
+        pop_dup.source_range,
+        pop_dup.quote,
+        "第二个 foo",
+    );
+    let _ = cx
+        .store
+        .model
+        .borrow_mut()
+        .upsert_draft_annotation(Some("thr-p103"), ann_dup.clone());
+    let hl_dup = build_item_range_highlights(
+        &cx.store.model.borrow(),
+        &rk_dup,
+        &TranscriptItem::assistant("a-dup", raw_dup, "10:00", false),
+        Some(sm_dup.as_ref()),
+        None,
+        &theme,
+    );
+    assert_eq!(hl_dup.len(), 1);
+    assert_eq!(hl_dup[0].range, TextViewRange::new(7, 10));
+    assert_eq!(
+        reviewer.review_before_submit(
+            &cx.store,
+            &PreflightReviewRequest {
+                request_id: 21,
+                draft_key: "thr-p103".to_owned(),
+                draft_version: 1,
+                host_id: None,
+                thread_id: Some("thr-p103".to_owned()),
+                annotations: vec![ann_dup],
+            },
+        ),
+        PreflightReviewOutcome::Ready
+    );
+
+    // 3. CJK + Emoji UTF-16 surrogate pair (`"你好🚀测试"`): `"🚀测试"` is UTF-16 `2..6`.
+    let rk_emoji = RowKey::local("thr-p103", "a-emoji");
+    let sm_emoji = build_test_sourcemap_with_links(raw_emoji);
+    ctrl.register_test_source_map(rk_emoji.clone(), Rc::clone(&sm_emoji));
+    let emoji_payload = StructuredAnnotationSelectionPayload {
+        row_key: rk_emoji.clone(),
+        content_version: 0,
+        start_utf16: 2,
+        end_utf16: 6,
+        selected_text: "🚀测试".to_owned(),
+        spans: vec![SelectionPlainSpan {
+            row_key: rk_emoji.clone(),
+            content_version: 0,
+            start_utf16: 2,
+            end_utf16: 6,
+        }],
+    }
+    .encode()
+    .expect("encode emoji");
+    assert!(cx.store.intent_handlers.dispatch(
+        &cx.store,
+        &UiIntent::Custom {
+            domain: "message_extras",
+            action: "open_annotation_popover".to_owned(),
+            payload: Some(emoji_payload),
+        },
+    ));
+    let pop_emoji = ctrl
+        .annotation_popover
+        .borrow()
+        .clone()
+        .expect("emoji popover");
+    assert_eq!(&raw_emoji[pop_emoji.source_range.clone()], "🚀测试");
+    let ann_emoji = DraftAnnotation::new(
+        "ann-emoji",
+        "a-emoji",
+        pop_emoji.source_range,
+        pop_emoji.quote,
+        "代理对",
+    );
+    let _ = cx
+        .store
+        .model
+        .borrow_mut()
+        .upsert_draft_annotation(Some("thr-p103"), ann_emoji.clone());
+    let hl_emoji = build_item_range_highlights(
+        &cx.store.model.borrow(),
+        &rk_emoji,
+        &TranscriptItem::assistant("a-emoji", raw_emoji, "10:01", false),
+        Some(sm_emoji.as_ref()),
+        None,
+        &theme,
+    );
+    assert_eq!(hl_emoji[0].range, TextViewRange::new(2, 6));
+    assert_eq!(
+        reviewer.review_before_submit(
+            &cx.store,
+            &PreflightReviewRequest {
+                request_id: 22,
+                draft_key: "thr-p103".to_owned(),
+                draft_version: 2,
+                host_id: None,
+                thread_id: Some("thr-p103".to_owned()),
+                annotations: vec![ann_emoji],
+            },
+        ),
+        PreflightReviewOutcome::Ready
+    );
+
+    // 4. Markdown link (`"请看 [设计文档](https://example.com/spec) 细节"`):
+    //    Plain text is `"请看 设计文档 细节"` (length 10 UTF-16); selecting `"看 设计文档 细"` (`1..9`).
+    let rk_link = RowKey::local("thr-p103", "a-link");
+    let sm_link = build_test_sourcemap_with_links(raw_link);
+    ctrl.register_test_source_map(rk_link.clone(), Rc::clone(&sm_link));
+    let link_payload = StructuredAnnotationSelectionPayload {
+        row_key: rk_link.clone(),
+        content_version: 0,
+        start_utf16: 1,
+        end_utf16: 9,
+        selected_text: "看 设计文档 细".to_owned(),
+        spans: vec![SelectionPlainSpan {
+            row_key: rk_link.clone(),
+            content_version: 0,
+            start_utf16: 1,
+            end_utf16: 9,
+        }],
+    }
+    .encode()
+    .expect("encode link");
+    assert!(cx.store.intent_handlers.dispatch(
+        &cx.store,
+        &UiIntent::Custom {
+            domain: "message_extras",
+            action: "open_annotation_popover".to_owned(),
+            payload: Some(link_payload),
+        },
+    ));
+    let pop_link = ctrl
+        .annotation_popover
+        .borrow()
+        .clone()
+        .expect("link popover");
+    let ann_link = DraftAnnotation::new(
+        "ann-link",
+        "a-link",
+        pop_link.source_range,
+        pop_link.quote,
+        "链接跨段",
+    );
+    let _ = cx
+        .store
+        .model
+        .borrow_mut()
+        .upsert_draft_annotation(Some("thr-p103"), ann_link.clone());
+    let hl_link = build_item_range_highlights(
+        &cx.store.model.borrow(),
+        &rk_link,
+        &TranscriptItem::assistant("a-link", raw_link, "10:02", false),
+        Some(sm_link.as_ref()),
+        None,
+        &theme,
+    );
+    assert_eq!(hl_link[0].range, TextViewRange::new(1, 9));
+    assert_eq!(
+        reviewer.review_before_submit(
+            &cx.store,
+            &PreflightReviewRequest {
+                request_id: 23,
+                draft_key: "thr-p103".to_owned(),
+                draft_version: 3,
+                host_id: None,
+                thread_id: Some("thr-p103".to_owned()),
+                annotations: vec![ann_link],
+            },
+        ),
+        PreflightReviewOutcome::Ready
+    );
+}
+
+#[test]
+fn wo213d_p1_04_popover_send_to_btw_emits_structured_payload_without_redundant_route() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    let remote_summary = make_remote_summary("peer-seoul", "sws-btw", "thr-btw");
+    let remote_snapshot = TranscriptPage {
+        thread_id: "thr-btw".to_owned(),
+        items: vec![
+            SequencedTranscriptItem {
+                item_seq: 100,
+                item: TranscriptItem::assistant("a-old", "older excerpt here", "10:00", false),
+            },
+            SequencedTranscriptItem {
+                item_seq: 101,
+                item: TranscriptItem::assistant("a-new", "newest tail message", "10:01", false),
+            },
+        ],
+        earliest_seq: Some(100),
+        latest_seq: Some(101),
+        total_items: 2,
+        has_more: false,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-seoul".to_owned(),
+        "Seoul".to_owned(),
+        remote_summary,
+        remote_snapshot,
+        7,
+    ));
+
+    let (cx, intents) = make_ctx(model);
+    let ctrl = ensure_controller(&cx.store);
+    let rk_old = RowKey::remote("peer-seoul", "thr-btw", "a-old");
+    let host = MessageHostContext {
+        row_key: rk_old.clone(),
+        content_rev: 1,
+        annotations: TextViewAnnotations::new(),
+        table_viewport_wrap: wrap_table_scroll_with_viewport_hook,
+        open_lightbox: Rc::new(|_| {}),
+        restore_focus: Rc::new(|| {}),
+        reveal_request_id: None,
+        reveal_cancelled: signal(false),
+    };
+    let pop = AnnotationPopoverState {
+        row_key: rk_old,
+        annotation_id: None,
+        source_range: 6..13,
+        extra_ranges: Vec::new(),
+        plain_range: Some((6, 13)),
+        quote: "excerpt".to_owned(),
+        draft_note: String::new(),
+        is_submitted_readonly: false,
+    };
+    let old_item = TranscriptItem::assistant("a-old", "older excerpt here", "10:00", false);
+
+    assert!(dispatch_popover_send_to_btw(
+        &cx, &ctrl, &host, &old_item, &pop
+    ));
+    assert_eq!(intents.borrow().len(), 1);
+    assert!(
+        !intents
+            .borrow()
+            .iter()
+            .any(|i| matches!(i, UiIntent::OpenRightRoute(RightPanelRoute::Session(_))))
+    );
+    let decoded = match &intents.borrow()[0] {
+        UiIntent::Custom {
+            domain,
+            action,
+            payload: Some(raw),
+        } if *domain == ACTION_DOMAIN_AUXILIARY && action == ACTION_ENQUEUE_BTW_SELECTION => {
+            BtwSelectionPayload::decode(raw).expect("decode BtwSelectionPayload")
+        }
+        other => panic!("unexpected intent: {other:?}"),
+    };
+    assert_eq!(decoded.host_id.as_deref(), Some("peer-seoul"));
+    assert_eq!(decoded.shared_workspace_id.as_deref(), Some("sws-btw"));
+    assert_eq!(decoded.thread_id.as_deref(), Some("thr-btw"));
+    assert_eq!(decoded.item_id, "a-old");
+    assert_eq!(decoded.item_seq, Some(100));
+    assert_eq!(decoded.start_utf16, 6);
+    assert_eq!(decoded.end_utf16, 13);
+    assert_eq!(decoded.selected_text, "excerpt");
+}
+
+#[test]
+fn wo213d_p1_05_prompt_rail_tracks_active_target_and_rejects_stale_clicks() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-same",
+        vec![TranscriptItem::user("lu-1", "本地提问", "10:00")],
+        Some(1),
+        false,
+    ));
+    model.active_thread_id = Some("thr-same".to_owned());
+
+    let (cx, intents) = make_ctx(model);
+    let ctrl = ensure_controller(&cx.store);
+    let jumps: Rc<RefCell<Vec<(CardTargetContext, Option<i64>)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let jumps_cb = Rc::clone(&jumps);
+    let host = PromptRailHostContext {
+        viewport_width: 1440.0,
+        main_width: 960.0,
+        scroll_to_anchor: Rc::new(move |target, seq| {
+            jumps_cb.borrow_mut().push((target, seq));
+        }),
+    };
+
+    // 1. Local target active -> local jump succeeds.
+    let local_target = CardTargetContext::local("thr-same");
+    let local_anchor = make_anchor(1, "lu-1", 1);
+    assert!(is_active_prompt_rail_target(
+        &cx.store.model.borrow(),
+        &local_target
+    ));
+    assert!(dispatch_prompt_anchor_jump(
+        &cx,
+        &ctrl,
+        &host,
+        local_target.clone(),
+        &local_anchor,
+        true,
+    ));
+    assert_eq!(jumps.borrow().len(), 1);
+
+    // 2. Switch to Remote B with identical `thread_id = "thr-same"` via `active_target_rev` bump.
+    let remote_b_snap = TranscriptPage {
+        thread_id: "thr-same".to_owned(),
+        items: vec![SequencedTranscriptItem {
+            item_seq: 10,
+            item: TranscriptItem::user("rbu-1", "远端 B 提问", "11:00"),
+        }],
+        earliest_seq: Some(10),
+        latest_seq: Some(10),
+        total_items: 1,
+        has_more: false,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    cx.store.model.borrow_mut().active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-b".to_owned(),
+        "Peer B".to_owned(),
+        make_remote_summary("peer-b", "sws-b", "thr-same"),
+        remote_b_snap,
+        1,
+    ));
+    let mut dirty = DirtyFlags::default();
+    dirty.active_thread_changed = true;
+    cx.store.commit_dirty(&dirty);
+
+    // Stale click for Local A MUST be rejected with ZERO dispatches!
+    jumps.borrow_mut().clear();
+    intents.borrow_mut().clear();
+    assert!(!is_active_prompt_rail_target(
+        &cx.store.model.borrow(),
+        &local_target
+    ));
+    assert!(!dispatch_prompt_anchor_jump(
+        &cx,
+        &ctrl,
+        &host,
+        local_target,
+        &local_anchor,
+        true,
+    ));
+    assert!(jumps.borrow().is_empty());
+    assert!(intents.borrow().is_empty());
+
+    // 3. Switch from Remote B (`peer-b`) to Remote C (`peer-c`) with SAME `thread_id = "thr-same"`.
+    let remote_b_target = CardTargetContext::remote("peer-b", Some("sws-b".to_owned()), "thr-same");
+    let remote_c_snap = TranscriptPage {
+        thread_id: "thr-same".to_owned(),
+        items: vec![SequencedTranscriptItem {
+            item_seq: 20,
+            item: TranscriptItem::user("rcu-1", "远端 C 提问", "12:00"),
+        }],
+        earliest_seq: Some(20),
+        latest_seq: Some(20),
+        total_items: 1,
+        has_more: false,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    cx.store.model.borrow_mut().active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-c".to_owned(),
+        "Peer C".to_owned(),
+        make_remote_summary("peer-c", "sws-c", "thr-same"),
+        remote_c_snap,
+        2,
+    ));
+    cx.store.commit_dirty(&dirty);
+
+    assert!(!dispatch_prompt_anchor_jump(
+        &cx,
+        &ctrl,
+        &host,
+        remote_b_target,
+        &make_anchor(10, "rbu-1", 1),
+        true,
+    ));
+    assert!(jumps.borrow().is_empty());
+    assert!(intents.borrow().is_empty());
+
+    // 4. Close Remote C -> Remote C target becomes inactive and rail_rev bumps cleanly.
+    let remote_c_target = CardTargetContext::remote("peer-c", Some("sws-c".to_owned()), "thr-same");
+    let rail_before_close = ctrl.rail_rev.get_untracked();
+    cx.store.model.borrow_mut().active_remote_thread = None;
+    cx.store.model.borrow_mut().active_thread_id = None;
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::RemoteThreadClosed {
+            host_id: "peer-c".to_owned(),
+            thread_id: "thr-same".to_owned(),
+        },
+    );
+    assert!(ctrl.rail_rev.get_untracked() > rail_before_close);
+    assert!(!dispatch_prompt_anchor_jump(
+        &cx,
+        &ctrl,
+        &host,
+        remote_c_target,
+        &make_anchor(20, "rcu-1", 1),
+        true,
+    ));
+    assert!(jumps.borrow().is_empty());
+}
+
+#[test]
+fn wo213d_p2_01_preflight_dedup_stalled_cursor_32_page_cap_and_no_history_reach_blocked() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-budget",
+        vec![TranscriptItem::assistant("a-100", "最新页", "10:00", false)],
+        Some(100),
+        true,
+    ));
+    model.active_thread_id = Some("thr-budget".to_owned());
+
+    let (cx, intents) = make_ctx(model);
+    let notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> = Rc::new(RefCell::new(Vec::new()));
+    let notices_cb = Rc::clone(&notices);
+    cx.register_preflight_revalidate_listener("test_208_budget", move |_, n| {
+        notices_cb.borrow_mut().push(n.clone());
+    });
+    let reviewer = cx.store.preflight_review.borrow().clone();
+
+    // 1. Duplicate calls for the same `(thread_id, cursor)` dispatch ONLY ONE page request.
+    let stalled_req = PreflightReviewRequest {
+        request_id: 301,
+        draft_key: "thr-budget".to_owned(),
+        draft_version: 1,
+        host_id: None,
+        thread_id: Some("thr-budget".to_owned()),
+        annotations: vec![DraftAnnotation::new(
+            "ann-miss",
+            "a-never",
+            0..6,
+            "旧文",
+            "查",
+        )],
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &stalled_req),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &stalled_req),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert_eq!(
+        intents.borrow().len(),
+        1,
+        "duplicate (thread_id, cursor) must be strictly deduplicated"
+    );
+
+    // LibraryInspector page for same thread must NOT trigger stalled-cursor termination!
+    let insp_page = TranscriptPage {
+        thread_id: "thr-budget".to_owned(),
+        items: Vec::new(),
+        earliest_seq: Some(100),
+        latest_seq: Some(100),
+        total_items: 1,
+        has_more: true,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    cx.store.transient.borrow_mut().library_inspector_page = Some(insp_page.clone());
+    cx.store
+        .event_observers
+        .notify(&cx.store, &CoreEvent::OlderTranscriptPageLoaded(insp_page));
+    assert!(notices.borrow().is_empty());
+
+    // 2. Real Transcript page arrives with STALLED cursor (`earliest_loaded_seq` still 100) ->
+    //    notifies `208` and revalidation deterministically returns `Blocked`!
+    cx.store.transient.borrow_mut().library_inspector_page = None;
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+            thread_id: "thr-budget".to_owned(),
+            items: Vec::new(),
+            earliest_seq: Some(100),
+            latest_seq: Some(100),
+            total_items: 1,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        }),
+    );
+    assert_eq!(notices.borrow().len(), 1);
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &stalled_req),
+        PreflightReviewOutcome::Blocked { .. }
+    ));
+
+    // 3. 32-page cumulative cap: advancing cursor 32 times terminates in `Blocked` (never resets!).
+    notices.borrow_mut().clear();
+    intents.borrow_mut().clear();
+    {
+        let mut m = cx.store.model.borrow_mut();
+        m.threads[0].earliest_loaded_seq = Some(500);
+        m.threads[0].has_older_history = true;
+    }
+    let cap_req = PreflightReviewRequest {
+        request_id: 302,
+        draft_key: "thr-budget".to_owned(),
+        draft_version: 2,
+        host_id: None,
+        thread_id: Some("thr-budget".to_owned()),
+        annotations: vec![DraftAnnotation::new(
+            "ann-cap",
+            "a-never-found",
+            0..6,
+            "旧文",
+            "查",
+        )],
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &cap_req),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    for step in 1..=MAX_PREFLIGHT_PAGE_STEPS {
+        let next_cursor = 500 - i64::from(step) * 10;
+        {
+            let mut m = cx.store.model.borrow_mut();
+            m.threads[0].earliest_loaded_seq = Some(next_cursor);
+            m.threads[0].has_older_history = true;
+        }
+        cx.store.event_observers.notify(
+            &cx.store,
+            &CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                thread_id: "thr-budget".to_owned(),
+                items: Vec::new(),
+                earliest_seq: Some(next_cursor),
+                latest_seq: Some(next_cursor),
+                total_items: 1,
+                has_more: true,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            }),
+        );
+    }
+    assert_eq!(notices.borrow().len(), 1);
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &cap_req),
+        PreflightReviewOutcome::Blocked { .. }
+    ));
+}
+
+#[test]
+fn wo213d_p2_02_mounted_long_row_sequential_reveals_cancel_same_id_and_live_rail_viewport() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let long_body = "alpha first target paragraph\n\nomega second target paragraph";
+    let first_start = long_body.find("first target").unwrap();
+    let first_end = first_start + "first target".len();
+    let second_start = long_body.find("second target").unwrap();
+    let second_end = second_start + "second target".len();
+
+    let mut model = WorkbenchStore::empty_state();
+    let item_long = TranscriptItem::assistant("a-long", long_body, "10:00", false);
+    model.threads.push(make_thread(
+        "thr-same",
+        vec![
+            TranscriptItem::user("u-1", "第一轮提问", "09:59"),
+            item_long.clone(),
+            TranscriptItem::user("u-2", "第二轮提问", "10:05"),
+            TranscriptItem::user("u-3", "第三轮提问", "10:10"),
+        ],
+        Some(1),
+        false,
+    ));
+    model.active_thread_id = Some("thr-same".to_owned());
+    let _ = model.upsert_draft_annotation(
+        Some("thr-same"),
+        DraftAnnotation::new(
+            "ann-1",
+            "a-long",
+            first_start..first_end,
+            "first target",
+            "位置 1",
+        ),
+    );
+    let _ = model.upsert_draft_annotation(
+        Some("thr-same"),
+        DraftAnnotation::new(
+            "ann-2",
+            "a-long",
+            second_start..second_end,
+            "second target",
+            "位置 2",
+        ),
+    );
+
+    let (cx, _) = make_ctx(model);
+    let ctrl = ensure_controller(&cx.store);
+    let rk_local = RowKey::local("thr-same", "a-long");
+    let sm_long = build_test_sourcemap_with_links(long_body);
+    ctrl.register_test_source_map(rk_local.clone(), Rc::clone(&sm_long));
+
+    let cancel_sig = signal(false);
+    // Notice `host.reveal_request_id` is `None` (simulating an ALREADY-MOUNTED long row!).
+    let host = MessageHostContext {
+        row_key: rk_local.clone(),
+        content_rev: 1,
+        annotations: TextViewAnnotations::new(),
+        table_viewport_wrap: wrap_table_scroll_with_viewport_hook,
+        open_lightbox: Rc::new(|_| {}),
+        restore_focus: Rc::new(|| {}),
+        reveal_request_id: None,
+        reveal_cancelled: cancel_sig,
+    };
+
+    // 1. Jump to annotation 1 on already-mounted row -> exact range 1 recorded.
+    let req_1 = RevealAnnotationRequest {
+        request_id: 101,
+        host_id: None,
+        thread_id: "thr-same".to_owned(),
+        item_id: "a-long".to_owned(),
+        annotation_id: "ann-1".to_owned(),
+    };
+    cx.store
+        .signals
+        .pending_reveal_annotation
+        .set(Some(req_1.clone()));
+    let _ = sync_message_annotations_host(&cx, &ctrl, &host, &item_long, 1, 1);
+    assert_eq!(
+        ctrl.last_precise_reveal.borrow().get(&rk_local).copied(),
+        Some((
+            101,
+            TextViewRange::new(first_start as u32, first_end as u32)
+        ))
+    );
+
+    // 2. Jump to annotation 2 on the SAME already-mounted row -> exact range 2 recorded!
+    let req_2 = RevealAnnotationRequest {
+        request_id: 102,
+        host_id: None,
+        thread_id: "thr-same".to_owned(),
+        item_id: "a-long".to_owned(),
+        annotation_id: "ann-2".to_owned(),
+    };
+    cx.store
+        .signals
+        .pending_reveal_annotation
+        .set(Some(req_2.clone()));
+    let _ = sync_message_annotations_host(&cx, &ctrl, &host, &item_long, 2, 1);
+    assert_eq!(
+        ctrl.last_precise_reveal.borrow().get(&rk_local).copied(),
+        Some((
+            102,
+            TextViewRange::new(second_start as u32, second_end as u32)
+        ))
+    );
+
+    // 3. Same-ID remote row MUST NOT match local reveal request!
+    let rk_remote_same = RowKey::remote("peer-1", "thr-same", "a-long");
+    assert!(!matches_reveal_request(&req_2, &rk_remote_same));
+
+    // 4. Wheel cancel (`reveal_cancelled = true`) clears reveal and NEVER jumps back!
+    cancel_sig.set(true);
+    let _ = sync_message_annotations_host(&cx, &ctrl, &host, &item_long, 3, 1);
+    assert!(ctrl.last_precise_reveal.borrow().get(&rk_local).is_none());
+
+    // 5. Prompt Rail live viewport highlighting reacts to scrolled top item & bottom flag.
+    let rail_data = resolve_prompt_rail_data(&cx.store.model.borrow()).expect("rail data");
+    let vp_top_u1 = crate::features::transcript::stream::LiveTranscriptViewportPosition {
+        origin: crate::store::Origin::Local,
+        thread_id: "thr-same".to_owned(),
+        top_item_id: Some("u-1".to_owned()),
+        visible_item_ids: vec!["u-1".to_owned(), "a-long".to_owned()],
+        is_at_bottom: false,
+    };
+    assert_eq!(
+        resolve_active_prompt_anchor_for_viewport(&rail_data, Some(&vp_top_u1), None).as_deref(),
+        Some("u-1")
+    );
+    let vp_top_u2 = crate::features::transcript::stream::LiveTranscriptViewportPosition {
+        origin: crate::store::Origin::Local,
+        thread_id: "thr-same".to_owned(),
+        top_item_id: Some("u-2".to_owned()),
+        visible_item_ids: vec!["u-2".to_owned()],
+        is_at_bottom: false,
+    };
+    assert_eq!(
+        resolve_active_prompt_anchor_for_viewport(&rail_data, Some(&vp_top_u2), Some("u-1"))
+            .as_deref(),
+        Some("u-2")
+    );
+    let vp_bottom = crate::features::transcript::stream::LiveTranscriptViewportPosition {
+        origin: crate::store::Origin::Local,
+        thread_id: "thr-same".to_owned(),
+        top_item_id: Some("u-2".to_owned()),
+        visible_item_ids: vec!["u-2".to_owned(), "u-3".to_owned()],
+        is_at_bottom: true,
+    };
+    assert_eq!(
+        resolve_active_prompt_anchor_for_viewport(&rail_data, Some(&vp_bottom), Some("u-1"))
+            .as_deref(),
+        Some("u-3")
+    );
 }

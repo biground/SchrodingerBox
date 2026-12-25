@@ -25,7 +25,9 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
-use nsh_base::{Affinity, TableScrollContext, TextViewAnnotations};
+use nsh_base::{
+    Affinity, BlockMap, MapKind, Piece, SourceMap, TableScrollContext, TextViewAnnotations,
+};
 use nsh_core::element::create_root;
 use nsh_core::element::reactive::Runtime;
 use nsh_core::prelude::*;
@@ -45,8 +47,12 @@ use workbench_core::peer::{PairedPeerRecord, RemoteThreadViewUpdate};
 use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 use workbench_core::watch::{WatchdogAlertEntry, WatchdogEntryPhase};
 
+use crate::contracts::ports::{
+    ACTION_DOMAIN_AUXILIARY, ACTION_DOMAIN_WORKSPACE, ACTION_ENQUEUE_BTW_SELECTION,
+    ACTION_INSPECT_APPROVAL, BtwSelectionPayload, InspectApprovalPayload,
+};
 use crate::contracts::{
-    CardRenderPort, CardTargetContext, FeatureCtx, FeaturePorts, LatencyContentKey,
+    CardRenderPort, CardTargetContext, DraftMutation, FeatureCtx, FeaturePorts, LatencyContentKey,
     LatencyFlushKind, LatencyPresentState, LightboxOpenRequest, MessageExtrasPort,
     MessageHostContext, OverlayDismissTarget, PageConsumer, PaletteCommandRegistry,
     RenderLatencySample, RevealAnnotationRequest, ReviewSubTab, RightPanelRoute,
@@ -56,12 +62,12 @@ use crate::contracts::{
 };
 use crate::features::build_feature_ports;
 use crate::shell::shortcuts::ShellFocusRegion;
-use crate::store::{DirtyFlags, Origin, RowKey, UiStore};
+use crate::store::{ActivePageRequest, DirtyFlags, Origin, PageDirection, RowKey, UiStore};
 use crate::theme::{UiPreferences, current_theme_untracked};
 
 use super::coords::{
-    OuterTranscriptSelection, TranscriptViewportSnapshot, format_user_message_markdown,
-    utf8_byte_to_utf16_unit, utf16_unit_to_utf8_byte,
+    OuterTranscriptSelection, StructuredAnnotationSelectionPayload, TranscriptViewportSnapshot,
+    format_user_message_markdown, utf8_byte_to_utf16_unit, utf16_unit_to_utf8_byte,
 };
 use super::empty_state::{QuickStartMode, derive_quick_start_mode};
 use super::links::{
@@ -1720,6 +1726,24 @@ fn unfocused_selection_actions_overlay_rev_and_f6_focus_consumer_lifecycle() {
         // Update outer selection -> `has_clearable_selection = true` + `overlay_rev` increments.
         let rev0 = ui.signals.overlay_rev.get_untracked();
         let rk = make_row_key(&Origin::Local, "t-sel", "a-1");
+        let sel_text_full = "selectable text";
+        ctrl.register_test_source_map(
+            rk.clone(),
+            Rc::new(SourceMap::from_blocks(
+                1,
+                sel_text_full.len(),
+                sel_text_full.len() as u32,
+                vec![BlockMap::new(
+                    0,
+                    0,
+                    Rc::from([Piece {
+                        src: 0..sel_text_full.len(),
+                        plain: 0..(sel_text_full.len() as u32),
+                        kind: MapKind::Literal,
+                    }]),
+                )],
+            )),
+        );
         let mut anchor_ep = TextSelectionEndpoint::default();
         anchor_ep.key = "0".to_owned();
         anchor_ep.offset = 0;
@@ -1766,11 +1790,32 @@ fn unfocused_selection_actions_overlay_rev_and_f6_focus_consumer_lifecycle() {
                 .iter()
                 .any(|i| matches!(i, UiIntent::MutateDraft { .. }))
         );
+        assert!(dispatched.borrow().iter().any(|i| matches!(
+            i,
+            UiIntent::Custom {
+                domain,
+                action,
+                payload: Some(raw),
+            } if *domain == "message_extras"
+                && action == "open_annotation_popover"
+                && StructuredAnnotationSelectionPayload::decode(raw).is_some()
+        )));
+        assert!(dispatched.borrow().iter().any(|i| matches!(
+            i,
+            UiIntent::Custom {
+                domain,
+                action,
+                payload: Some(raw),
+            } if *domain == ACTION_DOMAIN_AUXILIARY
+                && action == ACTION_ENQUEUE_BTW_SELECTION
+                && BtwSelectionPayload::decode(raw).is_some_and(|p| p.item_id == "a-1" && p.selected_text == "selectable")
+        )));
         assert!(
-            dispatched
+            !dispatched
                 .borrow()
                 .iter()
-                .any(|i| matches!(i, UiIntent::OpenRightRoute(_)))
+                .any(|i| matches!(i, UiIntent::OpenRightRoute(_))),
+            "SendToBtw must not emit redundant OpenRightRoute"
         );
 
         // `ClearSelection` clears selection + `has_clearable_selection` + bumps `overlay_rev`.
@@ -3614,6 +3659,493 @@ fn r2_p1_03_inline_edit_and_composer_survive_background_remote_opened_and_stale_
             }
         ));
         assert_eq!(ctrl.edit_rev.get_untracked(), rev_before_explicit + 1);
+    });
+    owner.dispose();
+}
+
+fn make_literal_test_sourcemap(raw: &str) -> Rc<SourceMap> {
+    let mut pieces = Vec::new();
+    let mut u16_cursor = 0u32;
+    for (byte_idx, ch) in raw.char_indices() {
+        let b_end = byte_idx + ch.len_utf8();
+        let u_end = u16_cursor + ch.len_utf16() as u32;
+        let kind = if ch.is_ascii() {
+            MapKind::Literal
+        } else {
+            MapKind::Decoded
+        };
+        pieces.push(Piece {
+            src: byte_idx..b_end,
+            plain: u16_cursor..u_end,
+            kind,
+        });
+        u16_cursor = u_end;
+    }
+    Rc::new(SourceMap::from_blocks(
+        1,
+        raw.len(),
+        u16_cursor,
+        vec![BlockMap::new(0, 0, Rc::from(pieces))],
+    ))
+}
+
+#[test]
+fn wo213d_p1_03_and_p1_04_quote_annotate_and_btw_use_sourcemap_and_exact_payloads() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "t-sel-213d",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![
+                TranscriptItem::assistant("a-abc", "abc def", "10:00", false),
+                TranscriptItem::assistant("a-dup", "foo xx foo", "10:01", false),
+                TranscriptItem::assistant("a-tail", "tail newest message", "10:02", false),
+            ],
+        ));
+        model.threads[0].earliest_loaded_seq = Some(10);
+        model.active_thread_id = Some("t-sel-213d".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        crate::features::message_extras::install(&cx);
+        let ctrl = ensure_controller(&cx);
+        let extras_ctrl = crate::features::message_extras::ensure_controller(&ui);
+
+        // 1. SourceMap NOT ready yet -> Q refuses cleanly (ZERO `MutateDraft`, never `0..len`!).
+        let rk_abc = make_row_key(&Origin::Local, "t-sel-213d", "a-abc");
+        let mut ep_a = TextSelectionEndpoint::default();
+        ep_a.key = "0".to_owned();
+        ep_a.offset = 4;
+        let mut ep_f = TextSelectionEndpoint::default();
+        ep_f.key = "0".to_owned();
+        ep_f.offset = 7;
+        ctrl.update_outer_selection(
+            &ui,
+            OuterTranscriptSelection {
+                text: "def".to_owned(),
+                row_key: Some(rk_abc.clone()),
+                display_row_index: Some(0),
+                start_utf16: Some(4),
+                anchor: Some(ep_a.clone()),
+                focus: Some(ep_f.clone()),
+                bounds: None,
+                page_bounds: None,
+                dragging: false,
+            },
+        );
+        assert!(
+            !ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote),
+            "Quote must refuse when SourceMap is not ready"
+        );
+        assert!(dispatched.borrow().is_empty());
+
+        // 2. Register authoritative SourceMap for `"abc def"` -> Q produces exact `4..7` (`"def"`).
+        ctrl.register_test_source_map(rk_abc.clone(), make_literal_test_sourcemap("abc def"));
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        let quote_ann = dispatched
+            .borrow()
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::MutateDraft {
+                    mutation: DraftMutation::UpsertAnnotation(ann),
+                    ..
+                } => Some(ann.clone()),
+                _ => None,
+            })
+            .expect("Quote must emit UpsertAnnotation");
+        assert_eq!(quote_ann.target_item_id, "a-abc");
+        assert_eq!(quote_ann.source_start, 4);
+        assert_eq!(quote_ann.source_end, 7);
+        assert_eq!(quote_ann.quote, "def");
+
+        // 3. Duplicate word `"foo xx foo"`, select SECOND `"foo"` (`7..10`) -> A emits structured
+        //    JSON payload and 210 opens popover strictly at `7..10` (NEVER first `0..3`!).
+        dispatched.borrow_mut().clear();
+        let rk_dup = make_row_key(&Origin::Local, "t-sel-213d", "a-dup");
+        ctrl.register_test_source_map(rk_dup.clone(), make_literal_test_sourcemap("foo xx foo"));
+        let mut dup_a = TextSelectionEndpoint::default();
+        dup_a.key = "1".to_owned();
+        dup_a.offset = 7;
+        let mut dup_f = TextSelectionEndpoint::default();
+        dup_f.key = "1".to_owned();
+        dup_f.offset = 10;
+        ctrl.update_outer_selection(
+            &ui,
+            OuterTranscriptSelection {
+                text: "foo".to_owned(),
+                row_key: Some(rk_dup.clone()),
+                display_row_index: Some(1),
+                start_utf16: Some(7),
+                anchor: Some(dup_a),
+                focus: Some(dup_f),
+                bounds: None,
+                page_bounds: None,
+                dragging: false,
+            },
+        );
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
+        let pop_intent = dispatched
+            .borrow()
+            .iter()
+            .find(|i| {
+                matches!(
+                    i,
+                    UiIntent::Custom {
+                        domain: "message_extras",
+                        action,
+                        ..
+                    } if action == "open_annotation_popover"
+                )
+            })
+            .cloned()
+            .expect("Annotate must emit open_annotation_popover");
+        assert!(ui.intent_handlers.dispatch(&ui, &pop_intent));
+        let pop = extras_ctrl
+            .annotation_popover
+            .borrow()
+            .clone()
+            .expect("popover opened");
+        assert_eq!(pop.row_key, rk_dup);
+        assert_eq!(pop.source_range, 7..10);
+        assert_eq!(pop.quote, "foo");
+
+        // 4. B key on older message `a-abc` (while `a-tail` is at end) emits ONLY structured
+        //    `ACTION_DOMAIN_AUXILIARY / ACTION_ENQUEUE_BTW_SELECTION` for `a-abc` with ZERO
+        //    redundant `OpenRightRoute` and NEVER falls back to `a-tail`.
+        dispatched.borrow_mut().clear();
+        ctrl.update_outer_selection(
+            &ui,
+            OuterTranscriptSelection {
+                text: "def".to_owned(),
+                row_key: Some(rk_abc),
+                display_row_index: Some(0),
+                start_utf16: Some(4),
+                anchor: Some(ep_a),
+                focus: Some(ep_f),
+                bounds: None,
+                page_bounds: None,
+                dragging: false,
+            },
+        );
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
+        assert_eq!(dispatched.borrow().len(), 1);
+        let btw_payload = match &dispatched.borrow()[0] {
+            UiIntent::Custom {
+                domain,
+                action,
+                payload: Some(raw),
+            } if *domain == ACTION_DOMAIN_AUXILIARY && action == ACTION_ENQUEUE_BTW_SELECTION => {
+                BtwSelectionPayload::decode(raw).expect("valid BtwSelectionPayload")
+            }
+            other => panic!("unexpected SendToBtw intent: {other:?}"),
+        };
+        assert_eq!(btw_payload.host_id, None);
+        assert_eq!(btw_payload.thread_id.as_deref(), Some("t-sel-213d"));
+        assert_eq!(btw_payload.item_id, "a-abc");
+        assert_eq!(btw_payload.item_seq, Some(10));
+        assert_eq!(btw_payload.start_utf16, 4);
+        assert_eq!(btw_payload.end_utf16, 7);
+        assert_eq!(btw_payload.selected_text, "def");
+
+        // 5. No-row selection refuses SendToBtw cleanly without falling back to `a-tail`.
+        dispatched.borrow_mut().clear();
+        ctrl.update_outer_selection(
+            &ui,
+            OuterTranscriptSelection {
+                text: "orphan".to_owned(),
+                row_key: None,
+                display_row_index: None,
+                start_utf16: None,
+                anchor: None,
+                focus: None,
+                bounds: None,
+                page_bounds: None,
+                dragging: false,
+            },
+        );
+        assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
+        assert!(dispatched.borrow().is_empty());
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213d_p1_06_and_p1_12_watch_inspect_approval_jump_tool_item_and_focus_locate() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) =
+        create_root(|| {
+            let mut model = WorkbenchStore::empty_state();
+            let mut child_thr = make_thread(
+                "t-child-213d",
+                HarnessKind::Codex,
+                ThreadRunState::NeedsAttention,
+                vec![
+                    TranscriptItem::user("u-1", "请检查 @src/main.rs 里的配置", "10:00"),
+                    make_tool_call(
+                        "tool-42",
+                        "read_file",
+                        ToolCategory::Read,
+                        ToolStatus::Succeeded,
+                    ),
+                    TranscriptItem::assistant("a-1", "已完成检查", "10:01", false),
+                ],
+            );
+            child_thr.workspace_id = "ws-1".to_owned();
+            child_thr.pending_interactions.push(PendingInteractionRef {
+                id: "appr-99".to_owned(),
+                kind: PendingInteractionKind::Approval,
+                summary: "Run cargo test".to_owned(),
+            });
+            model.threads.push(child_thr);
+            model.active_thread_id = Some("t-child-213d".to_owned());
+            model.set_draft(Some("t-child-213d"), "草稿里的 /plan 命令".to_owned());
+
+            let ui = make_ui_store(model);
+            let dispatched = Rc::new(RefCell::new(Vec::new()));
+            let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+            install_transcript_hooks(&cx);
+            let ctrl = ensure_controller(&cx);
+
+            // 1. P1-06: Watch approval click emits OpenRightRoute(Pending) + structured
+            //    `ACTION_DOMAIN_WORKSPACE / ACTION_INSPECT_APPROVAL` with `InspectApprovalPayload`.
+            let branch = WatchBranch {
+                number: 1,
+                title: "Child".to_owned(),
+                engine: "Codex".to_owned(),
+                fact: BranchFact::Pending,
+                reason: None,
+                target: Some(WatchTarget {
+                    host: None,
+                    workspace: Some("ws-1".to_owned()),
+                    thread: "t-child-213d".to_owned(),
+                    interaction: Some("appr-99".to_owned()),
+                }),
+                is_live: true,
+            };
+            let act = dispatch_watch_branch_click(&cx, &branch);
+            assert!(matches!(act, WatchTargetAction::InspectApproval { .. }));
+            assert!(dispatched.borrow().contains(&UiIntent::OpenRightRoute(
+                RightPanelRoute::Review(ReviewSubTab::Pending)
+            )));
+            let inspect = dispatched
+                .borrow()
+                .iter()
+                .find_map(|i| match i {
+                    UiIntent::Custom {
+                        domain,
+                        action,
+                        payload: Some(raw),
+                    } if *domain == ACTION_DOMAIN_WORKSPACE
+                        && action == ACTION_INSPECT_APPROVAL =>
+                    {
+                        InspectApprovalPayload::decode(raw)
+                    }
+                    _ => None,
+                })
+                .expect("must dispatch structured InspectApprovalPayload");
+            assert_eq!(
+                inspect,
+                InspectApprovalPayload {
+                    host_id: None,
+                    shared_workspace_id: Some("ws-1".to_owned()),
+                    thread_id: "t-child-213d".to_owned(),
+                    interaction_id: "appr-99".to_owned(),
+                }
+            );
+
+            // 2. P1-12: `transcript / jump_tool_item` expands TurnProcess and arms reveal on `tool-42`.
+            assert!(ui.intent_handlers.dispatch(
+                &ui,
+                &UiIntent::Custom {
+                    domain: "transcript",
+                    action: "jump_tool_item".to_owned(),
+                    payload: Some("t-child-213d|tool-42".to_owned()),
+                }
+            ));
+            assert_eq!(
+                ctrl.active_reveal
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.row_key.clone()),
+                Some(RowKey::local("t-child-213d", "tool-42"))
+            );
+            assert!(
+                ctrl.expanded_turn_processes
+                    .borrow()
+                    .contains(&turn_process_state_key("t-child-213d", "turn:u-1"))
+            );
+
+            // Invalid thread ID on `jump_tool_item` shows Toast and does NOT overwrite active reveal.
+            assert!(ui.intent_handlers.dispatch(
+                &ui,
+                &UiIntent::Custom {
+                    domain: "transcript",
+                    action: "jump_tool_item".to_owned(),
+                    payload: Some("other-thread|tool-42".to_owned()),
+                }
+            ));
+            assert_eq!(
+                ctrl.active_reveal
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.row_key.item.as_str()),
+                Some("tool-42")
+            );
+
+            // 3. P1-12: `composer / focus_locate` locates matching transcript row (`u-1`) when present.
+            assert!(ui.intent_handlers.dispatch(
+                &ui,
+                &UiIntent::Custom {
+                    domain: "composer",
+                    action: "focus_locate".to_owned(),
+                    payload: Some("@src/main.rs".to_owned()),
+                }
+            ));
+            assert_eq!(
+                ctrl.active_reveal
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.row_key.clone()),
+                Some(RowKey::local("t-child-213d", "u-1"))
+            );
+
+            // When needle exists only in composer draft, focuses `ShellFocusRegion::Composer`.
+            let composer_focused = Rc::new(Cell::new(0usize));
+            let cf_cb = Rc::clone(&composer_focused);
+            cx.register_focus_region_consumer(ShellFocusRegion::Composer, move || {
+                cf_cb.set(cf_cb.get() + 1);
+                true
+            });
+            assert!(ui.intent_handlers.dispatch(
+                &ui,
+                &UiIntent::Custom {
+                    domain: "composer",
+                    action: "focus_locate".to_owned(),
+                    payload: Some("/plan".to_owned()),
+                }
+            ));
+            assert_eq!(composer_focused.get(), 1);
+        });
+    owner.dispose();
+}
+
+#[test]
+fn wo213d_p2_03_inspector_and_inactive_pages_never_clear_transcript_pagination() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let mut thr = make_thread(
+            "t-pag-213d",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![TranscriptItem::assistant(
+                "a-20",
+                "当前尾页",
+                "10:20",
+                false,
+            )],
+        );
+        thr.earliest_loaded_seq = Some(20);
+        thr.has_older_history = true;
+        model.threads.push(thr);
+        model.active_thread_id = Some("t-pag-213d".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        let ctrl = ensure_controller(&cx);
+
+        // Arm main transcript `pending_older` and `pending_until_seq`.
+        {
+            let mut pag = ctrl.pagination.borrow_mut();
+            pag.pending_older = Some(super::pagination::PendingHistoryAnchor {
+                thread_key: "t-pag-213d".to_owned(),
+                top_anchor: None,
+            });
+            pag.pending_until_seq = Some(("t-pag-213d".to_owned(), 5));
+        }
+        let proj_rev_0 = ctrl.projection_rev.get_untracked();
+
+        // 1. LibraryInspector page arrives for the SAME thread -> MUST NOT clear main pagination
+        //    or bump `projection_rev`!
+        let inspector_page = TranscriptPage {
+            thread_id: "t-pag-213d".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 12,
+                item: TranscriptItem::assistant("a-insp", "检视器页", "10:12", false),
+            }],
+            earliest_seq: Some(12),
+            latest_seq: Some(12),
+            total_items: 2,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.transient.borrow_mut().library_inspector_page = Some(inspector_page.clone());
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(inspector_page));
+        assert!(ctrl.pagination.borrow().pending_older.is_some());
+        assert!(ctrl.pagination.borrow().pending_until_seq.is_some());
+        assert_eq!(ctrl.projection_rev.get_untracked(), proj_rev_0);
+
+        // 2. While `PageCoordinatorState` still tracks an in-flight `PageConsumer::Transcript`
+        //    older request for `"t-pag-213d"`, another page event MUST NOT prematurely clear!
+        ui.transient.borrow_mut().library_inspector_page = None;
+        ui.page_coordinator.borrow_mut().older_in_flight = Some(ActivePageRequest {
+            consumer: PageConsumer::Transcript,
+            host_id: None,
+            thread_id: "t-pag-213d".to_owned(),
+            direction: PageDirection::Older,
+            cursor_seq: 20,
+            limit: 40,
+            until_seq: None,
+            generation: 1,
+        });
+        let unrelated_page = TranscriptPage {
+            thread_id: "t-pag-213d".to_owned(),
+            items: Vec::new(),
+            earliest_seq: Some(15),
+            latest_seq: Some(15),
+            total_items: 2,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(unrelated_page));
+        assert!(ctrl.pagination.borrow().pending_older.is_some());
+        assert!(ctrl.pagination.borrow().pending_until_seq.is_some());
+        assert_eq!(ctrl.projection_rev.get_untracked(), proj_rev_0);
+
+        // 3. Once `older_in_flight` completes for active local `"t-pag-213d"`, genuine Transcript
+        //    page clears `pending_older` & `pending_until_seq` and bumps `projection_rev`.
+        ui.page_coordinator.borrow_mut().older_in_flight = None;
+        let genuine_page = TranscriptPage {
+            thread_id: "t-pag-213d".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 5,
+                item: TranscriptItem::assistant("a-5", "真实主流旧页", "10:05", false),
+            }],
+            earliest_seq: Some(5),
+            latest_seq: Some(5),
+            total_items: 2,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(genuine_page));
+        assert!(ctrl.pagination.borrow().pending_older.is_none());
+        assert!(ctrl.pagination.borrow().pending_until_seq.is_none());
+        assert!(ctrl.projection_rev.get_untracked() > proj_rev_0);
     });
     owner.dispose();
 }

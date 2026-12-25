@@ -10,7 +10,7 @@ use nsh_core::prelude::{
 };
 use workbench_core::model::{DraftAnnotation, TranscriptItem};
 
-use crate::store::RowKey;
+use crate::store::{Origin, RowKey};
 
 /// One non-identity replacement `(raw_range -> display_range)` recorded while transforming a
 /// user message into line-break-preserving Markdown (`WO-013`).
@@ -951,6 +951,143 @@ impl OuterTranscriptSelection {
         let start = anchor.offset.min(focus.offset);
         let end = anchor.offset.max(focus.offset);
         (end > start).then_some(TextViewRange::new(start, end))
+    }
+}
+
+/// One plain-text UTF-16 selection span bound to an exact [`RowKey`] and its live `content_version`
+/// (`P1-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionPlainSpan {
+    pub row_key: RowKey,
+    pub content_version: u64,
+    pub start_utf16: u32,
+    pub end_utf16: u32,
+}
+
+impl SelectionPlainSpan {
+    fn encode_row_key(rk: &RowKey) -> serde_json::Value {
+        let host_id = match &rk.origin {
+            Origin::Local => None,
+            Origin::Remote { host } => Some(host.as_str()),
+        };
+        serde_json::json!({
+            "host_id": host_id,
+            "thread": rk.thread,
+            "item": rk.item,
+        })
+    }
+
+    fn decode_row_key(val: &serde_json::Value) -> Option<RowKey> {
+        let obj = val.as_object()?;
+        let host_id = match obj.get("host_id") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            _ => return None,
+        };
+        let thread = obj.get("thread")?.as_str()?.to_owned();
+        let item = obj.get("item")?.as_str()?.to_owned();
+        if item.trim().is_empty() {
+            return None;
+        }
+        Some(match host_id {
+            Some(host) => RowKey::remote(host, thread, item),
+            None => RowKey::local(thread, item),
+        })
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "row_key": Self::encode_row_key(&self.row_key),
+            "content_version": self.content_version,
+            "start_utf16": self.start_utf16,
+            "end_utf16": self.end_utf16,
+        })
+    }
+
+    pub fn from_json_value(val: &serde_json::Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let row_key = Self::decode_row_key(obj.get("row_key")?)?;
+        let content_version = obj.get("content_version")?.as_u64()?;
+        let start_utf16 = u32::try_from(obj.get("start_utf16")?.as_u64()?).ok()?;
+        let end_utf16 = u32::try_from(obj.get("end_utf16")?.as_u64()?).ok()?;
+        (start_utf16 < end_utf16).then_some(Self {
+            row_key,
+            content_version,
+            start_utf16,
+            end_utf16,
+        })
+    }
+}
+
+/// Structured JSON payload passed from `207` (`transcript/stream.rs`) to `210`
+/// (`message_extras/annotations.rs`) carrying the real [`RowKey`], `content_version`, UTF-16
+/// endpoints, selected text, and multi-row/multi-span list so reverse mapping ALWAYS runs through
+/// authoritative `SourceMap::source_ranges` without `find` or `0..len` guessing (`P1-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredAnnotationSelectionPayload {
+    pub row_key: RowKey,
+    pub content_version: u64,
+    pub start_utf16: u32,
+    pub end_utf16: u32,
+    pub selected_text: String,
+    pub spans: Vec<SelectionPlainSpan>,
+}
+
+impl StructuredAnnotationSelectionPayload {
+    pub fn to_json_value(&self) -> serde_json::Value {
+        let spans_json: Vec<serde_json::Value> = self
+            .spans
+            .iter()
+            .map(SelectionPlainSpan::to_json_value)
+            .collect();
+        serde_json::json!({
+            "row_key": SelectionPlainSpan::encode_row_key(&self.row_key),
+            "content_version": self.content_version,
+            "start_utf16": self.start_utf16,
+            "end_utf16": self.end_utf16,
+            "selected_text": self.selected_text,
+            "spans": spans_json,
+        })
+    }
+
+    pub fn from_json_value(val: &serde_json::Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let row_key = SelectionPlainSpan::decode_row_key(obj.get("row_key")?)?;
+        let content_version = obj.get("content_version")?.as_u64()?;
+        let start_utf16 = u32::try_from(obj.get("start_utf16")?.as_u64()?).ok()?;
+        let end_utf16 = u32::try_from(obj.get("end_utf16")?.as_u64()?).ok()?;
+        let selected_text = obj.get("selected_text")?.as_str()?.to_owned();
+        if selected_text.trim().is_empty() || start_utf16 >= end_utf16 {
+            return None;
+        }
+        let spans = match obj.get("spans") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(SelectionPlainSpan::from_json_value(item)?);
+                }
+                out
+            }
+            _ => return None,
+        };
+        Some(Self {
+            row_key,
+            content_version,
+            start_utf16,
+            end_utf16,
+            selected_text,
+            spans,
+        })
+    }
+
+    pub fn encode(&self) -> Option<String> {
+        serde_json::to_string(&self.to_json_value()).ok()
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        Self::from_json_value(&val)
     }
 }
 

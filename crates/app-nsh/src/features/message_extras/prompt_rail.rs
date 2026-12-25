@@ -11,7 +11,10 @@ use nsh_core::prelude::*;
 use workbench_core::model::{ThreadPromptAnchor, ThreadSummary, TranscriptItem, WorkbenchStore};
 
 use crate::contracts::{CardTargetContext, FeatureCtx, PromptRailHostContext, UiIntent};
-use crate::store::UiStore;
+use crate::features::transcript::stream::{
+    LiveTranscriptViewportPosition, read_live_transcript_viewport,
+};
+use crate::store::{Origin, UiStore};
 use crate::theme::{NshTheme, current_theme};
 
 use super::{MessageExtrasController, extras_ui_font_px};
@@ -634,7 +637,63 @@ impl PromptRailState {
     }
 }
 
+/// Returns `true` strictly when `target` matches the currently active session identity in `model`
+/// (`P1-05`: distinguishes local vs remote same-ID threads, distinct remote hosts with same ID,
+/// distinct shared workspaces, and closed/empty sessions).
+pub fn is_active_prompt_rail_target(model: &WorkbenchStore, target: &CardTargetContext) -> bool {
+    let Some(current) = resolve_prompt_rail_data(model) else {
+        return false;
+    };
+    current.target.host_id == target.host_id
+        && current.target.thread_id == target.thread_id
+        && (target.shared_workspace_id.is_none()
+            || current.target.shared_workspace_id == target.shared_workspace_id)
+}
+
+/// Resolves the active Prompt Anchor ID for `data` from live transcript viewport telemetry (`P2-02`),
+/// falling back cleanly to `manual_active_id` or bottom-anchored state when no live viewport has
+/// reported for `data.target` yet.
+pub fn resolve_active_prompt_anchor_for_viewport(
+    data: &ResolvedPromptRailData,
+    live_vp: Option<&LiveTranscriptViewportPosition>,
+    manual_active_id: Option<&str>,
+) -> Option<String> {
+    let matching_vp = live_vp.filter(|vp| {
+        let origin_ok = match (&data.target.host_id, &vp.origin) {
+            (None, Origin::Local) => true,
+            (Some(h), Origin::Remote { host }) => h == host,
+            _ => false,
+        };
+        origin_ok && vp.thread_id == data.target.thread_id
+    });
+    if let Some(vp) = matching_vp {
+        let top_ix = vp
+            .top_item_id
+            .as_deref()
+            .and_then(|id| data.thread.find_transcript_item_index(id))
+            .or_else(|| {
+                vp.visible_item_ids
+                    .iter()
+                    .find_map(|id| data.thread.find_transcript_item_index(id))
+            });
+        let computed = compute_active_prompt_anchor_id(
+            &data.anchors,
+            &data.thread.transcript,
+            top_ix,
+            vp.is_at_bottom,
+        );
+        if top_ix.is_some() || vp.is_at_bottom {
+            return computed.or_else(|| manual_active_id.map(str::to_owned));
+        }
+    }
+    manual_active_id.map(str::to_owned).or_else(|| {
+        compute_active_prompt_anchor_id(&data.anchors, &data.thread.transcript, None, true)
+    })
+}
+
 /// Dispatches a target-preserving Prompt Anchor jump:
+/// 0. Re-verifies live against `cx.store.model` that `target` STILL matches the active session
+///    (`P1-05`); stale clicks from an older session are silently dropped with ZERO intents.
 /// 1. Clears hover and records `pending_jump_item_id` when the anchor is not yet resident.
 /// 2. Invokes `(host.scroll_to_anchor)(target, Some(anchor.item_seq))` with exact remote
 ///    `(host_id, shared_workspace_id, thread_id)` or local `CardTargetContext::local(thread_id)`.
@@ -648,7 +707,15 @@ pub fn dispatch_prompt_anchor_jump(
     target: CardTargetContext,
     anchor: &ThreadPromptAnchor,
     is_loaded: bool,
-) {
+) -> bool {
+    let target_still_active = {
+        let model = cx.store.model.borrow();
+        is_active_prompt_rail_target(&model, &target)
+    };
+    if !target_still_active {
+        return false;
+    }
+
     {
         let mut rail = ctrl.prompt_rail.borrow_mut();
         rail.clear_hover();
@@ -673,6 +740,7 @@ pub fn dispatch_prompt_anchor_jump(
         item_id: anchor.item_id.clone(),
         annotation_id: format!("prompt-anchor:{}", anchor.item_id),
     });
+    true
 }
 
 /// Clears any pending prompt-rail loading indicator once the target item is resident in `ui.model`.
@@ -726,25 +794,16 @@ pub fn reconcile_pending_rail_jump(ui: &UiStore, ctrl: &MessageExtrasController)
 }
 
 /// Renders the Prompt Anchor Rail into `shell/layout.rs` via [`crate::contracts::RailSlotPort`].
+///
+/// `P1-05` & `P2-02`: resolves active target identity & anchors strictly INSIDE `dynamic` while
+/// explicitly subscribing to `active_target_rev`, `prompt_rail_rev`, `active_thread`, `rail_rev`,
+/// and live transcript viewport telemetry so session switches (local <-> remote same ID, remote A
+/// <-> remote B, remote resync/close) and transcript scrolls update immediately without resizing.
 pub fn render_prompt_rail(
     cx: &FeatureCtx,
     ctrl: &Rc<MessageExtrasController>,
     host: &PromptRailHostContext,
 ) -> Option<AnyElement> {
-    let data = {
-        let model = cx.store.model.borrow();
-        resolve_prompt_rail_data(&model)?
-    };
-    if !should_show_prompt_anchor_rail(data.anchors.len(), host.viewport_width, host.main_width) {
-        return None;
-    }
-
-    let thread_key = match data.target.host_id.as_deref() {
-        Some(h) => format!("remote:{h}:{}", data.target.thread_id),
-        None => format!("local:{}", data.target.thread_id),
-    };
-    ctrl.prompt_rail.borrow_mut().reset_for_thread(thread_key);
-
     let cx_dyn = cx.clone();
     let ctrl_dyn = Rc::clone(ctrl);
     let host_dyn = host.clone();
@@ -752,24 +811,71 @@ pub fn render_prompt_rail(
     Some(
         dynamic(move || {
             let _ = ctrl_dyn.rail_rev.get();
+            let _ = cx_dyn.store.signals.active_target_rev.get();
+            let _ = cx_dyn.store.signals.prompt_rail_rev.get();
+            let _ = cx_dyn.store.signals.active_thread.get();
             let _ = cx_dyn.store.signals.theme_mode.get();
+            let vw = cx_dyn.store.signals.viewport_width.get();
             let vh = cx_dyn.store.signals.viewport_height.get();
             let content_w = cx_dyn.store.signals.main_content_width.get();
+            let live_vp = read_live_transcript_viewport(&cx_dyn.store);
+
+            let data = {
+                let model = cx_dyn.store.model.borrow();
+                resolve_prompt_rail_data(&model)
+            };
+            let Some(data) = data else {
+                ctrl_dyn
+                    .prompt_rail
+                    .borrow_mut()
+                    .reset_for_thread(String::new());
+                return view().w(px(0.)).h(px(0.)).into_element();
+            };
+
+            let effective_vw = if vw.is_finite() && vw > 0.0 {
+                vw
+            } else {
+                host_dyn.viewport_width
+            };
+            if !should_show_prompt_anchor_rail(
+                data.anchors.len(),
+                effective_vw,
+                host_dyn.main_width,
+            ) {
+                return view().w(px(0.)).h(px(0.)).into_element();
+            }
+
+            let thread_key = match data.target.host_id.as_deref() {
+                Some(h) => format!(
+                    "remote:{h}:{}:{}",
+                    data.target.shared_workspace_id.as_deref().unwrap_or(""),
+                    data.target.thread_id
+                ),
+                None => format!("local:{}", data.target.thread_id),
+            };
+            ctrl_dyn
+                .prompt_rail
+                .borrow_mut()
+                .reset_for_thread(thread_key);
+
             let theme = current_theme();
             let ui_font = px(extras_ui_font_px(&theme));
 
             let rail_height = (vh - 140.0).max(HIT);
-            let active_id_computed =
-                compute_active_prompt_anchor_id(&data.anchors, &data.thread.transcript, None, true);
-            let (hovered_ix, window_focus, pending_id, active_id) = {
+            let (hovered_ix, window_focus, pending_id, manual_active_id) = {
                 let rail = ctrl_dyn.prompt_rail.borrow();
                 (
                     rail.hovered,
                     rail.window_focus,
                     rail.pending_jump_item_id.clone(),
-                    rail.active_anchor_id.clone().or(active_id_computed),
+                    rail.active_anchor_id.clone(),
                 )
             };
+            let active_id = resolve_active_prompt_anchor_for_viewport(
+                &data,
+                live_vp.as_ref(),
+                manual_active_id.as_deref(),
+            );
 
             let active_ix = active_id
                 .as_deref()
@@ -988,7 +1094,7 @@ pub fn render_prompt_rail(
                             }
                         })
                         .on_press(move || {
-                            dispatch_prompt_anchor_jump(
+                            let _ = dispatch_prompt_anchor_jump(
                                 &cx_jump,
                                 &ctrl_jump,
                                 &host_jump,
@@ -1138,7 +1244,7 @@ pub fn render_prompt_rail(
                                 .flex_col()
                                 .gap(px(6.))
                                 .on_press(move || {
-                                    dispatch_prompt_anchor_jump(
+                                    let _ = dispatch_prompt_anchor_jump(
                                         &cx_pj,
                                         &ctrl_pj,
                                         &host_pj,

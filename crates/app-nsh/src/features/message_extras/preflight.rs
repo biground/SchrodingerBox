@@ -20,14 +20,13 @@
 use std::rc::Rc;
 
 use workbench_core::command::UiCommand;
-use workbench_core::model::{
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, TranscriptItem,
-    parse_file_preview_annotation_target,
-};
+use workbench_core::model::{DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, TranscriptItem};
 
+use crate::contracts::ports::is_known_synthetic_quote_annotation;
 use crate::contracts::{
-    PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, PreflightRevalidateNotice, PreflightReviewOutcome,
-    PreflightReviewPort, PreflightReviewRequest, UiIntent, is_diff_annotation,
+    PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, PageConsumer, PreflightRevalidateNotice,
+    PreflightReviewOutcome, PreflightReviewPort, PreflightReviewRequest, UiIntent,
+    is_diff_annotation,
 };
 use crate::store::UiStore;
 
@@ -37,8 +36,69 @@ use super::MessageExtrasController;
 pub const BTW_CONCLUSION_TARGET_ID: &str = "workbench-btw-conclusion";
 
 /// Hard upper bound on automatic older-page continuation steps per preflight `NeedPage` request
-/// to guarantee bounded termination and zero infinite loops (`P1-2`).
+/// to guarantee bounded termination and zero infinite loops (`P1-2`, `P2-01`).
 pub const MAX_PREFLIGHT_PAGE_STEPS: u16 = 32;
+
+const MAX_TRACKED_PREFLIGHT_BUDGETS: usize = 64;
+
+/// Stable submission budget identity carried across `NeedPage` revalidations so cumulative page
+/// steps NEVER reset to 0 for the same submission request (`P2-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PreflightBudgetKey {
+    pub request_id: u64,
+    pub draft_key: String,
+    pub draft_version: u64,
+}
+
+impl PreflightBudgetKey {
+    pub fn from_request(req: &PreflightReviewRequest) -> Self {
+        Self {
+            request_id: req.request_id,
+            draft_key: req.draft_key.clone(),
+            draft_version: req.draft_version,
+        }
+    }
+
+    pub fn from_pending(pending: &PendingMessagePreflight) -> Self {
+        Self {
+            request_id: pending.request_id,
+            draft_key: pending.draft_key.clone(),
+            draft_version: pending.draft_version,
+        }
+    }
+}
+
+/// Terminal stop reason latched when a `NeedPage` continuation hits a hard bound (`P2-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreflightPaginationTerminal {
+    BudgetExhausted { pages_loaded: u16 },
+    CursorStalled { cursor: Option<i64> },
+    NoMoreHistory,
+}
+
+impl PreflightPaginationTerminal {
+    pub fn blocked_reason(&self, missing_item_id: &str) -> String {
+        match self {
+            Self::BudgetExhausted { pages_loaded } => format!(
+                "批注目标消息（{missing_item_id}）补页已达上限（{pages_loaded}/{MAX_PREFLIGHT_PAGE_STEPS} 页），仍未找到目标消息，已阻止发送"
+            ),
+            Self::CursorStalled { .. } => format!(
+                "批注目标消息（{missing_item_id}）补页游标未推进，无法继续加载历史，已阻止发送"
+            ),
+            Self::NoMoreHistory => {
+                format!("已加载全部历史消息，仍未找到批注目标消息（{missing_item_id}），已阻止发送")
+            }
+        }
+    }
+}
+
+/// Cumulative per-submission pagination budget & terminal latch persisted across revalidations (`P2-01`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreflightPaginationBudget {
+    pub pages_loaded: u16,
+    pub last_requested_cursor: Option<i64>,
+    pub terminal: Option<PreflightPaginationTerminal>,
+}
 
 /// Pending `NeedPage` continuation tracked by `210` so `OlderTranscriptPageLoaded` /
 /// `RemoteThreadResynced` automatically steps across multiple pages and emits
@@ -122,16 +182,20 @@ pub fn review_message_annotations(
                 };
             }
         }
-        // File preview and /btw conclusion annotations are validated separately from transcript rows.
-        if parse_file_preview_annotation_target(&ann.target_item_id).is_some()
-            || ann.target_item_id == BTW_CONCLUSION_TARGET_ID
-        {
+        // P1-02: recognize known structurally sound synthetic quotes (`btw-conclusion`,
+        // `workbench-btw-conclusion`, `scratchpad-note`, valid `file-preview:*`) across BOTH
+        // brand-new sessions (no `thread_id`) and existing threads. Unknown target IDs or
+        // malformed spans remain fail-closed and proceed into strict transcript verification.
+        if is_known_synthetic_quote_annotation(ann) {
             continue;
         }
         transcript_anns.push(*ann);
     }
 
+    let budget_key = PreflightBudgetKey::from_request(request);
+
     if transcript_anns.is_empty() {
+        ctrl.clear_preflight_tracking(&budget_key);
         return PreflightReviewOutcome::Ready;
     }
 
@@ -265,6 +329,7 @@ pub fn review_message_annotations(
 
     // Priority matches `merge_preflight_outcomes`: StaleLocked > NeedPage > Ready.
     if !stale_ids.is_empty() {
+        ctrl.clear_preflight_tracking(&budget_key);
         return PreflightReviewOutcome::StaleLocked {
             request_id: request.request_id,
             stale_annotation_ids: stale_ids.clone(),
@@ -278,6 +343,80 @@ pub fn review_message_annotations(
 
     if let Some(missing_item_id) = missing_item_for_page {
         let cursor = thread.earliest_loaded_seq;
+        let existing_budget = ctrl.preflight_budgets.borrow().get(&budget_key).cloned();
+
+        // P2-01: if a prior continuation pass for this exact submission already reached a
+        // terminal bound (32-page cap, stalled cursor, or exhausted history), transition
+        // deterministically to `Blocked` instead of resetting budget or looping forever.
+        if let Some(ref b) = existing_budget
+            && let Some(ref terminal) = b.terminal
+        {
+            ctrl.clear_preflight_tracking(&budget_key);
+            return PreflightReviewOutcome::Blocked {
+                reason: terminal.blocked_reason(&missing_item_id),
+            };
+        }
+
+        let Some(before_seq) = cursor else {
+            ctrl.record_preflight_budget(
+                budget_key.clone(),
+                PreflightPaginationBudget {
+                    pages_loaded: existing_budget.as_ref().map_or(0, |b| b.pages_loaded),
+                    last_requested_cursor: None,
+                    terminal: Some(PreflightPaginationTerminal::CursorStalled { cursor: None }),
+                },
+            );
+            ctrl.clear_preflight_tracking(&budget_key);
+            return PreflightReviewOutcome::Blocked {
+                reason: PreflightPaginationTerminal::CursorStalled { cursor: None }
+                    .blocked_reason(&missing_item_id),
+            };
+        };
+
+        let already_pending_for_request = ctrl.pending_preflights.borrow().iter().any(|p| {
+            p.request_id == request.request_id
+                && p.draft_key == request.draft_key
+                && p.draft_version == request.draft_version
+                && p.host_id == request.host_id
+                && p.thread_id == target_thread_id
+                && p.last_requested_cursor == Some(before_seq)
+        });
+
+        let mut budget = existing_budget.unwrap_or_default();
+        if !already_pending_for_request {
+            if budget.pages_loaded >= MAX_PREFLIGHT_PAGE_STEPS {
+                let terminal = PreflightPaginationTerminal::BudgetExhausted {
+                    pages_loaded: budget.pages_loaded,
+                };
+                ctrl.clear_preflight_tracking(&budget_key);
+                return PreflightReviewOutcome::Blocked {
+                    reason: terminal.blocked_reason(&missing_item_id),
+                };
+            }
+            if budget.last_requested_cursor == Some(before_seq) {
+                let terminal = PreflightPaginationTerminal::CursorStalled {
+                    cursor: Some(before_seq),
+                };
+                ctrl.clear_preflight_tracking(&budget_key);
+                return PreflightReviewOutcome::Blocked {
+                    reason: terminal.blocked_reason(&missing_item_id),
+                };
+            }
+            budget.pages_loaded = budget.pages_loaded.saturating_add(1);
+            budget.last_requested_cursor = Some(before_seq);
+            ctrl.record_preflight_budget(budget_key, budget.clone());
+        }
+
+        // Strict `(host_id, thread_id, cursor)` deduplication across BOTH `PageCoordinatorState`
+        // AND active `pending_preflights` BEFORE recording our entry (`P2-01`).
+        let already_in_flight = is_older_page_already_active_for(
+            ui,
+            ctrl,
+            request.host_id.as_deref(),
+            target_thread_id,
+            before_seq,
+        );
+
         let pending = PendingMessagePreflight {
             request_id: request.request_id,
             draft_key: request.draft_key.clone(),
@@ -286,15 +425,14 @@ pub fn review_message_annotations(
             shared_workspace_id: remote_shared_ws.clone(),
             thread_id: target_thread_id.to_owned(),
             missing_item_id: missing_item_id.clone(),
-            pages_loaded: u16::from(cursor.is_some()),
-            last_requested_cursor: cursor,
+            pages_loaded: budget.pages_loaded,
+            last_requested_cursor: Some(before_seq),
         };
         ctrl.record_pending_preflight(pending);
 
-        // P2-1: dispatch bounded older page load through `UiIntent::DispatchCore` so local
-        // requests strictly pass through `PageCoordinatorState` (deduplicated against in-flight
-        // or queued requests at the same cursor).
-        if let Some(before_seq) = cursor {
+        // P2-01: `210` is the single initiator for message-annotation `NeedPage` pagination;
+        // dispatch through `UiIntent::DispatchCore` strictly once per distinct `(thread, cursor)`.
+        if !already_in_flight {
             dispatch_preflight_older_page(
                 ui,
                 ctrl,
@@ -312,6 +450,7 @@ pub fn review_message_annotations(
         };
     }
 
+    ctrl.clear_preflight_tracking(&budget_key);
     PreflightReviewOutcome::Ready
 }
 
@@ -362,8 +501,81 @@ fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn unwrap_inline_markdown_links(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_img = bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[');
+        let open_bracket = if is_img {
+            Some(i + 1)
+        } else if bytes[i] == b'[' {
+            Some(i)
+        } else {
+            None
+        };
+        if let Some(lb) = open_bracket {
+            // Find matching `]` followed immediately by `(`.
+            let mut depth = 0usize;
+            let mut rb_opt = None;
+            let mut j = lb + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'[' => depth += 1,
+                    b']' => {
+                        if depth == 0 {
+                            rb_opt = Some(j);
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(rb) = rb_opt
+                && bytes.get(rb + 1) == Some(&b'(')
+            {
+                let mut pdepth = 0usize;
+                let mut rp_opt = None;
+                let mut k = rb + 2;
+                while k < bytes.len() {
+                    match bytes[k] {
+                        b'(' => pdepth += 1,
+                        b')' => {
+                            if pdepth == 0 {
+                                rp_opt = Some(k);
+                                break;
+                            }
+                            pdepth -= 1;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if let Some(rp) = rp_opt
+                    && s.is_char_boundary(lb + 1)
+                    && s.is_char_boundary(rb)
+                {
+                    out.push_str(&s[(lb + 1)..rb]);
+                    i = rp + 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn strip_common_inline_markdown(s: &str) -> String {
-    s.replace("**", "")
+    unwrap_inline_markdown_links(s)
+        .replace("**", "")
         .replace("__", "")
         .replace("~~", "")
         .replace('`', "")
@@ -374,19 +586,31 @@ fn strip_common_inline_markdown(s: &str) -> String {
 
 fn is_older_page_already_active_for(
     ui: &UiStore,
+    ctrl: &MessageExtrasController,
     host_id: Option<&str>,
     thread_id: &str,
     before_seq: i64,
 ) -> bool {
-    let coord = ui.page_coordinator.borrow();
-    let matches = |req: &crate::store::ActivePageRequest| {
-        req.host_id.as_deref() == host_id
-            && req.thread_id == thread_id
-            && req.cursor_seq == before_seq
+    let coord_active = {
+        let coord = ui.page_coordinator.borrow();
+        let matches = |req: &crate::store::ActivePageRequest| {
+            req.consumer == PageConsumer::Transcript
+                && req.host_id.as_deref() == host_id
+                && req.thread_id == thread_id
+                && req.cursor_seq == before_seq
+        };
+        coord.older_in_flight.as_ref().is_some_and(matches)
+            || coord.older_pending_dispatch.as_ref().is_some_and(matches)
+            || coord.queued_older_transcript.as_ref().is_some_and(matches)
     };
-    coord.older_in_flight.as_ref().is_some_and(matches)
-        || coord.older_pending_dispatch.as_ref().is_some_and(matches)
-        || coord.queued_older_transcript.as_ref().is_some_and(matches)
+    if coord_active {
+        return true;
+    }
+    ctrl.pending_preflights.borrow().iter().any(|p| {
+        p.host_id.as_deref() == host_id
+            && p.thread_id == thread_id
+            && p.last_requested_cursor == Some(before_seq)
+    })
 }
 
 fn dispatch_preflight_older_page(
@@ -397,9 +621,6 @@ fn dispatch_preflight_older_page(
     thread_id: &str,
     before_seq: i64,
 ) {
-    if is_older_page_already_active_for(ui, host_id, thread_id, before_seq) {
-        return;
-    }
     let cmd = if let Some(hid) = host_id {
         UiCommand::LoadRemoteTranscriptPage {
             host_id: hid.to_owned(),
@@ -417,6 +638,21 @@ fn dispatch_preflight_older_page(
         }
     };
     ctrl.dispatch_intent(ui, UiIntent::DispatchCore(Box::new(cmd)));
+}
+
+/// Inserts or updates a bounded per-submission preflight pagination budget entry (`P2-01`).
+pub(crate) fn upsert_bounded_preflight_budget(
+    map: &mut std::collections::HashMap<PreflightBudgetKey, PreflightPaginationBudget>,
+    key: PreflightBudgetKey,
+    budget: PreflightPaginationBudget,
+) {
+    if !map.contains_key(&key)
+        && map.len() >= MAX_TRACKED_PREFLIGHT_BUDGETS
+        && let Some(oldest) = map.keys().min_by_key(|k| k.request_id).cloned()
+    {
+        map.remove(&oldest);
+    }
+    map.insert(key, budget);
 }
 
 /// Called from `210`'s `CoreEvent` observer whenever a transcript page loads for
@@ -476,8 +712,17 @@ pub fn notify_preflight_page_loaded(
                 remaining.push(item);
                 continue;
             }
+            let budget_key = PreflightBudgetKey::from_pending(&item);
             match thread {
                 None => {
+                    ctrl.record_preflight_budget(
+                        budget_key,
+                        PreflightPaginationBudget {
+                            pages_loaded: item.pages_loaded,
+                            last_requested_cursor: item.last_requested_cursor,
+                            terminal: Some(PreflightPaginationTerminal::NoMoreHistory),
+                        },
+                    );
                     drained.push(item);
                 }
                 Some(t) => {
@@ -485,33 +730,85 @@ pub fn notify_preflight_page_loaded(
                         .transcript
                         .iter()
                         .any(|it| it.id() == item.missing_item_id);
-                    if found
-                        || !t.has_more_history()
-                        || item.pages_loaded >= MAX_PREFLIGHT_PAGE_STEPS
-                    {
+                    if found {
                         drained.push(item);
                         continue;
                     }
-                    // P1-2: continue automatically to the next older page if cursor advanced.
+                    if !t.has_more_history() {
+                        ctrl.record_preflight_budget(
+                            budget_key,
+                            PreflightPaginationBudget {
+                                pages_loaded: item.pages_loaded,
+                                last_requested_cursor: item.last_requested_cursor,
+                                terminal: Some(PreflightPaginationTerminal::NoMoreHistory),
+                            },
+                        );
+                        drained.push(item);
+                        continue;
+                    }
+                    if item.pages_loaded >= MAX_PREFLIGHT_PAGE_STEPS {
+                        ctrl.record_preflight_budget(
+                            budget_key,
+                            PreflightPaginationBudget {
+                                pages_loaded: item.pages_loaded,
+                                last_requested_cursor: item.last_requested_cursor,
+                                terminal: Some(PreflightPaginationTerminal::BudgetExhausted {
+                                    pages_loaded: item.pages_loaded,
+                                }),
+                            },
+                        );
+                        drained.push(item);
+                        continue;
+                    }
+                    // P1-2 / P2-01: continue automatically to the next older page ONLY when
+                    // `earliest_loaded_seq` strictly advances; otherwise latch `CursorStalled`
+                    // so revalidation immediately transitions to `Blocked` terminal state.
                     if let Some(next_cursor) = t.earliest_loaded_seq
-                        && item.last_requested_cursor != Some(next_cursor)
+                        && item
+                            .last_requested_cursor
+                            .is_none_or(|prev| next_cursor < prev)
                     {
                         item.pages_loaded = item.pages_loaded.saturating_add(1);
                         item.last_requested_cursor = Some(next_cursor);
+                        ctrl.record_preflight_budget(
+                            budget_key,
+                            PreflightPaginationBudget {
+                                pages_loaded: item.pages_loaded,
+                                last_requested_cursor: Some(next_cursor),
+                                terminal: None,
+                            },
+                        );
                         let sws = item
                             .shared_workspace_id
                             .clone()
                             .or_else(|| remote_sws.clone());
-                        to_continue.push(NextPageContinuation {
-                            host_id: item.host_id.clone(),
-                            shared_workspace_id: sws,
-                            thread_id: item.thread_id.clone(),
-                            before_seq: next_cursor,
+                        let already_queued = to_continue.iter().any(|c| {
+                            c.host_id == item.host_id
+                                && c.thread_id == item.thread_id
+                                && c.before_seq == next_cursor
                         });
+                        if !already_queued {
+                            to_continue.push(NextPageContinuation {
+                                host_id: item.host_id.clone(),
+                                shared_workspace_id: sws,
+                                thread_id: item.thread_id.clone(),
+                                before_seq: next_cursor,
+                            });
+                        }
                         remaining.push(item);
                     } else {
-                        // No advancing cursor (e.g. memory-only archived pages or stalled cursor):
-                        // notify `208` immediately so it never hangs forever in `AwaitingPage`.
+                        // Stalled or missing cursor: latch terminal `CursorStalled` and notify
+                        // `208` immediately so it exits `AwaitingPage` into `Blocked`.
+                        ctrl.record_preflight_budget(
+                            budget_key,
+                            PreflightPaginationBudget {
+                                pages_loaded: item.pages_loaded,
+                                last_requested_cursor: item.last_requested_cursor,
+                                terminal: Some(PreflightPaginationTerminal::CursorStalled {
+                                    cursor: t.earliest_loaded_seq,
+                                }),
+                            },
+                        );
                         drained.push(item);
                     }
                 }
@@ -522,14 +819,29 @@ pub fn notify_preflight_page_loaded(
     };
 
     for cont in continuations {
-        dispatch_preflight_older_page(
-            ui,
-            ctrl,
-            cont.host_id.as_deref(),
-            cont.shared_workspace_id.as_deref(),
-            &cont.thread_id,
-            cont.before_seq,
-        );
+        // Avoid duplicate dispatch if `PageCoordinatorState` already has this exact cursor active.
+        let coord_active = {
+            let coord = ui.page_coordinator.borrow();
+            let matches = |req: &crate::store::ActivePageRequest| {
+                req.consumer == PageConsumer::Transcript
+                    && req.host_id == cont.host_id
+                    && req.thread_id == cont.thread_id
+                    && req.cursor_seq == cont.before_seq
+            };
+            coord.older_in_flight.as_ref().is_some_and(matches)
+                || coord.older_pending_dispatch.as_ref().is_some_and(matches)
+                || coord.queued_older_transcript.as_ref().is_some_and(matches)
+        };
+        if !coord_active {
+            dispatch_preflight_older_page(
+                ui,
+                ctrl,
+                cont.host_id.as_deref(),
+                cont.shared_workspace_id.as_deref(),
+                &cont.thread_id,
+                cont.before_seq,
+            );
+        }
     }
 
     let count = ready_to_notify.len();

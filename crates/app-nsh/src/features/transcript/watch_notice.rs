@@ -10,6 +10,9 @@ use workbench_core::model::{
     is_watch_wake_user_message,
 };
 
+use crate::contracts::ports::{
+    ACTION_DOMAIN_WORKSPACE, ACTION_INSPECT_APPROVAL, InspectApprovalPayload,
+};
 use crate::contracts::{FeatureCtx, ReviewSubTab, RightPanelRoute, UiIntent};
 use crate::store::DirtyFlags;
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone};
@@ -772,21 +775,22 @@ pub fn dispatch_watch_branch_click(cx: &FeatureCtx, branch: &WatchBranch) -> Wat
             thread,
             interaction,
         } => {
-            // §2.3: never mutate `store.model` directly from a view callback (preserve single-writer
-            // reducer boundary); route exclusively through `UiIntent`.
+            // §2.3 / P1-06: never mutate `store.model` directly from a view callback (preserve
+            // single-writer reducer boundary); open Pending and dispatch the frozen 4-tuple
+            // `InspectApprovalPayload` to `ACTION_DOMAIN_WORKSPACE / ACTION_INSPECT_APPROVAL`.
+            let payload = InspectApprovalPayload {
+                host_id: host.clone(),
+                shared_workspace_id: workspace.clone(),
+                thread_id: thread.clone(),
+                interaction_id: interaction.clone(),
+            };
             cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Review(
                 ReviewSubTab::Pending,
             )));
             cx.dispatch(UiIntent::Custom {
-                domain: "cards",
-                action: "inspect_approval".to_owned(),
-                payload: Some(format!(
-                    "{}|{}|{}|{}",
-                    host.as_deref().unwrap_or(""),
-                    workspace.as_deref().unwrap_or(""),
-                    thread,
-                    interaction
-                )),
+                domain: ACTION_DOMAIN_WORKSPACE,
+                action: ACTION_INSPECT_APPROVAL.to_owned(),
+                payload: payload.encode(),
             });
         }
         WatchTargetAction::OpenLocalThread { thread_id } => {

@@ -1228,6 +1228,33 @@ pub struct RowHostMeta {
     pub callbacks: RowCallbacks,
 }
 
+fn resolve_live_reveal_request_id(
+    cx: &FeatureCtx,
+    meta: &RowHostMeta,
+    row_key: &RowKey,
+) -> Option<u64> {
+    let cancelled = untracked(|| meta.reveal_cancelled.try_get()).unwrap_or(true);
+    if cancelled {
+        return None;
+    }
+    if let Some(req) = cx.store.signals.pending_reveal_annotation.get_untracked() {
+        let origin_matches = match (&req.host_id, &row_key.origin) {
+            (None, Origin::Local) => true,
+            (Some(h), Origin::Remote { host }) => h == host,
+            _ => false,
+        };
+        if origin_matches && req.thread_id == row_key.thread && req.item_id == row_key.item {
+            return Some(req.request_id);
+        }
+        return None;
+    }
+    meta.active_reveal
+        .borrow()
+        .as_ref()
+        .filter(|r| r.row_key == *row_key && !r.is_cancelled())
+        .map(|r| r.request_id)
+}
+
 fn harness_accent_color(theme: &NshTheme, harness: HarnessKind) -> Hsla {
     match (theme.mode, harness) {
         (ThemeMode::Dark, HarnessKind::Codex) => Hsla::from(rgb(0x90b5ff)),
@@ -2065,12 +2092,7 @@ fn render_user_message_card(
     }
 
     let formatted = format_user_message_markdown(body);
-    let reveal_request_id = meta
-        .active_reveal
-        .borrow()
-        .as_ref()
-        .filter(|r| r.row_key == *row_key && !r.is_cancelled())
-        .map(|r| r.request_id);
+    let reveal_request_id = resolve_live_reveal_request_id(cx, meta, row_key);
     let (tv_el, extras_el) = build_annotated_message_view(
         cx,
         row_key.clone(),
@@ -2359,12 +2381,7 @@ fn render_assistant_message_card(
     let copied = copied_key == Some(feedback_key.as_str());
     let accent = harness_accent_color(theme, live_meta.harness);
 
-    let reveal_request_id = meta
-        .active_reveal
-        .borrow()
-        .as_ref()
-        .filter(|r| r.row_key == *row_key && !r.is_cancelled())
-        .map(|r| r.request_id);
+    let reveal_request_id = resolve_live_reveal_request_id(cx, meta, row_key);
 
     let (tv_el, extras_el) = build_annotated_message_view(
         cx,

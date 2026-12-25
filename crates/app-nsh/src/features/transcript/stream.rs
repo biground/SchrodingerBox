@@ -8,7 +8,7 @@ use std::mem::Discriminant;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use nsh_base::TextViewAnnotations;
+use nsh_base::{SourceMap, TextViewAnnotations, TextViewRange};
 use nsh_core::prelude::*;
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
@@ -17,15 +17,23 @@ use workbench_core::peer::RemoteThreadViewUpdate;
 use workbench_core::peer::remote_view::RemoteResyncReason;
 use workbench_core::watch::{WatchdogAlertEntry, WatchdogEntryPhase};
 
+use crate::contracts::ports::{ACTION_DOMAIN_AUXILIARY, ACTION_ENQUEUE_BTW_SELECTION};
 use crate::contracts::{
-    DraftMutation, FeatureCtx, LightboxOpenRequest, RevealAnnotationRequest, RightPanelRoute,
-    SessionSubTab, UiIntent, UnfocusedSelectionAction,
+    DraftMutation, FeatureCtx, LightboxOpenRequest, PageConsumer, RevealAnnotationRequest,
+    UiIntent, UnfocusedSelectionAction,
+};
+use crate::features::message_extras::annotations::{
+    build_btw_selection_payload_for_row, resolve_precise_reveal_range_for_row,
+    resolve_selection_payload_to_raw_spans,
 };
 use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::{DirtyFlags, Origin, RowKey, UiStore};
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
 
-use super::coords::{OuterTranscriptSelection, RevealHandle};
+use super::coords::{
+    OuterTranscriptSelection, RevealHandle, SelectionPlainSpan,
+    StructuredAnnotationSelectionPayload,
+};
 use super::empty_state::render_empty_state;
 use super::pagination::{
     PaginationState, begin_reveal_request, cancel_and_release_reveal,
@@ -116,6 +124,8 @@ pub struct TranscriptController {
     pub watchdog_notice_timer: RefCell<Option<Spawned<()>>>,
     pub copied_reset_timer: RefCell<Option<Spawned<()>>>,
     pub mounted_annotations: RefCell<HashMap<RowKey, TextViewAnnotations>>,
+    #[cfg(test)]
+    pub test_source_maps: RefCell<HashMap<RowKey, Rc<SourceMap>>>,
     pub last_projection: RefCell<TranscriptDisplayProjection>,
     pub last_active_origin_thread: RefCell<Option<(Origin, String)>>,
     pub copied_key: Signal<Option<String>>,
@@ -125,6 +135,7 @@ pub struct TranscriptController {
     pub banner_rev: Signal<u64>,
     pub running_footer_rev: Signal<u64>,
     pub pagination_rev: Signal<u64>,
+    pub viewport_rev: Signal<u64>,
     pub edit_rev: Signal<u64>,
     pub expand_rev: Signal<u64>,
 }
@@ -155,6 +166,8 @@ impl TranscriptController {
             watchdog_notice_timer: RefCell::new(None),
             copied_reset_timer: RefCell::new(None),
             mounted_annotations: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            test_source_maps: RefCell::new(HashMap::new()),
             last_projection: RefCell::new(TranscriptDisplayProjection::default()),
             last_active_origin_thread: RefCell::new(None),
             copied_key: signal(None),
@@ -164,9 +177,61 @@ impl TranscriptController {
             banner_rev: signal(0),
             running_footer_rev: signal(0),
             pagination_rev: signal(0),
+            viewport_rev: signal(0),
             edit_rev: signal(0),
             expand_rev: signal(0),
         })
+    }
+
+    pub fn lookup_own_source_map(&self, row_key: &RowKey) -> Option<Rc<SourceMap>> {
+        if let Some(sm) = self
+            .mounted_annotations
+            .borrow()
+            .get(row_key)
+            .and_then(TextViewAnnotations::source_map)
+        {
+            return Some(sm);
+        }
+        #[cfg(test)]
+        if let Some(sm) = self.test_source_maps.borrow().get(row_key).cloned() {
+            return Some(sm);
+        }
+        None
+    }
+
+    pub fn lookup_source_map(&self, ui: &UiStore, row_key: &RowKey) -> Option<Rc<SourceMap>> {
+        self.lookup_own_source_map(row_key)
+            .or_else(|| crate::features::message_extras::lookup_row_source_map(ui, row_key))
+    }
+
+    #[cfg(test)]
+    pub fn register_test_source_map(&self, row_key: RowKey, source_map: Rc<SourceMap>) {
+        self.test_source_maps
+            .borrow_mut()
+            .insert(row_key, source_map);
+    }
+
+    /// Updates visible viewport rows/items & bottom-lock flag and bumps `viewport_rev` whenever
+    /// Prompt Rail's active-anchor inputs change (`P2-02`).
+    pub fn set_viewport_snapshot(
+        &self,
+        visible_display_rows: Option<(usize, usize)>,
+        visible_item_ids: Vec<String>,
+        is_at_bottom: bool,
+    ) {
+        let changed = {
+            let mut pag = self.pagination.borrow_mut();
+            let prev_top = pag.viewport.visible_item_ids.first().cloned();
+            let prev_bottom = pag.viewport.is_at_bottom;
+            let next_top = visible_item_ids.first().cloned();
+            pag.viewport.visible_display_rows = visible_display_rows;
+            pag.viewport.visible_item_ids = visible_item_ids;
+            pag.viewport.is_at_bottom = is_at_bottom;
+            prev_top != next_top || prev_bottom != is_at_bottom
+        };
+        if changed {
+            Self::bump(self.viewport_rev);
+        }
     }
 
     fn bump(sig: Signal<u64>) {
@@ -347,6 +412,153 @@ impl TranscriptController {
         }
     }
 
+    fn show_transcript_toast(ui: &UiStore, tone: ToastTone, msg: impl Into<String>) {
+        let id = ui.toast.borrow_mut().show(tone, msg.into());
+        ui.signals.toast_action.set(None);
+        ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+        let mut dirty = DirtyFlags::default();
+        dirty.toast = true;
+        ui.commit_dirty(&dirty);
+    }
+
+    fn build_structured_selection_payload(
+        &self,
+        ui: &UiStore,
+        sel: &OuterTranscriptSelection,
+    ) -> Option<StructuredAnnotationSelectionPayload> {
+        let selected_text = sel.text.trim().to_owned();
+        if selected_text.is_empty() {
+            return None;
+        }
+        let content_version_for = |rk: &RowKey| {
+            ui.rows
+                .borrow()
+                .get_slot(rk)
+                .map(|s| s.content_rev.get_untracked())
+                .unwrap_or(0)
+        };
+
+        // 1. Intra-row selection with real UTF-16 anchor/focus endpoints.
+        if let Some(range) = sel.intra_row_utf16_range() {
+            let rk = sel.row_key.clone()?;
+            let content_version = content_version_for(&rk);
+            let span = SelectionPlainSpan {
+                row_key: rk.clone(),
+                content_version,
+                start_utf16: range.start,
+                end_utf16: range.end,
+            };
+            return Some(StructuredAnnotationSelectionPayload {
+                row_key: rk,
+                content_version,
+                start_utf16: range.start,
+                end_utf16: range.end,
+                selected_text,
+                spans: vec![span],
+            });
+        }
+
+        // 2. Cross-row selection spanning multiple display rows (requires both endpoints to resolve).
+        if let (Some(anchor), Some(focus)) = (sel.anchor.as_ref(), sel.focus.as_ref()) {
+            if anchor.key == focus.key {
+                // Collapsed intra-row selection (`anchor.offset == focus.offset`): refuse.
+                return None;
+            }
+            let (origin, thread_id) = active_origin_and_thread_from_model(ui)?;
+            let proj = self.last_projection.borrow().clone();
+            let items = snapshot_thread_items(ui, &origin, &thread_id);
+            let resolve_ep = |ep_key: &str| -> Option<(RowKey, usize)> {
+                let display_idx = ep_key
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&i| i < proj.rows.len())
+                    .or_else(|| proj.structural_keys.iter().position(|k| k == ep_key))
+                    .or_else(|| proj.row_keys.iter().position(|k| k == ep_key))?;
+                let raw_idx = proj.rows.get(display_idx)?.first_transcript_index();
+                let item_id = items.get(raw_idx)?.id();
+                Some((make_row_key(&origin, &thread_id, item_id), display_idx))
+            };
+            let (rk_a, disp_a) = resolve_ep(&anchor.key)?;
+            let (rk_b, disp_b) = resolve_ep(&focus.key)?;
+            let ((first_disp, first_off), (last_disp, last_off)) = if disp_a <= disp_b {
+                ((disp_a, anchor.offset), (disp_b, focus.offset))
+            } else {
+                ((disp_b, focus.offset), (disp_a, anchor.offset))
+            };
+            let _ = (rk_a, rk_b);
+            let mut spans = Vec::new();
+            for d in first_disp..=last_disp {
+                let Some(row) = proj.rows.get(d) else {
+                    continue;
+                };
+                let raw_idx = row.first_transcript_index();
+                let Some(item) = items.get(raw_idx) else {
+                    continue;
+                };
+                if !matches!(
+                    item,
+                    TranscriptItem::UserMessage { .. }
+                        | TranscriptItem::AssistantMessage {
+                            is_streaming: false,
+                            ..
+                        }
+                ) {
+                    continue;
+                }
+                let rk = make_row_key(&origin, &thread_id, item.id());
+                let sm = self.lookup_source_map(ui, &rk)?;
+                let start_utf16 = if d == first_disp { first_off } else { 0 };
+                let end_utf16 = if d == last_disp {
+                    last_off.min(sm.plain_len())
+                } else {
+                    sm.plain_len()
+                };
+                if start_utf16 < end_utf16 {
+                    spans.push(SelectionPlainSpan {
+                        content_version: content_version_for(&rk),
+                        row_key: rk,
+                        start_utf16,
+                        end_utf16,
+                    });
+                }
+            }
+            let primary = spans.first()?.clone();
+            return Some(StructuredAnnotationSelectionPayload {
+                row_key: primary.row_key,
+                content_version: primary.content_version,
+                start_utf16: primary.start_utf16,
+                end_utf16: primary.end_utf16,
+                selected_text,
+                spans,
+            });
+        }
+
+        // 3. Single-row selection with explicit `start_utf16` and no anchor/focus endpoints.
+        if let (Some(rk), Some(start_utf16)) = (sel.row_key.clone(), sel.start_utf16) {
+            let len_u16 = u32::try_from(selected_text.encode_utf16().count()).ok()?;
+            let end_utf16 = start_utf16.checked_add(len_u16)?;
+            if end_utf16 > start_utf16 {
+                let content_version = content_version_for(&rk);
+                let span = SelectionPlainSpan {
+                    row_key: rk.clone(),
+                    content_version,
+                    start_utf16,
+                    end_utf16,
+                };
+                return Some(StructuredAnnotationSelectionPayload {
+                    row_key: rk,
+                    content_version,
+                    start_utf16,
+                    end_utf16,
+                    selected_text,
+                    spans: vec![span],
+                });
+            }
+        }
+
+        None
+    }
+
     pub fn handle_selection_action(
         &self,
         cx: &FeatureCtx,
@@ -360,80 +572,122 @@ impl TranscriptController {
         match action {
             UnfocusedSelectionAction::Copy => {
                 copy_text_safe(&selected_text);
-                let id = cx
-                    .store
-                    .toast
-                    .borrow_mut()
-                    .show(ToastTone::Success, "已复制选中内容");
-                cx.store.signals.toast_action.set(None);
-                cx.store.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
-                let mut dirty = DirtyFlags::default();
-                dirty.toast = true;
-                cx.store.commit_dirty(&dirty);
+                Self::show_transcript_toast(&cx.store, ToastTone::Success, "已复制选中内容");
                 true
             }
             UnfocusedSelectionAction::Quote => {
-                if let Some(row_key) = sel.row_key.as_ref() {
-                    let ann = DraftAnnotation::new(
-                        format!("quote-{}", cx.store.next_reveal_request_id()),
-                        row_key.item.clone(),
-                        0..selected_text.len(),
-                        selected_text,
-                        String::new(),
+                // P1-03: NEVER fabricate `0..selected_text.len()`! Always carry real `RowKey`,
+                // `content_version`, and UTF-16 endpoints through `SourceMap::source_ranges`
+                // (`plain_range_to_raw_ranges`) and preserve multi-span `extra_ranges`.
+                let Some(payload) = self.build_structured_selection_payload(&cx.store, &sel) else {
+                    Self::show_transcript_toast(
+                        &cx.store,
+                        ToastTone::Warning,
+                        "引用选区缺少有效定位，请重新选择消息文本",
                     );
-                    cx.dispatch(UiIntent::MutateDraft {
-                        target_owner: None,
-                        expected_version: None,
-                        mutation: DraftMutation::UpsertAnnotation(ann),
-                    });
-                } else {
-                    let quoted = format!("> {}\n\n", selected_text.replace('\n', "\n> "));
-                    let next_text = {
-                        let model = cx.store.model.borrow();
-                        let owner = model.active_composer_draft_key();
-                        let mut existing = model.draft_payload_for(owner.as_deref()).text;
-                        if !existing.is_empty() && !existing.ends_with('\n') {
-                            existing.push('\n');
-                        }
-                        existing.push_str(&quoted);
-                        existing
-                    };
-                    cx.dispatch(UiIntent::MutateDraft {
-                        target_owner: None,
-                        expected_version: None,
-                        mutation: DraftMutation::SetText(next_text),
-                    });
-                }
+                    return false;
+                };
+                let Some(resolved) =
+                    resolve_selection_payload_to_raw_spans(&cx.store, &payload, |rk| {
+                        self.lookup_source_map(&cx.store, rk)
+                    })
+                else {
+                    Self::show_transcript_toast(
+                        &cx.store,
+                        ToastTone::Warning,
+                        "引用定位尚未就绪或原文已更新，请稍候或重新选择文本",
+                    );
+                    return false;
+                };
+                let ann = DraftAnnotation::new(
+                    format!("quote-{}", cx.store.next_reveal_request_id()),
+                    resolved.primary_row_key.item,
+                    resolved.primary_range,
+                    payload.selected_text,
+                    String::new(),
+                )
+                .with_extra_ranges(resolved.extra_ranges);
+                cx.dispatch(UiIntent::MutateDraft {
+                    target_owner: None,
+                    expected_version: None,
+                    mutation: DraftMutation::UpsertAnnotation(ann),
+                });
                 true
             }
             UnfocusedSelectionAction::Annotate => {
-                {
-                    let mut overlays = cx.store.overlays.borrow_mut();
-                    overlays.annotation_popover_open = true;
-                }
-                let mut dirty = DirtyFlags::default();
-                dirty.overlay = true;
-                cx.store.commit_dirty(&dirty);
-                let payload = sel
-                    .row_key
-                    .as_ref()
-                    .map(|rk| format!("{}|{}", rk.item, selected_text))
-                    .or(Some(selected_text));
+                // P1-03: pass structured JSON payload (`row_key`, `content_version`,
+                // `start_utf16`, `end_utf16`, `selected_text`, `spans`) to `210` without
+                // prematurely flipping `annotation_popover_open` or guessing `item|text`.
+                let Some(payload) = self.build_structured_selection_payload(&cx.store, &sel) else {
+                    let mut dirty = DirtyFlags::default();
+                    if cx.store.overlays.borrow().annotation_popover_open {
+                        cx.store.overlays.borrow_mut().annotation_popover_open = false;
+                        dirty.overlay = true;
+                        cx.store.commit_dirty(&dirty);
+                    }
+                    Self::show_transcript_toast(
+                        &cx.store,
+                        ToastTone::Warning,
+                        "批注选区缺少有效定位，请重新选择消息文本",
+                    );
+                    return false;
+                };
+                let Some(encoded) = payload.encode() else {
+                    return false;
+                };
                 cx.dispatch(UiIntent::Custom {
                     domain: "message_extras",
                     action: "open_annotation_popover".to_owned(),
-                    payload,
+                    payload: Some(encoded),
                 });
                 true
             }
             UnfocusedSelectionAction::SendToBtw => {
-                cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Session(
-                    SessionSubTab::Btw,
-                )));
+                // P1-04: unify on `ACTION_DOMAIN_AUXILIARY / ACTION_ENQUEUE_BTW_SELECTION` with
+                // full `BtwSelectionPayload` and ZERO redundant `OpenRightRoute`. Never guess
+                // or fall back to the last message when no real row selection exists.
+                let (row_key, start_utf16, end_utf16, excerpt) = if let Some(structured) =
+                    self.build_structured_selection_payload(&cx.store, &sel)
+                {
+                    (
+                        structured.row_key,
+                        structured.start_utf16 as usize,
+                        structured.end_utf16 as usize,
+                        structured.selected_text,
+                    )
+                } else if let Some(rk) = sel.row_key.clone() {
+                    let start = sel.start_utf16.unwrap_or(0) as usize;
+                    let end = start.saturating_add(selected_text.encode_utf16().count());
+                    (rk, start, end, selected_text)
+                } else {
+                    Self::show_transcript_toast(
+                        &cx.store,
+                        ToastTone::Warning,
+                        "请先在对话消息中选择要送入 /btw 解释的文本",
+                    );
+                    return false;
+                };
+                let Some(btw_payload) = build_btw_selection_payload_for_row(
+                    &cx.store,
+                    &row_key,
+                    start_utf16,
+                    end_utf16,
+                    excerpt,
+                ) else {
+                    Self::show_transcript_toast(
+                        &cx.store,
+                        ToastTone::Warning,
+                        "当前选区无法送入 /btw，请重新选择文本",
+                    );
+                    return false;
+                };
+                let Some(encoded) = btw_payload.encode() else {
+                    return false;
+                };
                 cx.dispatch(UiIntent::Custom {
-                    domain: "auxiliary",
-                    action: "send_selection_to_btw".to_owned(),
-                    payload: Some(selected_text),
+                    domain: ACTION_DOMAIN_AUXILIARY,
+                    action: ACTION_ENQUEUE_BTW_SELECTION.to_owned(),
+                    payload: Some(encoded),
                 });
                 true
             }
@@ -442,12 +696,181 @@ impl TranscriptController {
 
     pub fn cancel_active_reveal(&self, ui: &UiStore) {
         let mut slot = self.active_reveal.borrow_mut();
+        let cancelled_req_id = slot.as_ref().map(|h| h.request_id);
         if let Some(ref handle) = *slot
             && let Some(ann) = self.mounted_annotations.borrow().get(&handle.row_key)
         {
             ann.cancel_reveal();
         }
         cancel_and_release_reveal(ui, &mut slot);
+        if let Some(req_id) = cancelled_req_id
+            && ui
+                .signals
+                .pending_reveal_annotation
+                .get_untracked()
+                .is_some_and(|r| r.request_id == req_id)
+        {
+            ui.signals.pending_reveal_annotation.set(None);
+        }
+    }
+
+    /// Handles `transcript / jump_tool_item` (`payload = "<thread_id>|<tool_item_id>"`, `P1-12`).
+    pub fn handle_jump_tool_item(
+        &self,
+        cx: &FeatureCtx,
+        ui: &UiStore,
+        payload: Option<&str>,
+    ) -> bool {
+        let Some(raw) = payload.map(str::trim).filter(|s| !s.is_empty()) else {
+            Self::show_transcript_toast(ui, ToastTone::Warning, "无法定位工具卡片：目标参数为空");
+            return true;
+        };
+        let (requested_tid, tool_item_id) = match raw.split_once('|') {
+            Some((tid, item)) => (tid.trim(), item.trim()),
+            None => ("", raw),
+        };
+        if tool_item_id.is_empty() {
+            Self::show_transcript_toast(ui, ToastTone::Warning, "无法定位工具卡片：缺少条目 ID");
+            return true;
+        }
+        let Some((active_origin, active_tid)) = active_origin_and_thread_from_model(ui) else {
+            Self::show_transcript_toast(ui, ToastTone::Warning, "当前未打开会话，无法定位原工具卡");
+            return true;
+        };
+        if !requested_tid.is_empty() && requested_tid != active_tid {
+            Self::show_transcript_toast(ui, ToastTone::Warning, "目标工具卡不属于当前活动会话");
+            return true;
+        }
+
+        let (is_resident, has_older) = {
+            let model = ui.model.borrow();
+            match lookup_thread_ref(&model, &active_origin, &active_tid) {
+                Some(t) => (
+                    t.find_transcript_item_index(tool_item_id).is_some(),
+                    t.has_more_history(),
+                ),
+                None => (false, false),
+            }
+        };
+        if !is_resident && !has_older {
+            Self::show_transcript_toast(ui, ToastTone::Warning, "当前会话中未找到对应的工具卡片");
+            return true;
+        }
+
+        let host_id = match active_origin {
+            Origin::Local => None,
+            Origin::Remote { host } => Some(host),
+        };
+        let req = RevealAnnotationRequest {
+            request_id: ui.next_reveal_request_id(),
+            host_id,
+            thread_id: active_tid,
+            item_id: tool_item_id.to_owned(),
+            annotation_id: format!("tool-jump:{tool_item_id}"),
+        };
+        ui.signals.pending_reveal_annotation.set(Some(req.clone()));
+        let jumped = self.start_reveal_request_once(cx, &req);
+        if !jumped && !is_resident {
+            Self::show_transcript_toast(
+                ui,
+                ToastTone::Info,
+                "原工具卡位于更早历史中，正在加载并定位…",
+            );
+        }
+        true
+    }
+
+    /// Handles `composer / focus_locate` & `transcript / focus_locate` (`P1-12`).
+    pub fn handle_focus_locate(
+        &self,
+        cx: &FeatureCtx,
+        ui: &UiStore,
+        payload: Option<&str>,
+    ) -> bool {
+        let Some(needle) = payload.map(str::trim).filter(|s| !s.is_empty()) else {
+            Self::show_transcript_toast(ui, ToastTone::Warning, "未提供可定位的目标关键词");
+            return true;
+        };
+
+        let (found_in_transcript, found_in_draft) = {
+            let model = ui.model.borrow();
+            let active_pair = active_origin_and_thread_from_model_ref(&model);
+            let needle_lower = needle.to_ascii_lowercase();
+            let transcript_hit = active_pair.and_then(|(origin, tid)| {
+                let thread = lookup_thread_ref(&model, &origin, &tid)?;
+                let item_id = thread.transcript.iter().rev().find_map(|item| match item {
+                    TranscriptItem::UserMessage {
+                        id,
+                        content,
+                        references,
+                        ..
+                    } => {
+                        let matched = content.contains(needle)
+                            || content.to_ascii_lowercase().contains(&needle_lower)
+                            || references
+                                .iter()
+                                .any(|r| r.uri.contains(needle) || r.title.contains(needle));
+                        matched.then(|| id.clone())
+                    }
+                    TranscriptItem::AssistantMessage { id, content, .. } => {
+                        let matched = content.contains(needle)
+                            || content.to_ascii_lowercase().contains(&needle_lower);
+                        matched.then(|| id.clone())
+                    }
+                    TranscriptItem::ToolCall(rec) => {
+                        let matched = rec.id == needle
+                            || rec.tool_name.contains(needle)
+                            || rec.collapsed_summary().contains(needle);
+                        matched.then(|| rec.id.clone())
+                    }
+                    _ => None,
+                })?;
+                Some((origin, tid, item_id))
+            });
+            let owner = model.active_composer_draft_key();
+            let draft_text = model.draft_for(owner.as_deref());
+            let draft_hit = draft_text.contains(needle)
+                || draft_text.to_ascii_lowercase().contains(&needle_lower);
+            (transcript_hit, draft_hit)
+        };
+
+        if let Some((origin, tid, item_id)) = found_in_transcript {
+            let host_id = match origin {
+                Origin::Local => None,
+                Origin::Remote { host } => Some(host),
+            };
+            let req = RevealAnnotationRequest {
+                request_id: ui.next_reveal_request_id(),
+                host_id,
+                thread_id: tid,
+                item_id: item_id.clone(),
+                annotation_id: format!("focus-locate:{item_id}"),
+            };
+            ui.signals.pending_reveal_annotation.set(Some(req.clone()));
+            let _ = self.start_reveal_request_once(cx, &req);
+            Self::show_transcript_toast(ui, ToastTone::Info, format!("已在对话流中定位：{needle}"));
+            return true;
+        }
+
+        if found_in_draft {
+            let _ = cx
+                .ports
+                .focus_consumers
+                .focus_region(ShellFocusRegion::Composer);
+            Self::show_transcript_toast(
+                ui,
+                ToastTone::Info,
+                format!("已定位到当前草稿中的 {needle}"),
+            );
+            return true;
+        }
+
+        Self::show_transcript_toast(
+            ui,
+            ToastTone::Warning,
+            format!("未在当前会话或草稿中找到 “{needle}”"),
+        );
+        true
     }
 
     /// Single idempotent reveal start entry shared by the intent handler and reactive Effect 2
@@ -589,13 +1012,33 @@ impl TranscriptController {
             el.scroll_to_index(display_ix as u32, percentage(0.25), px(intra_offset), true);
         }
 
-        if let Some(ann) = self.mounted_annotations.borrow().get(target_key)
-            && let Some(req_id) = self.active_reveal.borrow().as_ref().map(|r| r.request_id)
-        {
-            self.reveal_mount_trigger_count
-                .set(self.reveal_mount_trigger_count.get().saturating_add(1));
-            if try_os().is_some() {
-                ann.reveal_precise(nsh_base::TextViewRange::new(0, 0), req_id);
+        let mounted_ann = self.mounted_annotations.borrow().get(target_key).cloned();
+        let active_handle = self
+            .active_reveal
+            .borrow()
+            .as_ref()
+            .filter(|r| !r.is_cancelled() && r.row_key == *target_key)
+            .cloned();
+        if let (Some(ann), Some(handle)) = (mounted_ann, active_handle) {
+            let is_synthetic_jump = handle.annotation_id.starts_with("prompt-anchor:")
+                || handle.annotation_id.starts_with("tool-jump:")
+                || handle.annotation_id.starts_with("focus-locate:");
+            let precise_range = if is_synthetic_jump {
+                Some(TextViewRange::new(0, 0))
+            } else {
+                resolve_precise_reveal_range_for_row(
+                    &cx.store,
+                    target_key,
+                    self.lookup_source_map(&cx.store, target_key).as_deref(),
+                    &handle.annotation_id,
+                )
+            };
+            if let Some(range) = precise_range {
+                self.reveal_mount_trigger_count
+                    .set(self.reveal_mount_trigger_count.get().saturating_add(1));
+                if try_os().is_some() {
+                    ann.reveal_precise(range, handle.request_id);
+                }
             }
         }
 
@@ -687,6 +1130,7 @@ impl TranscriptController {
             el.scroll_to_end(true);
         }
         Self::bump(self.pagination_rev);
+        Self::bump(self.viewport_rev);
     }
 
     pub fn visible_watchdog_alerts(&self, ui: &UiStore) -> Vec<WatchdogAlertEntry> {
@@ -716,7 +1160,43 @@ impl TranscriptController {
     pub fn handle_core_event(&self, cx: &FeatureCtx, ui: &UiStore, event: &CoreEvent) {
         match event {
             CoreEvent::OlderTranscriptPageLoaded(page) => {
+                // P2-03: strictly ignore pages belonging to `PageConsumer::LibraryInspector`,
+                // pages arriving while a `PageConsumer::Transcript` older request is still
+                // active/queued in `PageCoordinatorState`, or pages targeting an inactive session.
+                let is_inspector_page = ui
+                    .transient
+                    .borrow()
+                    .library_inspector_page
+                    .as_ref()
+                    .is_some_and(|p| p == page);
+                if is_inspector_page {
+                    return;
+                }
                 let tid = page.thread_id.clone();
+                let transcript_older_still_waiting = {
+                    let coord = ui.page_coordinator.borrow();
+                    let matches = |req: &crate::store::ActivePageRequest| {
+                        req.consumer == PageConsumer::Transcript && req.thread_id == tid
+                    };
+                    coord.older_in_flight.as_ref().is_some_and(matches)
+                        || coord.older_pending_dispatch.as_ref().is_some_and(matches)
+                        || coord.queued_older_transcript.as_ref().is_some_and(matches)
+                };
+                if transcript_older_still_waiting {
+                    return;
+                }
+                let is_active_local = {
+                    let model = ui.model.borrow();
+                    model.active_remote_thread.is_none()
+                        && (model.active_thread_id.as_deref() == Some(tid.as_str())
+                            || model
+                                .viewing_archived_thread
+                                .as_ref()
+                                .is_some_and(|t| t.id == tid))
+                };
+                if !is_active_local {
+                    return;
+                }
                 {
                     let mut pag = self.pagination.borrow_mut();
                     if pag
@@ -764,9 +1244,44 @@ impl TranscriptController {
                 let _ = self.resume_pending_reveal_if_matching(cx);
             }
             CoreEvent::NewerTranscriptPageLoaded(page) => {
+                // P2-03: apply identical consumer & active-session ownership guards for newer pages.
+                let is_inspector_page = ui
+                    .transient
+                    .borrow()
+                    .library_inspector_page
+                    .as_ref()
+                    .is_some_and(|p| p == page);
+                if is_inspector_page {
+                    return;
+                }
+                let tid = page.thread_id.clone();
+                let transcript_newer_still_waiting = {
+                    let coord = ui.page_coordinator.borrow();
+                    let matches = |req: &crate::store::ActivePageRequest| {
+                        req.consumer == PageConsumer::Transcript && req.thread_id == tid
+                    };
+                    coord.newer_in_flight.as_ref().is_some_and(matches)
+                        || coord.newer_pending_dispatch.as_ref().is_some_and(matches)
+                        || coord.queued_newer_transcript.as_ref().is_some_and(matches)
+                };
+                if transcript_newer_still_waiting {
+                    return;
+                }
+                let is_active_local = {
+                    let model = ui.model.borrow();
+                    model.active_remote_thread.is_none()
+                        && (model.active_thread_id.as_deref() == Some(tid.as_str())
+                            || model
+                                .viewing_archived_thread
+                                .as_ref()
+                                .is_some_and(|t| t.id == tid))
+                };
+                if !is_active_local {
+                    return;
+                }
                 {
                     let mut pag = self.pagination.borrow_mut();
-                    if pag.pending_newer_thread_key.as_deref() == Some(page.thread_id.as_str()) {
+                    if pag.pending_newer_thread_key.as_deref() == Some(tid.as_str()) {
                         pag.pending_newer_thread_key = None;
                     }
                 }
@@ -1209,6 +1724,42 @@ fn record_detached_item_update(pag: &mut PaginationState, item: &TranscriptItem)
     }
 }
 
+/// Live transcript viewport snapshot exposed to `210`'s Prompt Anchor Rail for automatic active
+/// anchor tracking (`P2-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTranscriptViewportPosition {
+    pub origin: Origin,
+    pub thread_id: String,
+    pub top_item_id: Option<String>,
+    pub visible_item_ids: Vec<String>,
+    pub is_at_bottom: bool,
+}
+
+/// Looks up a row's authoritative [`SourceMap`] registered on `207` (`TranscriptController`).
+pub fn lookup_mounted_source_map(ui: &UiStore, row_key: &RowKey) -> Option<Rc<SourceMap>> {
+    lookup_controller(ui).and_then(|ctrl| ctrl.lookup_own_source_map(row_key))
+}
+
+/// Reactively reads the active transcript's live visible viewport position for `PromptRail`
+/// (`P2-02`: subscribes to `ctrl.viewport_rev` when mounted).
+pub fn read_live_transcript_viewport(ui: &UiStore) -> Option<LiveTranscriptViewportPosition> {
+    let ctrl = lookup_controller(ui)?;
+    let _ = ctrl.viewport_rev.get();
+    let (origin, thread_id) = ctrl
+        .last_active_origin_thread
+        .borrow()
+        .clone()
+        .or_else(|| active_origin_and_thread_from_model(ui))?;
+    let pag = ctrl.pagination.borrow();
+    Some(LiveTranscriptViewportPosition {
+        origin,
+        thread_id,
+        top_item_id: pag.viewport.visible_item_ids.first().cloned(),
+        visible_item_ids: pag.viewport.visible_item_ids.clone(),
+        is_at_bottom: pag.viewport.is_at_bottom,
+    })
+}
+
 /// Ensures or retrieves the [`TranscriptController`] bound to `cx.store`.
 pub fn ensure_controller(cx: &FeatureCtx) -> Rc<TranscriptController> {
     if let Some(existing) = lookup_controller(&cx.store) {
@@ -1262,6 +1813,13 @@ pub fn install_transcript_hooks(cx: &FeatureCtx) {
                 true
             }
             UiIntent::Custom {
+                domain: "composer" | "transcript",
+                action,
+                payload,
+            } if action == "focus_locate" => {
+                ctrl_int.handle_focus_locate(&cx_int, ui, payload.as_deref())
+            }
+            UiIntent::Custom {
                 domain: "transcript",
                 action,
                 payload,
@@ -1270,6 +1828,7 @@ pub fn install_transcript_hooks(cx: &FeatureCtx) {
                     ctrl_int.jump_to_bottom(&cx_int);
                     true
                 }
+                "jump_tool_item" => ctrl_int.handle_jump_tool_item(&cx_int, ui, payload.as_deref()),
                 "cancel_inline_edit" => ctrl_int.cancel_inline_edit(ui),
                 "toggle_turn_process" => {
                     if let Some(key) = payload.as_deref() {
@@ -1356,6 +1915,7 @@ pub fn mount_transcript_stream(cx: FeatureCtx) -> AnyElement {
                 TranscriptController::bump(ctrl_sw.projection_rev);
                 TranscriptController::bump(ctrl_sw.thread_meta_rev);
                 TranscriptController::bump(ctrl_sw.pagination_rev);
+                TranscriptController::bump(ctrl_sw.viewport_rev);
                 TranscriptController::bump(ctrl_sw.banner_rev);
                 TranscriptController::bump(ctrl_sw.running_footer_rev);
                 TranscriptController::bump(ctrl_sw.watchdog_rev);
@@ -1440,6 +2000,29 @@ fn active_origin_and_thread(active: &crate::store::ActiveThreadSignal) -> Option
             .as_ref()
             .map(|tid| (Origin::Local, tid.clone()))
     }
+}
+
+fn active_origin_and_thread_from_model_ref(model: &WorkbenchStore) -> Option<(Origin, String)> {
+    if let Some(r) = model.active_remote_thread.as_ref() {
+        Some((
+            Origin::Remote {
+                host: r.host_id.clone(),
+            },
+            r.summary.thread_id.clone(),
+        ))
+    } else if let Some(t) = model.viewing_archived_thread.as_ref() {
+        Some((Origin::Local, t.id.clone()))
+    } else {
+        model
+            .active_thread_id
+            .as_ref()
+            .map(|tid| (Origin::Local, tid.clone()))
+    }
+}
+
+fn active_origin_and_thread_from_model(ui: &UiStore) -> Option<(Origin, String)> {
+    let model = ui.model.borrow();
+    active_origin_and_thread_from_model_ref(&model)
 }
 
 fn render_active_transcript_view(
@@ -2005,8 +2588,11 @@ fn render_active_transcript_view(
         let ui_drag = Rc::clone(&cx.store);
         vlist = vlist
             .on_scroll(move |ev: &ScrollEvent| {
-                let was_detached = ctrl_sc.pagination.borrow().is_detached_from_bottom();
-                {
+                let (was_detached, was_at_bottom) = {
+                    let pag = ctrl_sc.pagination.borrow();
+                    (pag.is_detached_from_bottom(), pag.viewport.is_at_bottom)
+                };
+                let (now_detached, now_at_bottom) = {
                     let mut pag = ctrl_sc.pagination.borrow_mut();
                     let top_id = pag.viewport.visible_item_ids.first().cloned();
                     pag.update_scroll_metrics(
@@ -2015,9 +2601,13 @@ fn render_active_transcript_view(
                         ev.size.height.0,
                         top_id.as_deref(),
                     );
-                }
-                if ctrl_sc.pagination.borrow().is_detached_from_bottom() != was_detached {
+                    (pag.is_detached_from_bottom(), pag.viewport.is_at_bottom)
+                };
+                if now_detached != was_detached {
                     TranscriptController::bump(ctrl_sc.pagination_rev);
+                }
+                if now_at_bottom != was_at_bottom {
+                    TranscriptController::bump(ctrl_sc.viewport_rev);
                 }
             })
             .on_scroll_drag_start(move |_: &Point<Points>| {
@@ -2104,20 +2694,33 @@ fn render_active_transcript_view(
                     &ctrl_vis.expanded_tool_groups.borrow(),
                     &ctrl_vis.expanded_turn_processes.borrow(),
                 );
-            let mut pag = ctrl_vis.pagination.borrow_mut();
-            pag.viewport.visible_display_rows = report.viewable;
-            pag.viewport.visible_item_ids = visible_ids;
-            if pag.viewport.has_visible_items() {
-                let seq = ui_vis.metrics.borrow().last_applied;
-                if seq > 0 {
-                    let _ = sign_visible_transcript_latency(
-                        &ui_vis,
-                        &pag.viewport,
-                        seq,
-                        Instant::now(),
-                    );
-                    pag.last_signed_seq = seq;
+            let prev_top = ctrl_vis
+                .pagination
+                .borrow()
+                .viewport
+                .visible_item_ids
+                .first()
+                .cloned();
+            let next_top = visible_ids.first().cloned();
+            {
+                let mut pag = ctrl_vis.pagination.borrow_mut();
+                pag.viewport.visible_display_rows = report.viewable;
+                pag.viewport.visible_item_ids = visible_ids;
+                if pag.viewport.has_visible_items() {
+                    let seq = ui_vis.metrics.borrow().last_applied;
+                    if seq > 0 {
+                        let _ = sign_visible_transcript_latency(
+                            &ui_vis,
+                            &pag.viewport,
+                            seq,
+                            Instant::now(),
+                        );
+                        pag.last_signed_seq = seq;
+                    }
                 }
+            }
+            if prev_top != next_top {
+                TranscriptController::bump(ctrl_vis.viewport_rev);
             }
         });
     }
@@ -2353,6 +2956,7 @@ fn build_row_callbacks(
     let ctrl_focus = Rc::clone(ctrl);
     let ui_focus = Rc::clone(&cx.store);
     let ctrl_reg = Rc::clone(ctrl);
+    let ui_reg = Rc::clone(&cx.store);
     let ctrl_unreg = Rc::clone(ctrl);
 
     RowCallbacks {
@@ -2442,21 +3046,36 @@ fn build_row_callbacks(
                 .mounted_annotations
                 .borrow_mut()
                 .insert(rk.clone(), ann.clone());
-            // P1-6: if this newly mounted row matches an active, non-cancelled reveal request,
-            // trigger `reveal_precise` immediately upon mount so off-screen/virtualized targets
-            // complete reveal without stalling.
-            let pending_req_id = ctrl_reg
+            // P1-6 / P2-02: if this newly mounted row matches an active, non-cancelled reveal
+            // request, trigger `reveal_precise` with the exact highlight range (or `0..0` for
+            // row-level jumps) without clobbering annotation highlights on unready SourceMap.
+            let pending = ctrl_reg
                 .active_reveal
                 .borrow()
                 .as_ref()
                 .filter(|r| !r.is_cancelled() && r.row_key == rk)
-                .map(|r| r.request_id);
-            if let Some(req_id) = pending_req_id {
+                .cloned();
+            if let Some(handle) = pending {
+                let is_synthetic_jump = handle.annotation_id.starts_with("prompt-anchor:")
+                    || handle.annotation_id.starts_with("tool-jump:")
+                    || handle.annotation_id.starts_with("focus-locate:");
+                let range_opt = if is_synthetic_jump {
+                    Some(TextViewRange::new(0, 0))
+                } else {
+                    resolve_precise_reveal_range_for_row(
+                        &ui_reg,
+                        &rk,
+                        ctrl_reg.lookup_source_map(&ui_reg, &rk).as_deref(),
+                        &handle.annotation_id,
+                    )
+                };
                 ctrl_reg
                     .reveal_mount_trigger_count
                     .set(ctrl_reg.reveal_mount_trigger_count.get().saturating_add(1));
-                if try_os().is_some() {
-                    ann.reveal_precise(nsh_base::TextViewRange::new(0, 0), req_id);
+                if let Some(range) = range_opt
+                    && try_os().is_some()
+                {
+                    ann.reveal_precise(range, handle.request_id);
                 }
             }
         }),
