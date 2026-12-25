@@ -19,15 +19,15 @@ use workbench_core::watch::{WatchdogAlertEntry, WatchdogEntryPhase};
 
 use crate::contracts::ports::{ACTION_DOMAIN_AUXILIARY, ACTION_ENQUEUE_BTW_SELECTION};
 use crate::contracts::{
-    DraftMutation, FeatureCtx, LightboxOpenRequest, PageConsumer, RevealAnnotationRequest,
-    UiIntent, UnfocusedSelectionAction,
+    DraftMutation, FeatureCtx, LightboxOpenRequest, RevealAnnotationRequest, UiIntent,
+    UnfocusedSelectionAction,
 };
 use crate::features::message_extras::annotations::{
     build_btw_selection_payload_for_row, resolve_precise_reveal_range_for_row,
     resolve_selection_payload_to_raw_spans,
 };
 use crate::shell::shortcuts::ShellFocusRegion;
-use crate::store::{DirtyFlags, Origin, RowKey, UiStore};
+use crate::store::{DirtyFlags, Origin, PageDirection, RowKey, UiStore};
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
 
 use super::coords::{
@@ -38,8 +38,9 @@ use super::empty_state::render_empty_state;
 use super::pagination::{
     PaginationState, begin_reveal_request, cancel_and_release_reveal,
     dispatch_load_newer_for_active_thread, dispatch_load_older_for_active_thread,
-    maybe_reload_needed_active_page, should_auto_load_earlier_on_scroll,
-    should_auto_load_newer_on_scroll, sign_visible_transcript_latency,
+    is_accepted_local_transcript_page, maybe_reload_needed_active_page,
+    should_auto_load_earlier_on_scroll, should_auto_load_newer_on_scroll,
+    sign_visible_transcript_latency,
 };
 use super::row::{
     DisplayListPatch, InlineEditSession, RowCallbacks, RowHostMeta, TranscriptDisplayProjection,
@@ -95,6 +96,19 @@ fn unregister_controller(key: usize) {
     });
 }
 
+const MAX_FOCUS_LOCATE_PAGE_STEPS: u16 = 32;
+
+/// Pending cross-page keyword search triggered by `composer|transcript / focus_locate` when the
+/// needle is absent from resident pages & draft while earlier transcript history exists (`P2-3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFocusLocate {
+    pub origin: Origin,
+    pub thread_id: String,
+    pub needle: String,
+    pub pages_loaded: u16,
+    pub last_cursor: Option<i64>,
+}
+
 /// Centralized per-`UiStore` controller owned by WO-207 (`features/transcript`).
 ///
 /// Strictly isolates transcript-local signals (`projection_rev`, `watchdog_rev`, `banner_rev`,
@@ -107,6 +121,7 @@ pub struct TranscriptController {
     pub pagination: RefCell<PaginationState>,
     pub outer_selection: RefCell<OuterTranscriptSelection>,
     pub active_reveal: Rc<RefCell<Option<RevealHandle>>>,
+    pub pending_focus_locate: RefCell<Option<PendingFocusLocate>>,
     pub reveal_cancelled: Signal<bool>,
     pub last_seen_reveal_req_id: Cell<u64>,
     pub reveal_mount_trigger_count: Cell<u64>,
@@ -149,6 +164,7 @@ impl TranscriptController {
             pagination: RefCell::new(PaginationState::default()),
             outer_selection: RefCell::new(OuterTranscriptSelection::default()),
             active_reveal: Rc::new(RefCell::new(None)),
+            pending_focus_locate: RefCell::new(None),
             reveal_cancelled: signal(false),
             last_seen_reveal_req_id: Cell::new(0),
             reveal_mount_trigger_count: Cell::new(0),
@@ -376,6 +392,41 @@ impl TranscriptController {
         }
     }
 
+    /// Parses a live NSH [`TextSelectionEvent`] (whose `anchor.key` / `focus.key` may be a
+    /// 0-based virtual-list numeric row index such as `"0"`, `"1"` from
+    /// `Core::name_selection_ends`, a structural key `"S:..."`, or a raw item key) into a
+    /// normalized [`OuterTranscriptSelection`] (`P1-1`).
+    pub fn parse_selection_event(
+        &self,
+        ui: &UiStore,
+        origin: &Origin,
+        thread_id: &str,
+        ev: &TextSelectionEvent,
+    ) -> OuterTranscriptSelection {
+        let items = snapshot_thread_items(ui, origin, thread_id);
+        let cached = self.last_projection.borrow().clone();
+        let proj = if cached.rows.is_empty() && !items.is_empty() {
+            build_transcript_display_projection(&items)
+        } else {
+            cached
+        };
+        OuterTranscriptSelection::from_selection_event(ev, |ep_key| {
+            resolve_selection_endpoint_row(&proj, &items, origin, thread_id, ep_key)
+        })
+    }
+
+    /// Parses and commits a live NSH [`TextSelectionEvent`] onto `self.outer_selection` (`P1-1`).
+    pub fn apply_selection_event(
+        &self,
+        ui: &UiStore,
+        origin: &Origin,
+        thread_id: &str,
+        ev: &TextSelectionEvent,
+    ) {
+        let parsed = self.parse_selection_event(ui, origin, thread_id, ev);
+        self.update_outer_selection(ui, parsed);
+    }
+
     pub fn update_outer_selection(&self, ui: &UiStore, next: OuterTranscriptSelection) {
         let has_sel = !next.is_empty();
         *self.outer_selection.borrow_mut() = next;
@@ -465,21 +516,17 @@ impl TranscriptController {
                 return None;
             }
             let (origin, thread_id) = active_origin_and_thread_from_model(ui)?;
-            let proj = self.last_projection.borrow().clone();
             let items = snapshot_thread_items(ui, &origin, &thread_id);
-            let resolve_ep = |ep_key: &str| -> Option<(RowKey, usize)> {
-                let display_idx = ep_key
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&i| i < proj.rows.len())
-                    .or_else(|| proj.structural_keys.iter().position(|k| k == ep_key))
-                    .or_else(|| proj.row_keys.iter().position(|k| k == ep_key))?;
-                let raw_idx = proj.rows.get(display_idx)?.first_transcript_index();
-                let item_id = items.get(raw_idx)?.id();
-                Some((make_row_key(&origin, &thread_id, item_id), display_idx))
+            let cached = self.last_projection.borrow().clone();
+            let proj = if cached.rows.is_empty() && !items.is_empty() {
+                build_transcript_display_projection(&items)
+            } else {
+                cached
             };
-            let (rk_a, disp_a) = resolve_ep(&anchor.key)?;
-            let (rk_b, disp_b) = resolve_ep(&focus.key)?;
+            let (rk_a, disp_a) =
+                resolve_selection_endpoint_row(&proj, &items, &origin, &thread_id, &anchor.key)?;
+            let (rk_b, disp_b) =
+                resolve_selection_endpoint_row(&proj, &items, &origin, &thread_id, &focus.key)?;
             let ((first_disp, first_off), (last_disp, last_off)) = if disp_a <= disp_b {
                 ((disp_a, anchor.offset), (disp_b, focus.offset))
             } else {
@@ -533,29 +580,8 @@ impl TranscriptController {
             });
         }
 
-        // 3. Single-row selection with explicit `start_utf16` and no anchor/focus endpoints.
-        if let (Some(rk), Some(start_utf16)) = (sel.row_key.clone(), sel.start_utf16) {
-            let len_u16 = u32::try_from(selected_text.encode_utf16().count()).ok()?;
-            let end_utf16 = start_utf16.checked_add(len_u16)?;
-            if end_utf16 > start_utf16 {
-                let content_version = content_version_for(&rk);
-                let span = SelectionPlainSpan {
-                    row_key: rk.clone(),
-                    content_version,
-                    start_utf16,
-                    end_utf16,
-                };
-                return Some(StructuredAnnotationSelectionPayload {
-                    row_key: rk,
-                    content_version,
-                    start_utf16,
-                    end_utf16,
-                    selected_text,
-                    spans: vec![span],
-                });
-            }
-        }
-
+        // P2-4: NEVER fall back to global `sel.start_utf16` or `selected_text.len()` endpoint
+        // guessing when explicit `anchor` & `focus` endpoints are missing or incomplete.
         None
     }
 
@@ -643,23 +669,12 @@ impl TranscriptController {
                 true
             }
             UnfocusedSelectionAction::SendToBtw => {
-                // P1-04: unify on `ACTION_DOMAIN_AUXILIARY / ACTION_ENQUEUE_BTW_SELECTION` with
-                // full `BtwSelectionPayload` and ZERO redundant `OpenRightRoute`. Never guess
-                // or fall back to the last message when no real row selection exists.
-                let (row_key, start_utf16, end_utf16, excerpt) = if let Some(structured) =
-                    self.build_structured_selection_payload(&cx.store, &sel)
-                {
-                    (
-                        structured.row_key,
-                        structured.start_utf16 as usize,
-                        structured.end_utf16 as usize,
-                        structured.selected_text,
-                    )
-                } else if let Some(rk) = sel.row_key.clone() {
-                    let start = sel.start_utf16.unwrap_or(0) as usize;
-                    let end = start.saturating_add(selected_text.encode_utf16().count());
-                    (rk, start, end, selected_text)
-                } else {
+                // P1-04 / P2-4: unify on `ACTION_DOMAIN_AUXILIARY / ACTION_ENQUEUE_BTW_SELECTION`
+                // with full `BtwSelectionPayload` and ZERO redundant `OpenRightRoute`. Strictly
+                // require structured `anchor`/`focus` endpoints—never guess `unwrap_or(0)` or
+                // fall back to the last message when real endpoints are missing.
+                let Some(structured) = self.build_structured_selection_payload(&cx.store, &sel)
+                else {
                     Self::show_transcript_toast(
                         &cx.store,
                         ToastTone::Warning,
@@ -667,6 +682,12 @@ impl TranscriptController {
                     );
                     return false;
                 };
+                let (row_key, start_utf16, end_utf16, excerpt) = (
+                    structured.row_key,
+                    structured.start_utf16 as usize,
+                    structured.end_utf16 as usize,
+                    structured.selected_text,
+                );
                 let Some(btw_payload) = build_btw_selection_payload_for_row(
                     &cx.store,
                     &row_key,
@@ -780,7 +801,7 @@ impl TranscriptController {
         true
     }
 
-    /// Handles `composer / focus_locate` & `transcript / focus_locate` (`P1-12`).
+    /// Handles `composer / focus_locate` & `transcript / focus_locate` (`P1-12`, `P2-3`).
     pub fn handle_focus_locate(
         &self,
         cx: &FeatureCtx,
@@ -792,49 +813,30 @@ impl TranscriptController {
             return true;
         };
 
-        let (found_in_transcript, found_in_draft) = {
+        let (found_in_transcript, found_in_draft, older_history_target) = {
             let model = ui.model.borrow();
             let active_pair = active_origin_and_thread_from_model_ref(&model);
             let needle_lower = needle.to_ascii_lowercase();
-            let transcript_hit = active_pair.and_then(|(origin, tid)| {
-                let thread = lookup_thread_ref(&model, &origin, &tid)?;
-                let item_id = thread.transcript.iter().rev().find_map(|item| match item {
-                    TranscriptItem::UserMessage {
-                        id,
-                        content,
-                        references,
-                        ..
-                    } => {
-                        let matched = content.contains(needle)
-                            || content.to_ascii_lowercase().contains(&needle_lower)
-                            || references
-                                .iter()
-                                .any(|r| r.uri.contains(needle) || r.title.contains(needle));
-                        matched.then(|| id.clone())
-                    }
-                    TranscriptItem::AssistantMessage { id, content, .. } => {
-                        let matched = content.contains(needle)
-                            || content.to_ascii_lowercase().contains(&needle_lower);
-                        matched.then(|| id.clone())
-                    }
-                    TranscriptItem::ToolCall(rec) => {
-                        let matched = rec.id == needle
-                            || rec.tool_name.contains(needle)
-                            || rec.collapsed_summary().contains(needle);
-                        matched.then(|| rec.id.clone())
-                    }
-                    _ => None,
-                })?;
-                Some((origin, tid, item_id))
-            });
+            let mut transcript_hit = None;
+            let mut older_target = None;
+            if let Some((origin, tid)) = active_pair
+                && let Some(thread) = lookup_thread_ref(&model, &origin, &tid)
+            {
+                if let Some(item_id) = find_focus_locate_item_id(&thread.transcript, needle) {
+                    transcript_hit = Some((origin, tid, item_id));
+                } else if thread.has_more_history() {
+                    older_target = Some((origin, tid, thread.earliest_loaded_seq));
+                }
+            }
             let owner = model.active_composer_draft_key();
             let draft_text = model.draft_for(owner.as_deref());
             let draft_hit = draft_text.contains(needle)
                 || draft_text.to_ascii_lowercase().contains(&needle_lower);
-            (transcript_hit, draft_hit)
+            (transcript_hit, draft_hit, older_target)
         };
 
         if let Some((origin, tid, item_id)) = found_in_transcript {
+            *self.pending_focus_locate.borrow_mut() = None;
             let host_id = match origin {
                 Origin::Local => None,
                 Origin::Remote { host } => Some(host),
@@ -853,6 +855,7 @@ impl TranscriptController {
         }
 
         if found_in_draft {
+            *self.pending_focus_locate.borrow_mut() = None;
             let _ = cx
                 .ports
                 .focus_consumers
@@ -865,12 +868,132 @@ impl TranscriptController {
             return true;
         }
 
+        if let Some((origin, tid, last_cursor)) = older_history_target {
+            *self.pending_focus_locate.borrow_mut() = Some(PendingFocusLocate {
+                origin,
+                thread_id: tid,
+                needle: needle.to_owned(),
+                pages_loaded: 1,
+                last_cursor,
+            });
+            let mut pag = self.pagination.borrow_mut();
+            let dispatched = dispatch_load_older_for_active_thread(cx, &mut pag).is_some();
+            if dispatched {
+                Self::bump(self.pagination_rev);
+            }
+            Self::show_transcript_toast(
+                ui,
+                ToastTone::Info,
+                format!("已加载内容中未找到 “{needle}”，正在加载更早历史并继续定位…"),
+            );
+            return true;
+        }
+
+        *self.pending_focus_locate.borrow_mut() = None;
+        let has_active_thread = active_origin_and_thread_from_model(ui).is_some();
         Self::show_transcript_toast(
             ui,
             ToastTone::Warning,
-            format!("未在当前会话或草稿中找到 “{needle}”"),
+            if has_active_thread {
+                format!("已加载全部历史消息，仍未在当前会话或草稿中找到 “{needle}”")
+            } else {
+                format!("未在当前会话或草稿中找到 “{needle}”")
+            },
         );
         true
+    }
+
+    /// Re-evaluates a pending `focus_locate` history search after new pages arrive (`P2-3`).
+    pub fn resume_pending_focus_locate_if_matching(
+        &self,
+        cx: &FeatureCtx,
+        is_older_page_reply: bool,
+    ) -> bool {
+        let Some(pending) = self.pending_focus_locate.borrow().clone() else {
+            return false;
+        };
+        let active_pair = active_origin_and_thread_from_model(&cx.store);
+        if active_pair != Some((pending.origin.clone(), pending.thread_id.clone())) {
+            return false;
+        }
+
+        let (matched_item, has_older, earliest_seq) = {
+            let model = cx.store.model.borrow();
+            match lookup_thread_ref(&model, &pending.origin, &pending.thread_id) {
+                Some(t) => (
+                    find_focus_locate_item_id(&t.transcript, &pending.needle),
+                    t.has_more_history(),
+                    t.earliest_loaded_seq,
+                ),
+                None => (None, false, None),
+            }
+        };
+
+        if let Some(item_id) = matched_item {
+            *self.pending_focus_locate.borrow_mut() = None;
+            let host_id = match pending.origin {
+                Origin::Local => None,
+                Origin::Remote { host } => Some(host),
+            };
+            let req = RevealAnnotationRequest {
+                request_id: cx.store.next_reveal_request_id(),
+                host_id,
+                thread_id: pending.thread_id,
+                item_id: item_id.clone(),
+                annotation_id: format!("focus-locate:{item_id}"),
+            };
+            cx.store
+                .signals
+                .pending_reveal_annotation
+                .set(Some(req.clone()));
+            let _ = self.start_reveal_request_once(cx, &req);
+            Self::show_transcript_toast(
+                &cx.store,
+                ToastTone::Info,
+                format!("已在对话流中定位：{}", pending.needle),
+            );
+            return true;
+        }
+
+        if !is_older_page_reply {
+            return false;
+        }
+
+        if !has_older {
+            *self.pending_focus_locate.borrow_mut() = None;
+            Self::show_transcript_toast(
+                &cx.store,
+                ToastTone::Warning,
+                format!(
+                    "已加载全部历史消息，仍未在当前会话或草稿中找到 “{}”",
+                    pending.needle
+                ),
+            );
+            return false;
+        }
+
+        let cursor_advanced =
+            earliest_seq.is_some_and(|cur| pending.last_cursor.is_none_or(|prev| cur < prev));
+        if pending.pages_loaded >= MAX_FOCUS_LOCATE_PAGE_STEPS || !cursor_advanced {
+            *self.pending_focus_locate.borrow_mut() = None;
+            Self::show_transcript_toast(
+                &cx.store,
+                ToastTone::Warning,
+                format!("历史补页已停止，未在当前会话中找到 “{}”", pending.needle),
+            );
+            return false;
+        }
+
+        if let Some(ref mut slot) = *self.pending_focus_locate.borrow_mut() {
+            slot.pages_loaded = slot.pages_loaded.saturating_add(1);
+            slot.last_cursor = earliest_seq;
+        }
+        let mut pag = self.pagination.borrow_mut();
+        if dispatch_load_older_for_active_thread(cx, &mut pag).is_some() {
+            Self::bump(self.pagination_rev);
+            return true;
+        }
+        false
     }
 
     /// Single idempotent reveal start entry shared by the intent handler and reactive Effect 2
@@ -966,7 +1089,21 @@ impl TranscriptController {
                 Self::bump(self.pagination_rev);
                 return true;
             }
+            return false;
         }
+
+        // P2-3: history is completely exhausted and target is still missing -> release stale
+        // `pending_reveal_annotation` / `active_reveal` protection and show a clear terminal toast.
+        let ann_id = handle.annotation_id;
+        self.cancel_active_reveal(&cx.store);
+        let msg = if ann_id.starts_with("tool-jump:") {
+            "已加载全部历史消息，仍未找到对应的工具卡片"
+        } else if ann_id.starts_with("focus-locate:") {
+            "已加载全部历史消息，仍未找到目标定位条目"
+        } else {
+            "已加载全部历史消息，仍未找到对应的目标消息"
+        };
+        Self::show_transcript_toast(&cx.store, ToastTone::Warning, msg);
         false
     }
 
@@ -1160,31 +1297,14 @@ impl TranscriptController {
     pub fn handle_core_event(&self, cx: &FeatureCtx, ui: &UiStore, event: &CoreEvent) {
         match event {
             CoreEvent::OlderTranscriptPageLoaded(page) => {
-                // P2-03: strictly ignore pages belonging to `PageConsumer::LibraryInspector`,
-                // pages arriving while a `PageConsumer::Transcript` older request is still
-                // active/queued in `PageCoordinatorState`, or pages targeting an inactive session.
-                let is_inspector_page = ui
-                    .transient
-                    .borrow()
-                    .library_inspector_page
-                    .as_ref()
-                    .is_some_and(|p| p == page);
-                if is_inspector_page {
+                // P2-2: strictly verify that this page actually belonged to the main Transcript
+                // pipeline (never LibraryInspector, read-isolated, or unconsumed in-flight slot),
+                // without swallowing completed pages when a queued next Transcript request was
+                // promoted into `older_pending_dispatch`.
+                if !is_accepted_local_transcript_page(ui, page, PageDirection::Older) {
                     return;
                 }
                 let tid = page.thread_id.clone();
-                let transcript_older_still_waiting = {
-                    let coord = ui.page_coordinator.borrow();
-                    let matches = |req: &crate::store::ActivePageRequest| {
-                        req.consumer == PageConsumer::Transcript && req.thread_id == tid
-                    };
-                    coord.older_in_flight.as_ref().is_some_and(matches)
-                        || coord.older_pending_dispatch.as_ref().is_some_and(matches)
-                        || coord.queued_older_transcript.as_ref().is_some_and(matches)
-                };
-                if transcript_older_still_waiting {
-                    return;
-                }
                 let is_active_local = {
                     let model = ui.model.borrow();
                     model.active_remote_thread.is_none()
@@ -1242,31 +1362,14 @@ impl TranscriptController {
                 Self::bump(self.thread_meta_rev);
 
                 let _ = self.resume_pending_reveal_if_matching(cx);
+                let _ = self.resume_pending_focus_locate_if_matching(cx, true);
             }
             CoreEvent::NewerTranscriptPageLoaded(page) => {
-                // P2-03: apply identical consumer & active-session ownership guards for newer pages.
-                let is_inspector_page = ui
-                    .transient
-                    .borrow()
-                    .library_inspector_page
-                    .as_ref()
-                    .is_some_and(|p| p == page);
-                if is_inspector_page {
+                // P2-2: apply identical precise ownership guard for newer pages.
+                if !is_accepted_local_transcript_page(ui, page, PageDirection::Newer) {
                     return;
                 }
                 let tid = page.thread_id.clone();
-                let transcript_newer_still_waiting = {
-                    let coord = ui.page_coordinator.borrow();
-                    let matches = |req: &crate::store::ActivePageRequest| {
-                        req.consumer == PageConsumer::Transcript && req.thread_id == tid
-                    };
-                    coord.newer_in_flight.as_ref().is_some_and(matches)
-                        || coord.newer_pending_dispatch.as_ref().is_some_and(matches)
-                        || coord.queued_newer_transcript.as_ref().is_some_and(matches)
-                };
-                if transcript_newer_still_waiting {
-                    return;
-                }
                 let is_active_local = {
                     let model = ui.model.borrow();
                     model.active_remote_thread.is_none()
@@ -1383,8 +1486,23 @@ impl TranscriptController {
                 Self::bump(self.thread_meta_rev);
 
                 let _ = self.resume_pending_reveal_if_matching(cx);
+                let _ = self.resume_pending_focus_locate_if_matching(
+                    cx,
+                    matches!(reason, RemoteResyncReason::OlderHistoryPage { .. }),
+                );
             }
             CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+                let closing_origin = Origin::Remote {
+                    host: host_id.clone(),
+                };
+                if self
+                    .pending_focus_locate
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.origin == closing_origin && p.thread_id == *thread_id)
+                {
+                    *self.pending_focus_locate.borrow_mut() = None;
+                }
                 let draft_key = WorkbenchStore::remote_draft_key(host_id, thread_id);
                 let matches_key = |k: &str| k == draft_key || k == thread_id;
                 {
@@ -1436,6 +1554,7 @@ impl TranscriptController {
                 Self::bump(self.thread_meta_rev);
 
                 let _ = self.resume_pending_reveal_if_matching(cx);
+                let _ = self.resume_pending_focus_locate_if_matching(cx, false);
             }
             CoreEvent::ThreadCreated { .. } => {
                 // WO-209c / R2-P1-03: cancel inline edit ONLY if committed authoritative
@@ -1458,6 +1577,7 @@ impl TranscriptController {
                 Self::bump(self.thread_meta_rev);
 
                 let _ = self.resume_pending_reveal_if_matching(cx);
+                let _ = self.resume_pending_focus_locate_if_matching(cx, false);
             }
             CoreEvent::ThreadTailPageLoaded { .. } => {
                 Self::bump(self.projection_rev);
@@ -1467,6 +1587,7 @@ impl TranscriptController {
                 Self::bump(self.thread_meta_rev);
 
                 let _ = self.resume_pending_reveal_if_matching(cx);
+                let _ = self.resume_pending_focus_locate_if_matching(cx, false);
             }
             CoreEvent::TranscriptItemAppended { thread_id, item }
             | CoreEvent::TranscriptItemUpserted { thread_id, item } => {
@@ -1705,9 +1826,130 @@ impl TranscriptController {
                 Self::bump(self.running_footer_rev);
                 Self::bump(self.pagination_rev);
             }
+            CoreEvent::Error { operation, message } => {
+                let (base_op, target_arg) = parse_error_operation_and_target(operation);
+                let is_local_older = matches!(
+                    base_op,
+                    "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq"
+                );
+                let is_local_newer = base_op == "LoadNewerTranscriptPage";
+                let is_remote_page = base_op == "LoadRemoteTranscriptPage";
+                if is_local_older || is_local_newer || is_remote_page {
+                    let mut cleared_pag = false;
+                    {
+                        let mut pag = self.pagination.borrow_mut();
+                        if is_local_older || is_remote_page {
+                            if pag.pending_older.is_some() {
+                                pag.pending_older = None;
+                                cleared_pag = true;
+                            }
+                            if pag.pending_until_seq.is_some() {
+                                pag.pending_until_seq = None;
+                                cleared_pag = true;
+                            }
+                        }
+                        if (is_local_newer || is_remote_page)
+                            && pag.pending_newer_thread_key.is_some()
+                        {
+                            pag.pending_newer_thread_key = None;
+                            cleared_pag = true;
+                        }
+                    }
+                    let focus_matches =
+                        self.pending_focus_locate
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|p| {
+                                if is_local_older {
+                                    p.origin == Origin::Local
+                                        && target_arg
+                                            .is_none_or(|a| a.is_empty() || a == p.thread_id)
+                                } else if is_remote_page {
+                                    matches!(p.origin, Origin::Remote { .. })
+                                } else {
+                                    false
+                                }
+                            });
+                    if focus_matches
+                        && let Some(failed_focus) = self.pending_focus_locate.borrow_mut().take()
+                    {
+                        Self::show_transcript_toast(
+                            ui,
+                            ToastTone::Warning,
+                            format!(
+                                "加载更早历史失败（{}），无法继续定位 “{}”",
+                                message.trim(),
+                                failed_focus.needle
+                            ),
+                        );
+                    }
+                    if cleared_pag {
+                        Self::bump(self.pagination_rev);
+                    }
+                }
+            }
             _ => {}
         }
     }
+}
+
+fn resolve_selection_endpoint_row(
+    proj: &TranscriptDisplayProjection,
+    items: &[TranscriptItem],
+    origin: &Origin,
+    thread_id: &str,
+    ep_key: &str,
+) -> Option<(RowKey, usize)> {
+    let display_idx = ep_key
+        .parse::<usize>()
+        .ok()
+        .filter(|&i| i < proj.rows.len())
+        .or_else(|| proj.structural_keys.iter().position(|k| k == ep_key))
+        .or_else(|| proj.row_keys.iter().position(|k| k == ep_key))?;
+    let raw_idx = proj.rows.get(display_idx)?.first_transcript_index();
+    let item_id = items.get(raw_idx)?.id();
+    Some((make_row_key(origin, thread_id, item_id), display_idx))
+}
+
+fn find_focus_locate_item_id(transcript: &[TranscriptItem], needle: &str) -> Option<String> {
+    let needle_lower = needle.to_ascii_lowercase();
+    transcript.iter().rev().find_map(|item| match item {
+        TranscriptItem::UserMessage {
+            id,
+            content,
+            references,
+            ..
+        } => {
+            let matched = content.contains(needle)
+                || content.to_ascii_lowercase().contains(&needle_lower)
+                || references
+                    .iter()
+                    .any(|r| r.uri.contains(needle) || r.title.contains(needle));
+            matched.then(|| id.clone())
+        }
+        TranscriptItem::AssistantMessage { id, content, .. } => {
+            let matched =
+                content.contains(needle) || content.to_ascii_lowercase().contains(&needle_lower);
+            matched.then(|| id.clone())
+        }
+        TranscriptItem::ToolCall(rec) => {
+            let matched = rec.id == needle
+                || rec.tool_name.contains(needle)
+                || rec.collapsed_summary().contains(needle);
+            matched.then(|| rec.id.clone())
+        }
+        _ => None,
+    })
+}
+
+fn parse_error_operation_and_target(operation: &str) -> (&str, Option<&str>) {
+    let trimmed = operation.trim();
+    if let Some((prefix, rest)) = trimmed.split_once('(')
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return (prefix.trim(), Some(inner.trim()));
+    }
+    (trimmed, None)
 }
 
 /// Aligns detached-scroll accounting with GPUI (`crates/app/src/layout/events.rs:1117-1132`):
@@ -1897,6 +2139,7 @@ pub fn mount_transcript_stream(cx: FeatureCtx) -> AnyElement {
                 if !switching_to_reveal_target {
                     ctrl_sw.cancel_active_reveal(&ui_sw);
                 }
+                *ctrl_sw.pending_focus_locate.borrow_mut() = None;
                 // Clear recovered watchdog divider on thread switch (`P1-4`).
                 *ctrl_sw.watchdog_recovered_notice.borrow_mut() = None;
                 if let Some(prev_timer) = ctrl_sw.watchdog_notice_timer.borrow_mut().take() {
@@ -2564,20 +2807,7 @@ fn render_active_transcript_view(
         let origin_sel = origin.clone();
         let tid_sel = thread_id.clone();
         vlist = vlist.on_text_selection_change(move |ev: &TextSelectionEvent| {
-            let proj = ctrl_sel.last_projection.borrow().clone();
-            let items = snapshot_thread_items(&ui_sel, &origin_sel, &tid_sel);
-            let parsed = OuterTranscriptSelection::from_selection_event(ev, |ep_key| {
-                let display_idx = ep_key
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&i| i < proj.rows.len())
-                    .or_else(|| proj.structural_keys.iter().position(|k| k == ep_key))
-                    .or_else(|| proj.row_keys.iter().position(|k| k == ep_key))?;
-                let raw_idx = proj.rows.get(display_idx)?.first_transcript_index();
-                let item_id = items.get(raw_idx)?.id();
-                Some((make_row_key(&origin_sel, &tid_sel, item_id), display_idx))
-            });
-            ctrl_sel.update_outer_selection(&ui_sel, parsed);
+            ctrl_sel.apply_selection_event(&ui_sel, &origin_sel, &tid_sel, ev);
         });
     }
 

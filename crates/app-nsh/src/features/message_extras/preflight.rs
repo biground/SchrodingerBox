@@ -68,12 +68,13 @@ impl PreflightBudgetKey {
     }
 }
 
-/// Terminal stop reason latched when a `NeedPage` continuation hits a hard bound (`P2-01`).
+/// Terminal stop reason latched when a `NeedPage` continuation hits a hard bound (`P2-01`, `P1-2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreflightPaginationTerminal {
     BudgetExhausted { pages_loaded: u16 },
     CursorStalled { cursor: Option<i64> },
     NoMoreHistory,
+    PageLoadFailed { message: String },
 }
 
 impl PreflightPaginationTerminal {
@@ -88,8 +89,30 @@ impl PreflightPaginationTerminal {
             Self::NoMoreHistory => {
                 format!("已加载全部历史消息，仍未找到批注目标消息（{missing_item_id}），已阻止发送")
             }
+            Self::PageLoadFailed { message } => {
+                let detail = message.trim();
+                if detail.is_empty() {
+                    format!("批注目标消息（{missing_item_id}）历史补页失败，已阻止发送，请重试")
+                } else {
+                    format!(
+                        "批注目标消息（{missing_item_id}）历史补页失败（{detail}），已阻止发送，请重试"
+                    )
+                }
+            }
         }
     }
+}
+
+/// Classifies the `CoreEvent` driving [`notify_preflight_page_loaded`] (`P2-1`).
+///
+/// Only [`Self::OlderPageReply`] may advance pagination budgets or latch `CursorStalled`;
+/// [`Self::PassiveRefresh`] performs strictly read-only residency checks so unrelated tail/newer/
+/// resync events NEVER falsely lock a draft into `Blocked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightPageEventKind {
+    OlderPageReply,
+    PassiveRefresh,
+    ThreadClosed,
 }
 
 /// Cumulative per-submission pagination budget & terminal latch persisted across revalidations (`P2-01`).
@@ -404,18 +427,25 @@ pub fn review_message_annotations(
             }
             budget.pages_loaded = budget.pages_loaded.saturating_add(1);
             budget.last_requested_cursor = Some(before_seq);
-            ctrl.record_preflight_budget(budget_key, budget.clone());
+            ctrl.record_preflight_budget(budget_key.clone(), budget.clone());
         }
 
-        // Strict `(host_id, thread_id, cursor)` deduplication across BOTH `PageCoordinatorState`
-        // AND active `pending_preflights` BEFORE recording our entry (`P2-01`).
-        let already_in_flight = is_older_page_already_active_for(
-            ui,
-            ctrl,
-            request.host_id.as_deref(),
-            target_thread_id,
-            before_seq,
-        );
+        // Strict `(host_id, thread_id, cursor)` deduplication backed ONLY by live
+        // `PageCoordinatorState` in-flight work (`P1-2`, `P2-01`): if no coordinator request is
+        // active for `(host_id, thread_id, before_seq)`, prune stale pending entries from other
+        // requests so a new request ALWAYS dispatches a fresh page load instead of stalling.
+        let already_in_flight = if already_pending_for_request {
+            true
+        } else {
+            is_older_page_already_active_for(
+                ui,
+                ctrl,
+                request.host_id.as_deref(),
+                target_thread_id,
+                before_seq,
+                Some(&budget_key),
+            )
+        };
 
         let pending = PendingMessagePreflight {
             request_id: request.request_id,
@@ -431,7 +461,7 @@ pub fn review_message_annotations(
         ctrl.record_pending_preflight(pending);
 
         // P2-01: `210` is the single initiator for message-annotation `NeedPage` pagination;
-        // dispatch through `UiIntent::DispatchCore` strictly once per distinct `(thread, cursor)`.
+        // dispatch through `UiIntent::DispatchCore` strictly once per distinct active request.
         if !already_in_flight {
             dispatch_preflight_older_page(
                 ui,
@@ -590,6 +620,7 @@ fn is_older_page_already_active_for(
     host_id: Option<&str>,
     thread_id: &str,
     before_seq: i64,
+    keep_request: Option<&PreflightBudgetKey>,
 ) -> bool {
     let coord_active = {
         let coord = ui.page_coordinator.borrow();
@@ -606,11 +637,114 @@ fn is_older_page_already_active_for(
     if coord_active {
         return true;
     }
-    ctrl.pending_preflights.borrow().iter().any(|p| {
-        p.host_id.as_deref() == host_id
+    // P1-2: no live in-flight request exists in `PageCoordinatorState` for this `(thread, cursor)`,
+    // so any leftover pending preflight entries targeting it are stale/abandoned -> prune them and
+    // allow the new request to genuinely dispatch a fresh older-page load!
+    ctrl.pending_preflights.borrow_mut().retain(|p| {
+        let is_same_cursor = p.host_id.as_deref() == host_id
             && p.thread_id == thread_id
-            && p.last_requested_cursor == Some(before_seq)
-    })
+            && p.last_requested_cursor == Some(before_seq);
+        if !is_same_cursor {
+            return true;
+        }
+        keep_request.is_some_and(|k| {
+            p.request_id == k.request_id
+                && p.draft_key == k.draft_key
+                && p.draft_version == k.draft_version
+        })
+    });
+    false
+}
+
+fn parse_error_operation_and_target(operation: &str) -> (&str, Option<&str>) {
+    let trimmed = operation.trim();
+    if let Some((prefix, rest)) = trimmed.split_once('(')
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return (prefix.trim(), Some(inner.trim()));
+    }
+    (trimmed, None)
+}
+
+/// Cleans up affected `pending_preflights` entries when a transcript pagination command fails
+/// with `CoreEvent::Error { operation, message }`, latching [`PreflightPaginationTerminal::PageLoadFailed`]
+/// for the failed submission and emitting [`PreflightRevalidateNotice`] so `208` exits
+/// `AwaitingPage` cleanly while subsequent retry requests are completely unblocked (`P1-2`).
+pub fn notify_preflight_page_error(
+    ui: &UiStore,
+    ctrl: &MessageExtrasController,
+    operation: &str,
+    message: &str,
+) -> usize {
+    let (base_op, target_arg) = parse_error_operation_and_target(operation);
+    let is_local_older = matches!(
+        base_op,
+        "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq"
+    );
+    let is_remote_page = base_op == "LoadRemoteTranscriptPage";
+    if !is_local_older && !is_remote_page {
+        return 0;
+    }
+
+    let drained: Vec<PendingMessagePreflight> = {
+        let mut pending = ctrl.pending_preflights.borrow_mut();
+        let mut failed = Vec::new();
+        let mut remaining = Vec::with_capacity(pending.len());
+
+        for item in pending.drain(..) {
+            let matches = if is_local_older {
+                item.host_id.is_none()
+                    && match target_arg {
+                        None | Some("") => true,
+                        Some(arg) => item.thread_id == arg,
+                    }
+            } else {
+                item.host_id.is_some()
+                    && match target_arg {
+                        None | Some("") => true,
+                        Some(arg) => {
+                            if let Some((h, t)) = arg.split_once('/') {
+                                item.host_id.as_deref() == Some(h) && item.thread_id == t
+                            } else {
+                                item.thread_id == arg || item.host_id.as_deref() == Some(arg)
+                            }
+                        }
+                    }
+            };
+            if matches {
+                let budget_key = PreflightBudgetKey::from_pending(&item);
+                ctrl.record_preflight_budget(
+                    budget_key,
+                    PreflightPaginationBudget {
+                        pages_loaded: item.pages_loaded,
+                        last_requested_cursor: item.last_requested_cursor,
+                        terminal: Some(PreflightPaginationTerminal::PageLoadFailed {
+                            message: message.to_owned(),
+                        }),
+                    },
+                );
+                failed.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        *pending = remaining;
+        failed
+    };
+
+    let count = drained.len();
+    for entry in drained {
+        ui.preflight_revalidate.notify(
+            ui,
+            &PreflightRevalidateNotice {
+                request_id: entry.request_id,
+                draft_key: entry.draft_key,
+                draft_version: entry.draft_version,
+                source_slot: PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+            },
+        );
+    }
+    count
 }
 
 fn dispatch_preflight_older_page(
@@ -655,20 +789,23 @@ pub(crate) fn upsert_bounded_preflight_budget(
     map.insert(key, budget);
 }
 
-/// Called from `210`'s `CoreEvent` observer whenever a transcript page loads for
-/// `(host_id, thread_id)`.
+/// Called from `210`'s `CoreEvent` observer whenever a transcript page or thread refresh arrives
+/// for `(host_id, thread_id)` (`P1-2`, `P2-1`).
 ///
-/// - If a pending `NeedPage` target item is now resident (or history is exhausted, or the bounded
-///   [`MAX_PREFLIGHT_PAGE_STEPS`] cap is reached, or no advancing cursor exists): emits
-///   [`PreflightRevalidateNotice`] to `208`.
-/// - If the target item is still missing and earlier history remains with a strictly advancing
-///   `earliest_loaded_seq`: automatically dispatches the next older page load through
-///   `UiIntent::DispatchCore` (`PageCoordinatorState`) and keeps the entry pending (`P1-2`).
+/// - [`PreflightPageEventKind::OlderPageReply`]: full continuation pass (notifies `208` if the
+///   target became resident or hit `NoMoreHistory` / `BudgetExhausted` / `CursorStalled`, or
+///   dispatches the next older page if `earliest_loaded_seq` strictly advanced).
+/// - [`PreflightPageEventKind::PassiveRefresh`]: strictly read-only residency check; notifies
+///   `208` ONLY if the target item naturally became resident and NEVER advances budgets or latches
+///   `CursorStalled` / `Blocked`.
+/// - [`PreflightPageEventKind::ThreadClosed`]: clears pending entries for the closed thread and
+///   notifies `208` so revalidation transitions cleanly to `Blocked` without `CursorStalled`.
 pub fn notify_preflight_page_loaded(
     ui: &UiStore,
     ctrl: &MessageExtrasController,
     host_id: Option<&str>,
     thread_id: &str,
+    event_kind: PreflightPageEventKind,
 ) -> usize {
     struct NextPageContinuation {
         host_id: Option<String>,
@@ -713,6 +850,27 @@ pub fn notify_preflight_page_loaded(
                 continue;
             }
             let budget_key = PreflightBudgetKey::from_pending(&item);
+            match event_kind {
+                PreflightPageEventKind::ThreadClosed => {
+                    ctrl.preflight_budgets.borrow_mut().remove(&budget_key);
+                    drained.push(item);
+                    continue;
+                }
+                PreflightPageEventKind::PassiveRefresh => {
+                    let found = thread.is_some_and(|t| {
+                        t.transcript
+                            .iter()
+                            .any(|it| it.id() == item.missing_item_id)
+                    });
+                    if found {
+                        drained.push(item);
+                    } else {
+                        remaining.push(item);
+                    }
+                    continue;
+                }
+                PreflightPageEventKind::OlderPageReply => {}
+            }
             match thread {
                 None => {
                     ctrl.record_preflight_budget(

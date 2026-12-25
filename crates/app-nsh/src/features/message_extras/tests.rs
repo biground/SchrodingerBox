@@ -45,16 +45,16 @@ use crate::contracts::ports::{
 use crate::contracts::{
     CardTargetContext, FeatureCtx, LightboxOpenRequest, LightboxTargetKind, MessageHostContext,
     OverlayDismissTarget, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
-    PreflightRevalidateNotice, PreflightReviewOutcome, PreflightReviewPort, PreflightReviewRequest,
-    PromptRailHostContext, RevealAnnotationRequest, RightPanelRoute, UiIntent, WindowScope,
-    wrap_table_scroll_with_viewport_hook,
+    PageConsumer, PreflightRevalidateNotice, PreflightReviewOutcome, PreflightReviewPort,
+    PreflightReviewRequest, PromptRailHostContext, RevealAnnotationRequest, RightPanelRoute,
+    UiIntent, WindowScope, wrap_table_scroll_with_viewport_hook,
 };
 use crate::features::build_feature_ports;
 use crate::features::transcript::coords::{
     SelectionPlainSpan, StructuredAnnotationSelectionPayload, format_user_message_markdown,
 };
-use crate::store::{DirtyFlags, RowKey, UiStore};
-use crate::theme::{FontConfig, NshTheme, UiPreferences};
+use crate::store::{ActivePageRequest, DirtyFlags, PageDirection, RowKey, UiStore};
+use crate::theme::{FontConfig, NshTheme, ToastTone, UiPreferences};
 use crate::window::Backdrop;
 
 use super::annotations::{
@@ -69,7 +69,8 @@ use super::lightbox::{
     open_lightbox, resolve_image_lightbox_state, table_lightbox_shift_wheel_target,
 };
 use super::preflight::{
-    MAX_PREFLIGHT_PAGE_STEPS, notify_preflight_page_loaded, source_slice_matches_quote,
+    MAX_PREFLIGHT_PAGE_STEPS, PreflightPageEventKind, notify_preflight_page_loaded,
+    source_slice_matches_quote,
 };
 use super::prompt_rail::{
     MAX_VISIBLE_TICKS, PROMPT_RAIL_PREVIEW_MARGIN, PromptAnchorTickState, RAIL_RIGHT_EDGE,
@@ -695,7 +696,13 @@ fn wo210_preflight_slot_covers_ready_needpage_stalelocked_blocked_and_coexists_w
     // Direct helper smoke check returns 0 when queue is empty.
     let ctrl = ensure_controller(&cx.store);
     assert_eq!(
-        notify_preflight_page_loaded(&cx.store, &ctrl, None, "thr-pf"),
+        notify_preflight_page_loaded(
+            &cx.store,
+            &ctrl,
+            None,
+            "thr-pf",
+            PreflightPageEventKind::OlderPageReply
+        ),
         0
     );
 }
@@ -2968,4 +2975,428 @@ fn wo213d_p2_02_mounted_long_row_sequential_reveals_cancel_same_id_and_live_rail
             .as_deref(),
         Some("u-3")
     );
+}
+
+#[test]
+fn wo213d_r2_p1_2_error_cleanup_retry_unlock_and_no_more_history_blocked() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-err",
+        vec![TranscriptItem::assistant("a-100", "最新页", "10:00", false)],
+        Some(100),
+        true,
+    ));
+    model.active_thread_id = Some("thr-err".to_owned());
+
+    let (cx, intents) = make_ctx(model);
+    let ctrl = ensure_controller(&cx.store);
+    let notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> = Rc::new(RefCell::new(Vec::new()));
+    let notices_cb = Rc::clone(&notices);
+    cx.register_preflight_revalidate_listener("test_208_err", move |_, n| {
+        notices_cb.borrow_mut().push(n.clone());
+    });
+    let reviewer = cx.store.preflight_review.borrow().clone();
+
+    let req1 = PreflightReviewRequest {
+        request_id: 401,
+        draft_key: "thr-err".to_owned(),
+        draft_version: 1,
+        host_id: None,
+        thread_id: Some("thr-err".to_owned()),
+        annotations: vec![DraftAnnotation::new("ann-err", "a-50", 0..6, "旧文", "查")],
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &req1),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert_eq!(intents.borrow().len(), 1);
+    assert_eq!(ctrl.pending_preflights.borrow().len(), 1);
+
+    // 1. CoreEvent::Error(LoadOlderTranscriptPage) cleans pending_preflights and notifies `208`
+    //    so failed `req1` transitions deterministically to `Blocked` (NEVER infinite wait!).
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::Error {
+            operation: "LoadOlderTranscriptPage(thr-err)".to_owned(),
+            message: "storage busy".to_owned(),
+        },
+    );
+    assert!(ctrl.pending_preflights.borrow().is_empty());
+    assert_eq!(notices.borrow().len(), 1);
+    assert_eq!(notices.borrow()[0].request_id, 401);
+    match reviewer.review_before_submit(&cx.store, &req1) {
+        PreflightReviewOutcome::Blocked { reason } => {
+            assert!(reason.contains("历史补页失败"));
+            assert!(reason.contains("storage busy"));
+        }
+        other => panic!("expected Blocked after page load error, got {other:?}"),
+    }
+
+    // 2. Fresh retry `req2` on the SAME `(thread_id, cursor)` is UNBLOCKED and genuinely
+    //    dispatches a new `LoadOlderTranscriptPage`!
+    intents.borrow_mut().clear();
+    notices.borrow_mut().clear();
+    let req2 = PreflightReviewRequest {
+        request_id: 402,
+        draft_key: "thr-err".to_owned(),
+        draft_version: 1,
+        host_id: None,
+        thread_id: Some("thr-err".to_owned()),
+        annotations: req1.annotations.clone(),
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &req2),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert_eq!(
+        intents.borrow().len(),
+        1,
+        "retry request after CoreEvent::Error must dispatch a fresh page load"
+    );
+
+    // 3. If `req2` is abandoned without error (coordinator has NO active in-flight request),
+    //    a newer `req3` on the same `(thread_id, cursor)` prunes the stale `req2` pending entry
+    //    and genuinely dispatches a fresh page load; whereas when `PageCoordinatorState` DOES
+    //    have an active `older_in_flight`, a concurrent `req4` is cleanly deduplicated.
+    intents.borrow_mut().clear();
+    let req3 = PreflightReviewRequest {
+        request_id: 403,
+        draft_key: "thr-err".to_owned(),
+        draft_version: 2,
+        host_id: None,
+        thread_id: Some("thr-err".to_owned()),
+        annotations: req1.annotations.clone(),
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &req3),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert_eq!(
+        intents.borrow().len(),
+        1,
+        "idle coordinator must prune stale pending and allow req3 to dispatch"
+    );
+    assert!(
+        !ctrl
+            .pending_preflights
+            .borrow()
+            .iter()
+            .any(|p| p.request_id == 402),
+        "stale pending entry from abandoned req2 must be pruned"
+    );
+
+    intents.borrow_mut().clear();
+    cx.store.page_coordinator.borrow_mut().older_in_flight = Some(ActivePageRequest {
+        consumer: PageConsumer::Transcript,
+        host_id: None,
+        thread_id: "thr-err".to_owned(),
+        direction: PageDirection::Older,
+        cursor_seq: 100,
+        limit: 40,
+        until_seq: None,
+        generation: 1,
+    });
+    let req4 = PreflightReviewRequest {
+        request_id: 404,
+        draft_key: "thr-err".to_owned(),
+        draft_version: 3,
+        host_id: None,
+        thread_id: Some("thr-err".to_owned()),
+        annotations: req1.annotations.clone(),
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &req4),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert!(
+        intents.borrow().is_empty(),
+        "live PageCoordinatorState in-flight request must deduplicate req4"
+    );
+
+    // 4. Genuine `has_more_history == false` (`NoMoreHistory -> Blocked`) coverage!
+    cx.store.page_coordinator.borrow_mut().older_in_flight = None;
+    notices.borrow_mut().clear();
+    let final_page = TranscriptPage {
+        thread_id: "thr-err".to_owned(),
+        items: vec![SequencedTranscriptItem {
+            item_seq: 10,
+            item: TranscriptItem::assistant("a-10", "别的旧消息", "09:00", false),
+        }],
+        earliest_seq: Some(10),
+        latest_seq: Some(10),
+        total_items: 2,
+        has_more: false,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    cx.store
+        .model
+        .borrow_mut()
+        .apply_older_transcript_page(final_page.clone());
+    assert!(!cx.store.model.borrow().threads[0].has_more_history());
+    cx.store
+        .event_observers
+        .notify(&cx.store, &CoreEvent::OlderTranscriptPageLoaded(final_page));
+    assert!(
+        notices.borrow().iter().any(|n| n.request_id == 404),
+        "NoMoreHistory must notify 208 to revalidate"
+    );
+    match reviewer.review_before_submit(&cx.store, &req4) {
+        PreflightReviewOutcome::Blocked { reason } => {
+            assert!(
+                reason.contains("已加载全部历史消息") || reason.contains("不存在"),
+                "unexpected NoMoreHistory blocked reason: {reason}"
+            );
+        }
+        other => panic!("expected Blocked on NoMoreHistory, got {other:?}"),
+    }
+}
+
+#[test]
+fn wo213d_r2_p2_1_and_p2_2_non_older_events_and_stale_inspector_never_false_lock_cursor_stalled() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-p21",
+        vec![TranscriptItem::assistant("a-100", "最新页", "10:00", false)],
+        Some(100),
+        true,
+    ));
+    model.active_thread_id = Some("thr-p21".to_owned());
+
+    let remote_snap = TranscriptPage {
+        thread_id: "thr-r21".to_owned(),
+        items: vec![SequencedTranscriptItem {
+            item_seq: 100,
+            item: TranscriptItem::assistant("ra-100", "远端最新页", "10:00", false),
+        }],
+        earliest_seq: Some(100),
+        latest_seq: Some(100),
+        total_items: 2,
+        has_more: true,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-1".to_owned(),
+        "Peer 1".to_owned(),
+        make_remote_summary("peer-1", "sws-1", "thr-r21"),
+        remote_snap,
+        1,
+    ));
+
+    let (cx, _) = make_ctx(model);
+    let ctrl = ensure_controller(&cx.store);
+    let notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> = Rc::new(RefCell::new(Vec::new()));
+    let notices_cb = Rc::clone(&notices);
+    cx.register_preflight_revalidate_listener("test_208_p21", move |_, n| {
+        notices_cb.borrow_mut().push(n.clone());
+    });
+    let reviewer = cx.store.preflight_review.borrow().clone();
+
+    // 1. Arm local pending NeedPage (`cursor = 100`).
+    let local_req = PreflightReviewRequest {
+        request_id: 501,
+        draft_key: "thr-p21".to_owned(),
+        draft_version: 1,
+        host_id: None,
+        thread_id: Some("thr-p21".to_owned()),
+        annotations: vec![DraftAnnotation::new("ann-l", "a-50", 0..6, "旧文", "查")],
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &local_req),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+
+    // NewerTranscriptPageLoaded & ThreadTailPageLoaded MUST NOT latch CursorStalled!
+    let newer_page = TranscriptPage {
+        thread_id: "thr-p21".to_owned(),
+        items: vec![SequencedTranscriptItem {
+            item_seq: 101,
+            item: TranscriptItem::assistant("a-101", "更新页", "10:01", false),
+        }],
+        earliest_seq: Some(101),
+        latest_seq: Some(101),
+        total_items: 2,
+        has_more: true,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::NewerTranscriptPageLoaded(newer_page.clone()),
+    );
+    let thr_clone = cx.store.model.borrow().threads[0].clone();
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::ThreadTailPageLoaded {
+            thread: thr_clone,
+            tail_page: newer_page,
+        },
+    );
+    assert!(notices.borrow().is_empty());
+    assert_eq!(ctrl.pending_preflights.borrow().len(), 1);
+
+    // Stale dropped LibraryInspector page (`inspector_older_generation = 2`,
+    // `transcript_older_generation = 1`, `library_inspector_page = None`, page NOT applied to
+    // `ui.model`) MUST NOT trigger CursorStalled!
+    {
+        let mut coord = cx.store.page_coordinator.borrow_mut();
+        coord.inspector_older_generation = 2;
+        coord.transcript_older_generation = 1;
+        coord.older_in_flight = None;
+    }
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+            thread_id: "thr-p21".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 80,
+                item: TranscriptItem::assistant("a-stale-insp", "被丢弃检视器页", "09:50", false),
+            }],
+            earliest_seq: Some(80),
+            latest_seq: Some(80),
+            total_items: 2,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        }),
+    );
+    assert!(notices.borrow().is_empty());
+    assert_eq!(ctrl.pending_preflights.borrow().len(), 1);
+
+    // 2. Arm remote pending NeedPage (`cursor = 100`).
+    let remote_req = PreflightReviewRequest {
+        request_id: 502,
+        draft_key: "remote:peer-1:thr-r21".to_owned(),
+        draft_version: 1,
+        host_id: Some("peer-1".to_owned()),
+        thread_id: Some("thr-r21".to_owned()),
+        annotations: vec![DraftAnnotation::new(
+            "ann-r",
+            "ra-50",
+            0.."远端旧文".len(),
+            "远端旧文",
+            "查",
+        )],
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &remote_req),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+
+    // RemoteThreadResynced(Lagged / Reconnected / NewerHistoryPage) MUST NOT latch CursorStalled!
+    for reason in [
+        RemoteResyncReason::Lagged {
+            missed_from_seq: 99,
+        },
+        RemoteResyncReason::Reconnected,
+        RemoteResyncReason::NewerHistoryPage { has_more: false },
+    ] {
+        cx.store.event_observers.notify(
+            &cx.store,
+            &CoreEvent::RemoteThreadResynced {
+                host_id: "peer-1".to_owned(),
+                thread_id: "thr-r21".to_owned(),
+                items: Vec::new(),
+                latest_seq: Some(100),
+                thread: None,
+                pending_interactions: Vec::new(),
+                reason,
+            },
+        );
+    }
+    assert!(notices.borrow().is_empty());
+    assert!(
+        ctrl.pending_preflights
+            .borrow()
+            .iter()
+            .any(|p| p.request_id == 502)
+    );
+
+    // Once target naturally becomes resident during `Reconnected`, read-only residency check
+    // notices it and revalidation returns `Ready`!
+    {
+        let mut m = cx.store.model.borrow_mut();
+        if let Some(ref mut r) = m.active_remote_thread {
+            r.thread.transcript.insert(
+                0,
+                TranscriptItem::assistant("ra-50", "远端旧文在此", "09:50", false),
+            );
+        }
+    }
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::RemoteThreadResynced {
+            host_id: "peer-1".to_owned(),
+            thread_id: "thr-r21".to_owned(),
+            items: Vec::new(),
+            latest_seq: Some(100),
+            thread: None,
+            pending_interactions: Vec::new(),
+            reason: RemoteResyncReason::Reconnected,
+        },
+    );
+    assert_eq!(notices.borrow().len(), 1);
+    assert_eq!(notices.borrow()[0].request_id, 502);
+    assert_eq!(
+        reviewer.review_before_submit(&cx.store, &remote_req),
+        PreflightReviewOutcome::Ready
+    );
+}
+
+#[test]
+fn wo213d_r2_p2_4_popover_send_to_btw_refuses_without_plain_range_or_sourcemap() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    let item = TranscriptItem::assistant("a-nosm", "**bold** excerpt text", "10:00", false);
+    model
+        .threads
+        .push(make_thread("thr-nosm", vec![item.clone()], Some(1), false));
+    model.active_thread_id = Some("thr-nosm".to_owned());
+
+    let (cx, intents) = make_ctx(model);
+    let ctrl = ensure_controller(&cx.store);
+    let rk = RowKey::local("thr-nosm", "a-nosm");
+    let host = MessageHostContext {
+        row_key: rk.clone(),
+        content_rev: 1,
+        annotations: TextViewAnnotations::new(),
+        table_viewport_wrap: wrap_table_scroll_with_viewport_hook,
+        open_lightbox: Rc::new(|_| {}),
+        restore_focus: Rc::new(|| {}),
+        reveal_request_id: None,
+        reveal_cancelled: signal(false),
+    };
+    let pop = AnnotationPopoverState {
+        row_key: rk,
+        annotation_id: None,
+        source_range: 0..8,
+        extra_ranges: Vec::new(),
+        plain_range: None,
+        quote: "bold".to_owned(),
+        draft_note: String::new(),
+        is_submitted_readonly: false,
+    };
+
+    assert!(
+        !dispatch_popover_send_to_btw(&cx, &ctrl, &host, &item, &pop),
+        "dispatch_popover_send_to_btw must refuse when both plain_range and SourceMap are absent"
+    );
+    assert!(intents.borrow().is_empty());
+    let toast = cx
+        .store
+        .toast
+        .borrow()
+        .current()
+        .cloned()
+        .expect("warning toast expected");
+    assert_eq!(toast.tone, ToastTone::Warning);
 }

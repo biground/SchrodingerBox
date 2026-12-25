@@ -854,6 +854,7 @@ pub fn render_child_stall_check(
             .child(
                 view().pl(px(32.)).child(
                     text(SharedString::from(raw.to_owned()))
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(theme.text_muted),
                 ),
@@ -887,6 +888,7 @@ pub fn render_child_stall_check(
             )
             .child(
                 text("子会话巡检")
+                    .select_none()
                     .text_size(ui_font)
                     .text_color(theme.text_muted),
             )
@@ -900,6 +902,7 @@ pub fn render_child_stall_check(
                     })
                     .child(
                         text(SharedString::from(title))
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.accent_ink)
                             .underline(),
@@ -908,6 +911,7 @@ pub fn render_child_stall_check(
             .when_some(entry.seconds, |row, secs| {
                 row.child(
                     text(SharedString::from(format!("已静默 {secs} 秒")))
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(theme.text_faint),
                 )
@@ -974,6 +978,7 @@ pub fn render_watch_wake_notice(
                 )
                 .child(
                     text(SharedString::from(summary.headline))
+                        .select_none()
                         .text_size(ui_font)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text),
@@ -981,6 +986,7 @@ pub fn render_watch_wake_notice(
                 .when_some(summary.attention_suffix, |row, suffix| {
                     row.child(
                         text(SharedString::from(suffix))
+                            .select_none()
                             .text_size(ui_font)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.signal_error_ink),
@@ -1007,6 +1013,7 @@ pub fn render_watch_wake_notice(
                 .on_press(on_toggle_entries)
                 .child(
                     text(SharedString::from(toggle_label))
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(theme.text_muted),
                 ),
@@ -1031,6 +1038,7 @@ pub fn render_watch_wake_notice(
                         } else {
                             "原文"
                         })
+                        .select_none()
                         .text_size(ui_font)
                         .text_color(theme.text_faint),
                     ),
@@ -1039,6 +1047,7 @@ pub fn render_watch_wake_notice(
         .when(!timestamp.trim().is_empty(), |row| {
             row.child(
                 text(SharedString::from(timestamp.to_owned()))
+                    .select_none()
                     .text_size(ui_font)
                     .text_color(theme.text_faint),
             )
@@ -1104,6 +1113,7 @@ pub fn render_watch_wake_notice(
                         .child(view().size(px(6.)).rounded_full().bg(dot_color))
                         .child(
                             text(SharedString::from(title))
+                                .select_none()
                                 .text_size(ui_font)
                                 .text_color(if branch.target.is_some() {
                                     theme.accent_ink
@@ -1114,6 +1124,7 @@ pub fn render_watch_wake_notice(
                         .when(!branch.engine.trim().is_empty(), |r| {
                             r.child(
                                 text(SharedString::from(branch.engine.clone()))
+                                    .select_none()
                                     .text_size(ui_font)
                                     .text_color(theme.text_faint),
                             )
@@ -1121,6 +1132,7 @@ pub fn render_watch_wake_notice(
                 )
                 .child(
                     text(branch.fact.label())
+                        .select_none()
                         .text_size(ui_font)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(status_ink),
@@ -1136,6 +1148,7 @@ pub fn render_watch_wake_notice(
                 branch_list = branch_list.child(
                     view().pl(px(22.)).child(
                         text(SharedString::from(reason.to_owned()))
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.text_muted),
                     ),
@@ -1157,6 +1170,7 @@ pub fn render_watch_wake_notice(
                 .border_color(theme.line)
                 .child(
                     text(SharedString::from(raw.to_owned()))
+                        .select_none()
                         .font_family(theme.fonts.mono_stack.clone())
                         .text_size(code_font)
                         .text_color(theme.text_muted),

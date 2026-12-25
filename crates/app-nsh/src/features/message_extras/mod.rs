@@ -25,13 +25,15 @@ use nsh_base::{SourceMap, TextViewAnnotations, TextViewRange};
 use nsh_core::prelude::*;
 use workbench_core::command::CoreEvent;
 use workbench_core::model::TranscriptItem;
+use workbench_core::peer::remote_view::RemoteResyncReason;
 
 use crate::contracts::{
     FeatureCtx, LightboxOpenRequest, LightboxTargetKind, MessageExtrasPort, MessageHostContext,
     OverlayDismissTarget, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, PromptRailHostContext, RailSlotPort,
     UiIntent,
 };
-use crate::store::{Origin, RowKey, UiStore};
+use crate::features::transcript::pagination::is_accepted_local_transcript_page;
+use crate::store::{Origin, PageDirection, RowKey, UiStore};
 use crate::theme::NshTheme;
 
 use self::annotations::{
@@ -42,7 +44,8 @@ use self::annotations::{
 use self::lightbox::{LightboxContent, close_lightbox, open_lightbox, render_lightbox_overlay};
 use self::preflight::{
     MessageAnnotationPreflightReviewer, PendingMessagePreflight, PreflightBudgetKey,
-    PreflightPaginationBudget, notify_preflight_page_loaded, upsert_bounded_preflight_budget,
+    PreflightPageEventKind, PreflightPaginationBudget, notify_preflight_page_error,
+    notify_preflight_page_loaded, upsert_bounded_preflight_budget,
 };
 use self::prompt_rail::{PromptRailState, reconcile_pending_rail_jump, render_prompt_rail};
 use self::table_scroll::{
@@ -244,6 +247,17 @@ impl MessageExtrasController {
         self.preflight_budgets.borrow_mut().remove(key);
     }
 
+    /// Explicit cancellation hook for `208` when a queued/in-flight submission is aborted or
+    /// removed while waiting on `NeedPage` (`P1-2`).
+    pub fn cancel_preflight_request(&self, request_id: u64, draft_key: &str, draft_version: u64) {
+        let key = PreflightBudgetKey {
+            request_id,
+            draft_key: draft_key.to_owned(),
+            draft_version,
+        };
+        self.clear_preflight_tracking(&key);
+    }
+
     pub fn table_key_cache_for(
         &self,
         row_key: &RowKey,
@@ -354,20 +368,36 @@ pub fn install(cx: &FeatureCtx) {
     cx.register_event_observer(
         "message_extras",
         move |ui: &UiStore, event: &CoreEvent| match event {
-            CoreEvent::OlderTranscriptPageLoaded(page)
-            | CoreEvent::NewerTranscriptPageLoaded(page) => {
-                // P2-01 / P2-03: ignore LibraryInspector pages so inspector pagination never
-                // falsely triggers cursor-stalled termination or unrelated rail updates.
-                let is_inspector_page = ui
-                    .transient
-                    .borrow()
-                    .library_inspector_page
-                    .as_ref()
-                    .is_some_and(|p| p == page);
-                if is_inspector_page {
+            CoreEvent::OlderTranscriptPageLoaded(page) => {
+                // P2-01 / P2-2: strictly verify that this page actually belonged to the main
+                // Transcript pipeline (never LibraryInspector, read-isolated, or unconsumed
+                // in-flight slot), while allowing completed pages when a queued next Transcript
+                // request was promoted into `older_pending_dispatch`.
+                if !is_accepted_local_transcript_page(ui, page, PageDirection::Older) {
                     return;
                 }
-                let _ = notify_preflight_page_loaded(ui, &ctrl_ev, None, &page.thread_id);
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    None,
+                    &page.thread_id,
+                    PreflightPageEventKind::OlderPageReply,
+                );
+                let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
+            }
+            CoreEvent::NewerTranscriptPageLoaded(page) => {
+                // P2-1 / P2-2: newer pages are strictly read-only residency checks and NEVER
+                // advance older-page budgets or latch `CursorStalled`.
+                if !is_accepted_local_transcript_page(ui, page, PageDirection::Newer) {
+                    return;
+                }
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    None,
+                    &page.thread_id,
+                    PreflightPageEventKind::PassiveRefresh,
+                );
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
             }
             CoreEvent::ThreadSelected { thread, .. } => {
@@ -376,12 +406,24 @@ pub fn install(cx: &FeatureCtx) {
                     &Origin::Local,
                     &thread.id,
                 );
-                let _ = notify_preflight_page_loaded(ui, &ctrl_ev, None, &thread.id);
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    None,
+                    &thread.id,
+                    PreflightPageEventKind::PassiveRefresh,
+                );
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
                 ctrl_ev.bump_rail();
             }
             CoreEvent::ThreadTailPageLoaded { thread, .. } => {
-                let _ = notify_preflight_page_loaded(ui, &ctrl_ev, None, &thread.id);
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    None,
+                    &thread.id,
+                    PreflightPageEventKind::PassiveRefresh,
+                );
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
                 ctrl_ev.bump_rail();
             }
@@ -400,15 +442,32 @@ pub fn install(cx: &FeatureCtx) {
                     &ctrl_ev,
                     Some(host_id.as_str()),
                     &thread.thread_id,
+                    PreflightPageEventKind::PassiveRefresh,
                 );
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
                 ctrl_ev.bump_rail();
             }
             CoreEvent::RemoteThreadResynced {
-                host_id, thread_id, ..
+                host_id,
+                thread_id,
+                reason,
+                ..
             } => {
-                let _ =
-                    notify_preflight_page_loaded(ui, &ctrl_ev, Some(host_id.as_str()), thread_id);
+                // P2-1: ONLY an explicit `OlderHistoryPage` resync counts as an older-page reply;
+                // `NewerHistoryPage` / `Lagged` / `Reconnected` perform read-only residency checks
+                // so unrelated resyncs never falsely lock a draft into `CursorStalled -> Blocked`.
+                let event_kind = if matches!(reason, RemoteResyncReason::OlderHistoryPage { .. }) {
+                    PreflightPageEventKind::OlderPageReply
+                } else {
+                    PreflightPageEventKind::PassiveRefresh
+                };
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    Some(host_id.as_str()),
+                    thread_id,
+                    event_kind,
+                );
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
                 ctrl_ev.bump_rail();
             }
@@ -435,10 +494,20 @@ pub fn install(cx: &FeatureCtx) {
                     .last_precise_reveal
                     .borrow_mut()
                     .retain(|k, _| !(k.origin == closing_origin && k.thread == *thread_id));
-                let _ =
-                    notify_preflight_page_loaded(ui, &ctrl_ev, Some(host_id.as_str()), thread_id);
+                let _ = notify_preflight_page_loaded(
+                    ui,
+                    &ctrl_ev,
+                    Some(host_id.as_str()),
+                    thread_id,
+                    PreflightPageEventKind::ThreadClosed,
+                );
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
                 ctrl_ev.bump_rail();
+            }
+            CoreEvent::Error { operation, message } => {
+                // P1-2: clear failed pagination `pending_preflights` and emit revalidation notice
+                // so failed submissions transition cleanly to `Blocked` while new retries unblock.
+                let _ = notify_preflight_page_error(ui, &ctrl_ev, operation, message);
             }
             CoreEvent::ThreadPromptAnchorsLoaded { .. } => {
                 ctrl_ev.bump_rail();

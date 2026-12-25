@@ -27,7 +27,6 @@ use crate::contracts::{
 use crate::features::transcript::coords::{
     SelectionPlainSpan, StructuredAnnotationSelectionPayload, UserMessageMarkdown,
     format_user_message_markdown, resolve_display_user_message_annotations,
-    utf8_byte_to_utf16_unit,
 };
 use crate::store::{DirtyFlags, Origin, RowKey, UiStore};
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
@@ -303,12 +302,9 @@ pub fn build_btw_selection_payload_for_row(
     };
 
     let thread_id = (!row_key.thread.trim().is_empty()).then(|| row_key.thread.clone());
-    let (safe_start, safe_end) = if end_utf16 > start_utf16 {
-        (start_utf16, end_utf16)
-    } else {
-        let len_u16 = trimmed.encode_utf16().count();
-        (start_utf16, start_utf16.saturating_add(len_u16))
-    };
+    if end_utf16 <= start_utf16 {
+        return None;
+    }
 
     Some(BtwSelectionPayload {
         host_id,
@@ -316,8 +312,8 @@ pub fn build_btw_selection_payload_for_row(
         thread_id,
         item_id: row_key.item.clone(),
         item_seq,
-        start_utf16: safe_start,
-        end_utf16: safe_end,
+        start_utf16,
+        end_utf16,
         selected_text: trimmed,
     })
 }
@@ -933,6 +929,7 @@ pub fn render_message_annotation_extras(
                     })
                     .child(
                         text(SharedString::from(label))
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(if is_submitted {
                                 theme.accent_ink
@@ -1001,12 +998,14 @@ pub fn render_message_annotation_extras(
                         } else {
                             "行内批注"
                         })
+                        .select_none()
                         .text_size(ui_font)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(amber_ink),
                     )
                     .child(
                         text("Esc 关闭")
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.text_faint),
                     ),
@@ -1022,6 +1021,7 @@ pub fn render_message_annotation_extras(
                     .border_color(amber_line)
                     .child(
                         text(SharedString::from(quote_preview))
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.text_muted),
                     ),
@@ -1034,6 +1034,7 @@ pub fn render_message_annotation_extras(
                 } else {
                     pop.draft_note.clone()
                 }))
+                .select_none()
                 .text_size(prose_font)
                 .text_color(theme.text),
             );
@@ -1109,6 +1110,7 @@ pub fn render_message_annotation_extras(
                                 })
                                 .child(
                                     text("仅加摘录 (Q)")
+                                        .select_none()
                                         .text_size(ui_font)
                                         .text_color(theme.text_muted),
                                 ),
@@ -1131,6 +1133,7 @@ pub fn render_message_annotation_extras(
                             })
                             .child(
                                 text("侧栏 /btw 解释")
+                                    .select_none()
                                     .text_size(ui_font)
                                     .text_color(theme.aside_accent()),
                             ),
@@ -1159,6 +1162,7 @@ pub fn render_message_annotation_extras(
                     })
                     .child(
                         text("删除")
+                            .select_none()
                             .text_size(ui_font)
                             .text_color(theme.signal_error_ink),
                     ),
@@ -1178,7 +1182,12 @@ pub fn render_message_annotation_extras(
                 .on_press(move || {
                     let _ = close_annotation_popover(&ui_cancel, &ctrl_cancel);
                 })
-                .child(text("关闭").text_size(ui_font).text_color(theme.text_muted)),
+                .child(
+                    text("关闭")
+                        .select_none()
+                        .text_size(ui_font)
+                        .text_color(theme.text_muted),
+                ),
         );
 
         if !is_readonly {
@@ -1212,6 +1221,7 @@ pub fn render_message_annotation_extras(
                     })
                     .child(
                         text("保存批注")
+                            .select_none()
                             .text_size(ui_font)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.brand_fg),
@@ -1321,7 +1331,10 @@ fn collect_annotations_for_item(ui: &UiStore, row_key: &RowKey) -> Vec<(DraftAnn
 }
 
 /// Dispatches a structured `ACTION_DOMAIN_AUXILIARY / ACTION_ENQUEUE_BTW_SELECTION` intent from
-/// the in-place annotation popover without emitting a redundant `OpenRightRoute` (`P1-04`).
+/// the in-place annotation popover without emitting a redundant `OpenRightRoute` (`P1-04`, `P2-4`).
+///
+/// Strictly refuses when neither a real UTF-16 `plain_range` nor an authoritative `SourceMap`
+/// projection exists (NEVER guesses `(0, len)` or raw-byte UTF-16 offsets).
 pub fn dispatch_popover_send_to_btw(
     cx: &FeatureCtx,
     ctrl: &MessageExtrasController,
@@ -1333,26 +1346,42 @@ pub fn dispatch_popover_send_to_btw(
     if trimmed.is_empty() {
         return false;
     }
-    let (start_utf16, end_utf16) = if let Some((s, e)) = pop.plain_range {
-        (s, e)
-    } else if let Some((projection, raw_content)) = build_display_projection_for_item(item) {
+    let resolved_plain_range = if let Some((s, e)) = pop.plain_range
+        && e > s
+    {
+        Some((s, e))
+    } else if let Some((projection, _)) = build_display_projection_for_item(item) {
         let sm = host
             .annotations
             .source_map()
-            .or_else(|| ctrl.lookup_row_source_map(&pop.row_key));
+            .or_else(|| ctrl.lookup_row_source_map(&pop.row_key))
+            .or_else(|| {
+                crate::features::transcript::stream::lookup_mounted_source_map(
+                    &cx.store,
+                    &pop.row_key,
+                )
+            });
         let mapped =
             raw_range_to_plain_ranges(pop.source_range.clone(), &projection, sm.as_deref(), "");
-        if let Some(first) = mapped.first() {
+        mapped.first().and_then(|first| {
             let end = mapped.last().map_or(first.end, |r| r.end);
-            (first.start as usize, end as usize)
-        } else {
-            (
-                utf8_byte_to_utf16_unit(raw_content, pop.source_range.start) as usize,
-                utf8_byte_to_utf16_unit(raw_content, pop.source_range.end) as usize,
-            )
-        }
+            (end > first.start).then_some((first.start as usize, end as usize))
+        })
     } else {
-        (0, trimmed.encode_utf16().count())
+        None
+    };
+
+    let Some((start_utf16, end_utf16)) = resolved_plain_range else {
+        let id = cx.store.toast.borrow_mut().show(
+            ToastTone::Warning,
+            "选区映射尚未就绪，暂无法送入 /btw 解释".to_owned(),
+        );
+        cx.store.signals.toast_action.set(None);
+        cx.store.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+        let mut dirty = DirtyFlags::default();
+        dirty.toast = true;
+        cx.store.commit_dirty(&dirty);
+        return false;
     };
 
     let Some(payload) = build_btw_selection_payload_for_row(
