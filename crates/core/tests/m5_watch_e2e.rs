@@ -1701,7 +1701,9 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
         .id
         .clone();
 
-        // w_expired already past expires_at_ms.
+        // w_expired simulates a legacy pre-WO-151 row with finite expires_at_ms in the past;
+        // startup reconciliation upgrades it in-place to lifecycle-bound (`i64::MAX`) rather than
+        // expiring it as `TimedOut`.
         let w_exp = register_watch(
             &mut db,
             &RegisterWatchRequest {
@@ -1718,6 +1720,12 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
         .record()
         .id
         .clone();
+        db.conn_mut()
+            .execute(
+                "UPDATE delegation_watches SET expires_at_ms = ?1 WHERE id = ?2",
+                rusqlite::params![now - 29_000, w_exp],
+            )
+            .unwrap();
 
         (
             ws.id,
@@ -1866,13 +1874,19 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
         None,
     );
 
-    // 1. Verify startup reconciliation outcomes:
+    // 1. Verify startup reconciliation outcomes (`WO-151`):
+    // - w_done (Succeeded), w_pending (Failed), and w_running (Interrupted) are coalesced into ONE
+    //   startup wake and delivered to parent.
+    // - w_delivering becomes Undeliverable (zero duplicate send).
+    // - w_expired (legacy finite expires_at_ms) is upgraded to lifecycle-bound (`i64::MAX`) and stays Armed.
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         let a = handle.control().get_watch(&w_done_id).ok().flatten();
         let b = handle.control().get_watch(&w_pending_id).ok().flatten();
+        let c = handle.control().get_watch(&w_running_id).ok().flatten();
         if a.is_some_and(|w| w.state == WatchState::Delivered)
             && b.is_some_and(|w| w.state == WatchState::Delivered)
+            && c.is_some_and(|w| w.state == WatchState::Delivered)
         {
             break;
         }
@@ -1880,6 +1894,7 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
     }
     let a_now = handle.control().get_watch(&w_done_id).unwrap();
     let b_now = handle.control().get_watch(&w_pending_id).unwrap();
+    let c_now = handle.control().get_watch(&w_running_id).unwrap();
     let all_now = handle
         .control()
         .list_watches(WatchListFilter {
@@ -1889,28 +1904,34 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
         .unwrap();
     assert!(
         a_now.as_ref().is_some_and(|w| w.state == WatchState::Delivered)
-            && b_now.as_ref().is_some_and(|w| w.state == WatchState::Delivered),
-        "startup watches did not deliver: w_done={a_now:?}, w_pending={b_now:?}, all={all_now:?}, wakes={:?}",
+            && b_now.as_ref().is_some_and(|w| w.state == WatchState::Delivered)
+            && c_now.as_ref().is_some_and(|w| w.state == WatchState::Delivered),
+        "startup watches did not deliver: w_done={a_now:?}, w_pending={b_now:?}, w_running={c_now:?}, all={all_now:?}, wakes={:?}",
         wake_messages.lock().unwrap()
     );
 
     let rec_deliv = handle.control().get_watch(&w_delivering_id).unwrap().unwrap();
     assert_eq!(rec_deliv.state, WatchState::Undeliverable);
 
-    let rec_run = handle.control().get_watch(&w_running_id).unwrap().unwrap();
-    assert_eq!(rec_run.state, WatchState::Cancelled);
+    let rec_run = c_now.unwrap();
+    assert_eq!(rec_run.state, WatchState::Delivered);
     assert_eq!(
         rec_run.terminal_outcome,
         Some(WatchTerminalOutcome::Interrupted)
     );
 
     let rec_exp = handle.control().get_watch(&w_expired_id).unwrap().unwrap();
-    assert_eq!(rec_exp.state, WatchState::TimedOut);
+    assert_eq!(rec_exp.state, WatchState::Armed);
+    assert_eq!(
+        rec_exp.expires_at_ms,
+        workbench_core::watch::LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS
+    );
 
-    // Only ONE coalesced wake was sent on boot (covering w_done + w_pending, NEVER w_delivering!).
+    // Only ONE coalesced wake was sent on boot (covering w_done + w_pending + w_running, NEVER w_delivering!).
     assert_eq!(wake_messages.lock().unwrap().len(), 1);
+    assert!(wake_messages.lock().unwrap()[0].contains("interrupted"));
 
-    // 2. Live timeout expiry via timer tick:
+    // 2. Legacy finite timeout parameter on registration is ignored (lifecycle-bound, never times out):
     let w_live_timeout = handle
         .control()
         .register_watch(RegisterWatchRequest {
@@ -1924,16 +1945,12 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
         .record()
         .clone();
     assert_eq!(w_live_timeout.state, WatchState::Armed);
-    wait_until(Duration::from_secs(3), || {
-        handle
-            .control()
-            .get_watch(&w_live_timeout.id)
-            .ok()
-            .flatten()
-            .is_some_and(|w| w.state == WatchState::TimedOut)
-    });
+    assert_eq!(
+        w_live_timeout.expires_at_ms,
+        workbench_core::watch::LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS
+    );
 
-    // 3. Active `UiCommand::StopTurn` immediately cancels undelivered Watch and prevents wake:
+    // 3. Active `UiCommand::StopTurn` settles Watch with `Cancelled` and notifies parent (`WO-B`):
     let w_stop = handle
         .control()
         .register_watch(RegisterWatchRequest {
@@ -1957,10 +1974,14 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
             .get_watch(&w_stop.id)
             .ok()
             .flatten()
-            .is_some_and(|w| w.state == WatchState::Cancelled)
+            .is_some_and(|w| {
+                w.state == WatchState::Delivered
+                    && w.terminal_outcome == Some(WatchTerminalOutcome::Cancelled)
+            })
     });
 
-    // 4. Active `workbench-cli.exe thread watch` -> `thread cancel` immediately cancels watch!
+    // 4. Active `sb-cli.exe thread watch` (deprecated `--watch-timeout-ms` warns on stderr) -> `thread cancel`
+    // settles Watch as `Cancelled` and notifies parent!
     handle
         .try_send(UiCommand::SubmitPrompt {
             request_next_prompts: false,
@@ -1995,6 +2016,14 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
         ],
     );
     assert_eq!(code, 0, "cli thread watch failed: {watch_out} {stderr}");
+    assert!(
+        stderr.contains("deprecated"),
+        "passing deprecated --watch-timeout-ms must emit deprecation warning on stderr, got: {stderr}"
+    );
+    assert!(
+        watch_out["watch"].get("expires_at_ms").is_none(),
+        "lifecycle-bound watch JSON must omit sentinel expires_at_ms: {watch_out}"
+    );
     let cli_watch_id = watch_out["watch"]["id"].as_str().unwrap().to_string();
 
     // Cancel target via CLI `thread cancel --thread-id <child_cli_cancel_tid>`.
@@ -2017,14 +2046,19 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
         "cli thread cancel failed: {cancel_out} {cancel_stderr}"
     );
 
-    let after_cancel: WatchRecord = handle
-        .control()
-        .get_watch(&cli_watch_id)
-        .unwrap()
-        .expect("cli watch exists");
-    assert_eq!(after_cancel.state, WatchState::Cancelled);
+    wait_until(Duration::from_secs(3), || {
+        handle
+            .control()
+            .get_watch(&cli_watch_id)
+            .ok()
+            .flatten()
+            .is_some_and(|w| {
+                w.state == WatchState::Delivered
+                    && w.terminal_outcome == Some(WatchTerminalOutcome::Cancelled)
+            })
+    });
 
-    // Confirm zero undelivered watches remain for `parent_tid` and no spurious wakes occurred!
+    // Only the two never-expired lifecycle-bound watches (`w_expired_id` and `w_live_timeout`) remain Armed!
     let remaining = handle
         .control()
         .list_watches(WatchListFilter {
@@ -2036,14 +2070,16 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
             limit: Some(50),
         })
         .unwrap();
-    assert!(
-        remaining.is_empty(),
-        "expected zero undelivered watches after cancel/timeout, got {remaining:?}"
+    let remaining_ids: Vec<String> = remaining.iter().map(|w| w.id.clone()).collect();
+    assert_eq!(
+        remaining_ids,
+        vec![w_expired_id, w_live_timeout.id],
+        "only lifecycle-bound non-terminal watches should remain Armed, got {remaining:?}"
     );
     assert_eq!(
         wake_messages.lock().unwrap().len(),
-        1,
-        "cancelled/timed-out watches must never trigger spurious parent wakes"
+        3,
+        "expected 3 wakes: startup coalesced batch + StopTurn Cancelled + CLI thread cancel Cancelled"
     );
 
     handle.shutdown();

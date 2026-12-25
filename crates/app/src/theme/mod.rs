@@ -4316,6 +4316,7 @@ mod tests {
                         model_id: Some("gpt-5.4-mini".into()),
                     }),
                     auto_wake_parent: false,
+                    auto_terminate_stalled_child: false,
                 }
             );
         }

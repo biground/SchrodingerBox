@@ -1762,17 +1762,12 @@ impl CoreWorker {
                         }
 
                         let watch_id = if req.watch {
-                            let timeout_ms = normalize_watch_timeout_ms(req.watch_timeout_ms)
-                                .ok()
-                                .flatten()
-                                .unwrap_or(crate::watch::DEFAULT_WATCH_TIMEOUT_MS);
                             let wid = self.next_notice_id("rwatch");
                             let sub = RemoteWatchSubscriber {
                                 caller_host_id: caller_host_id.to_string(),
                                 target_thread_id: child_thread.id.clone(),
                                 notify_thread_id: parent_tid.unwrap_or_default(),
                                 delegation_request_id: Some(created.id.clone()),
-                                expires_at_ms: now.saturating_add(timeout_ms),
                             };
                             self.remote_watch_subscribers
                                 .entry(child_thread.id.clone())
@@ -2180,41 +2175,25 @@ impl CoreWorker {
                     Err(reply) => return *reply,
                 };
                 let wid = self.next_notice_id("rwatch");
-                let ctx = self.build_target_settlement_context(&meta.id, &meta);
-                let already_settled =
-                    !ctx.has_pending_interactions
-                        && !ctx.has_active_foreground_turn
-                        && meta.state == ThreadRunState::Completed
-                        && can_settle_watch_for_target(&ctx);
-                if already_settled {
-                    let cursor = self
-                        .db
-                        .read_thread_result(&meta.id, 64)
-                        .ok()
-                        .and_then(|v| v.result.map(|r| r.item_seq).or(v.latest_seq));
+                if let Some(snap) = self.evaluate_initial_terminal_for_watch(&meta.id, now) {
                     PeerRpcControlReply::ok(
                         serde_json::to_value(RemoteWatchRegisterResponse {
                             host_id: local_host_id,
                             watch_id: wid,
                             target_thread_id: meta.id,
                             already_terminal: true,
-                            outcome: Some(WatchTerminalOutcome::Succeeded),
-                            result_cursor_seq: cursor,
-                            failure_reason: None,
+                            outcome: Some(snap.outcome),
+                            result_cursor_seq: snap.result_cursor_seq,
+                            failure_reason: snap.failure_reason,
                         })
                         .unwrap_or_else(|_| serde_json::json!({})),
                     )
                 } else {
-                    let timeout_ms = normalize_watch_timeout_ms(req.timeout_ms)
-                        .ok()
-                        .flatten()
-                        .unwrap_or(crate::watch::DEFAULT_WATCH_TIMEOUT_MS);
                     let sub = RemoteWatchSubscriber {
                         caller_host_id: caller_host_id.to_string(),
                         target_thread_id: meta.id.clone(),
                         notify_thread_id: req.notify_thread_id,
                         delegation_request_id: req.delegation_request_id,
-                        expires_at_ms: now.saturating_add(timeout_ms),
                     };
                     self.remote_watch_subscribers
                         .entry(meta.id.clone())
@@ -3034,7 +3013,7 @@ impl CoreWorker {
         outcome: WatchTerminalOutcome,
         result_cursor_seq: Option<i64>,
         reason: Option<&str>,
-        now: i64,
+        _now: i64,
     ) {
         let Some(subs) = self.remote_watch_subscribers.remove(target_thread_id) else {
             return;
@@ -3044,9 +3023,6 @@ impl CoreWorker {
         let tx = self.async_result_tx.clone();
         let peer_shared = Arc::clone(&self.peer_shared);
         for sub in subs {
-            if sub.expires_at_ms <= now {
-                continue;
-            }
             let Ok(dial_target) = self.peer_dial_target_for_host(&sub.caller_host_id) else {
                 continue;
             };
@@ -3134,6 +3110,7 @@ impl CoreWorker {
             }
         }
         for parent_tid in parents {
+            self.emit_thread_watch_count_updated(&parent_tid);
             self.drain_pending_watches_for_parent(&parent_tid, now);
         }
 

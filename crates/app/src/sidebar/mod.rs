@@ -339,7 +339,11 @@ pub struct SidebarWorkspaceGroup<'a> {
 pub fn is_local_thread_active_for_filter(thread: &ThreadSummary, store: &WorkbenchStore) -> bool {
     matches!(
         classify_local_thread_activity(thread, store, &BTreeMap::new()),
-        Some(ActiveSessionBadge::PendingApproval | ActiveSessionBadge::Running)
+        Some(
+            ActiveSessionBadge::PendingApproval
+                | ActiveSessionBadge::Running
+                | ActiveSessionBadge::Watching
+        )
     )
 }
 
@@ -915,7 +919,11 @@ pub fn is_local_family_protected(
         });
     let is_running_or_pending = matches!(
         entry.activity,
-        Some(ActiveSessionBadge::PendingApproval | ActiveSessionBadge::Running)
+        Some(
+            ActiveSessionBadge::PendingApproval
+                | ActiveSessionBadge::Running
+                | ActiveSessionBadge::Watching
+        )
     ) || is_local_thread_active_for_filter(entry.family.root.thread, store);
     is_selected || is_running_or_pending
 }
@@ -1907,17 +1915,19 @@ pub(crate) fn v7_blue_tint(mode: ThemeMode) -> gpui::Hsla {
     gpui::Hsla::from(gpui::rgb(hex))
 }
 
-/// Inline urgency tier rendered directly on sidebar session rows (`WO-018`, `WO-029`).
+/// Inline urgency tier rendered directly on sidebar session rows (`WO-018`, `WO-029`, `WO-151`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ActiveSessionBadge {
     /// Pending approval or user question on the root or any descendant.
     PendingApproval = 0,
     /// Actively running, streaming, delegated, or agy background listening.
     Running = 1,
+    /// Completed/idle parent actively holding armed or pending-delivery Watches (`WO-151`).
+    Watching = 2,
     /// Turn ended in failure while user was not viewing this session (`WO-029`).
-    UnreadFailed = 2,
+    UnreadFailed = 3,
     /// Turn completed while user was not viewing this session (`WO-029`).
-    UnreadDone = 3,
+    UnreadDone = 4,
 }
 
 /// Rounded 2×10 bar sprite used by the B4 Directional Scan running indicator (`WO-061` / `WO-062`).
@@ -2091,11 +2101,63 @@ pub(crate) fn render_doing_glint(theme: &GpuiTheme, offline: bool) -> AnyElement
     render_running_bars(&RUNNING_B4, color, offline || theme.reduce_motion)
 }
 
-/// Mutually exclusive trailing status rendered in the unified 12×12 sidebar row slot (`WO-029` §6).
+/// Outer listening ring sprite for the independent Watching indicator (`WO-151`).
+pub(crate) const WATCHING_OUTER_RING_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>"#;
+/// Center beacon dot sprite for the independent Watching indicator (`WO-151`).
+pub(crate) const WATCHING_CORE_DOT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><circle cx="6" cy="6" r="2.1" fill="currentColor"/></svg>"#;
+
+/// Renders the GPU-composited independent "监听中 (Watching)" radar beacon indicator (`WO-151`),
+/// visually distinct from the 3-bar emerald `Running` indicator while staying phase-locked at <= 24 fps
+/// and honoring `offline || theme.reduce_motion`.
+pub(crate) fn render_watching_beacon(theme: &GpuiTheme, offline: bool) -> AnyElement {
+    let color = if offline {
+        theme.text_ghost
+    } else {
+        theme.brand
+    };
+    let still = offline || theme.reduce_motion;
+    let ring = svg()
+        .data(WATCHING_OUTER_RING_SVG)
+        .size(px(12.))
+        .absolute()
+        .left(px(0.))
+        .top(px(0.))
+        .text_color(color);
+    let ring = if still {
+        ring.with_transformation(Transformation::scale(gpui::size(0.95, 0.95)).with_alpha(0.75))
+    } else {
+        ring.with_timed_transformation(
+            TimedTransformation::new(Duration::from_millis(2400))
+                .from(Transformation::scale(gpui::size(0.84, 0.84)).with_alpha(0.32))
+                .to(Transformation::scale(gpui::size(1.0, 1.0)).with_alpha(0.92))
+                .with_scale_easing(SpriteEasing::Quadratic)
+                .with_alpha_easing(SpriteEasing::Quadratic)
+                .with_max_fps(24.)
+                .alternate(),
+        )
+    };
+    let core = svg()
+        .data(WATCHING_CORE_DOT_SVG)
+        .size(px(12.))
+        .absolute()
+        .left(px(0.))
+        .top(px(0.))
+        .text_color(color);
+    div()
+        .size(px(12.))
+        .flex_shrink_0()
+        .relative()
+        .child(ring)
+        .child(core)
+        .into_any_element()
+}
+
+/// Mutually exclusive trailing status rendered in the unified 12×12 sidebar row slot (`WO-029` §6, `WO-151`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SidebarRowStatus {
     Pending { count: usize },
     Running,
+    Watching { count: usize },
     UnreadFailed,
     UnreadDone,
     ReadFailed,
@@ -2103,13 +2165,15 @@ pub(crate) enum SidebarRowStatus {
     Idle,
 }
 
-/// Resolves the highest-priority trailing status for one sidebar row (`WO-029` §6.1).
+/// Resolves the highest-priority trailing status for one sidebar row (`WO-029` §6.1, `WO-151`).
 ///
-/// Priority: `Pending > Running > UnreadFailed > UnreadDone > ReadFailed > ReadDoneChild > Idle`.
-pub(crate) fn resolve_row_status(
+/// Priority: `Pending > Running > Watching > UnreadFailed > UnreadDone > ReadFailed > ReadDoneChild > Idle`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_row_status_with_watching(
     has_pending: bool,
     pending_count: usize,
     is_running: bool,
+    watching_count: usize,
     unread: Option<TurnOutcome>,
     is_failed_settled: bool,
     is_done_settled: bool,
@@ -2123,6 +2187,11 @@ pub(crate) fn resolve_row_status(
     if is_running {
         return SidebarRowStatus::Running;
     }
+    if watching_count > 0 {
+        return SidebarRowStatus::Watching {
+            count: watching_count,
+        };
+    }
     match unread {
         Some(TurnOutcome::Failed) => return SidebarRowStatus::UnreadFailed,
         Some(TurnOutcome::Done) => return SidebarRowStatus::UnreadDone,
@@ -2135,6 +2204,54 @@ pub(crate) fn resolve_row_status(
         return SidebarRowStatus::ReadDoneChild;
     }
     SidebarRowStatus::Idle
+}
+
+/// Resolves the highest-priority trailing status for one sidebar row without active Watches (`WO-029` §6.1).
+pub(crate) fn resolve_row_status(
+    has_pending: bool,
+    pending_count: usize,
+    is_running: bool,
+    unread: Option<TurnOutcome>,
+    is_failed_settled: bool,
+    is_done_settled: bool,
+    is_child: bool,
+) -> SidebarRowStatus {
+    resolve_row_status_with_watching(
+        has_pending,
+        pending_count,
+        is_running,
+        0,
+        unread,
+        is_failed_settled,
+        is_done_settled,
+        is_child,
+    )
+}
+
+/// Resolves the trailing status of a local root row strictly from its own runtime/watch state,
+/// guaranteeing identical rendering whether its child tree is collapsed or expanded (`WO-151`).
+pub(crate) fn resolve_local_root_row_status(
+    thread: &ThreadSummary,
+    store: &WorkbenchStore,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
+) -> SidebarRowStatus {
+    let pref_key = local_thread_pref_key(&thread.id);
+    let own_unread = unread_threads.get(&pref_key).copied();
+    let own_last_outcome = last_turn_outcomes.get(&pref_key).copied();
+    let own_act = classify_local_thread_activity(thread, store, unread_threads);
+    resolve_row_status_with_watching(
+        own_act == Some(ActiveSessionBadge::PendingApproval),
+        thread.pending_interactions.len().max(1),
+        own_act == Some(ActiveSessionBadge::Running),
+        store.active_watch_count_for(&thread.id),
+        own_unread,
+        own_last_outcome == Some(TurnOutcome::Failed)
+            || thread.delegation_phase == Some(DelegationPhase::Failed),
+        thread.state == ThreadRunState::Completed
+            || thread.delegation_phase == Some(DelegationPhase::Succeeded),
+        false,
+    )
 }
 
 /// Returns `true` when the row title should render in `SEMIBOLD` + `theme.text` (`WO-029` §6.1).
@@ -2196,6 +2313,7 @@ pub(crate) fn render_status_slot(
             )
         }
         SidebarRowStatus::Running => Some(render_doing_glint(theme, offline)),
+        SidebarRowStatus::Watching { .. } => Some(render_watching_beacon(theme, offline)),
         SidebarRowStatus::UnreadDone => {
             let color = if offline {
                 theme.text_ghost
@@ -2332,6 +2450,13 @@ pub(crate) fn format_local_sidebar_status_tooltip(
     let elapsed = format_compact_elapsed(&thread.turn_metrics);
     if local_thread_is_running(thread, store) {
         return format_running_sidebar_status(&thread.state, elapsed);
+    }
+    let active_watches = store.active_watch_count_for(&thread.id);
+    if active_watches > 0 {
+        let updated = tooltip_summary(&thread.updated_label);
+        return format!(
+            "监听中（{active_watches} 个活跃 Watch） · 等待子会话完成 · 最近更新 {updated}"
+        );
     }
     let updated = tooltip_summary(&thread.updated_label);
     let is_failed = unread == Some(TurnOutcome::Failed)
@@ -2472,6 +2597,9 @@ pub fn classify_local_thread_activity(
     }
     if local_thread_is_running(thread, store) {
         return Some(ActiveSessionBadge::Running);
+    }
+    if store.has_active_watches_for(&thread.id) {
+        return Some(ActiveSessionBadge::Watching);
     }
     match unread_threads.get(&local_thread_pref_key(&thread.id)).copied() {
         Some(TurnOutcome::Failed) => Some(ActiveSessionBadge::UnreadFailed),
@@ -7365,7 +7493,7 @@ fn render_remote_host_root_row(
     host_idx: usize,
     family_idx: usize,
     node: &SidebarRemoteTreeNode<'_>,
-    activity: Option<ActiveSessionBadge>,
+    _activity: Option<ActiveSessionBadge>,
     sidebar_width: f32,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
@@ -7413,22 +7541,12 @@ fn render_remote_host_root_row(
     let collapsed_chip = collapsed_with_children
         .then(|| ParentChipModel::from_remote_node(node, sidebar_width))
         .flatten();
-    // WO-026 §4.2: when collapsed with children, the Scheme A pill owns descendant signals and
-    // row trailing shows ONLY this parent's own status.
-    let (trailing_pending, trailing_pending_count, trailing_running) = if collapsed_with_children {
-        let own_act = classify_remote_thread_activity(remote, unread_threads);
-        (
-            own_act == Some(ActiveSessionBadge::PendingApproval),
-            remote.pending_interaction_count.max(1),
-            own_act == Some(ActiveSessionBadge::Running),
-        )
-    } else {
-        (
-            activity == Some(ActiveSessionBadge::PendingApproval),
-            remote.pending_interaction_count + node.pending_descendant_count,
-            activity == Some(ActiveSessionBadge::Running),
-        )
-    };
+    // WO-151: row trailing ALWAYS reflects this parent's own status identically whether collapsed
+    // or expanded (when collapsed, the Scheme A pill owns descendant summary signals).
+    let own_act = classify_remote_thread_activity(remote, unread_threads);
+    let trailing_pending = own_act == Some(ActiveSessionBadge::PendingApproval);
+    let trailing_pending_count = remote.pending_interaction_count.max(1);
+    let trailing_running = own_act == Some(ActiveSessionBadge::Running);
     let status_line =
         format_remote_sidebar_status_tooltip(remote, active_thread, own_last_outcome, own_unread);
     let mut tooltip = format!(
@@ -8545,7 +8663,7 @@ fn render_local_root_row(
     store: &WorkbenchStore,
     node: &SidebarTreeNode<'_>,
     workspace_name: &str,
-    activity: Option<ActiveSessionBadge>,
+    _activity: Option<ActiveSessionBadge>,
     sidebar_width: f32,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
@@ -8590,22 +8708,6 @@ fn render_local_root_row(
     let collapsed_chip = collapsed_with_children
         .then(|| ParentChipModel::from_local_node(node, sidebar_width))
         .flatten();
-    // WO-026 §4.2: when collapsed with children, the Scheme A pill owns descendant signals and
-    // row trailing shows ONLY this parent's own status.
-    let (trailing_pending, trailing_pending_count, trailing_running) = if collapsed_with_children {
-        let own_act = classify_local_thread_activity(thread, store, unread_threads);
-        (
-            own_act == Some(ActiveSessionBadge::PendingApproval),
-            thread.pending_interactions.len().max(1),
-            own_act == Some(ActiveSessionBadge::Running),
-        )
-    } else {
-        (
-            activity == Some(ActiveSessionBadge::PendingApproval),
-            thread.pending_interactions.len() + node.pending_descendant_count,
-            activity == Some(ActiveSessionBadge::Running),
-        )
-    };
     let status_line =
         format_local_sidebar_status_tooltip(thread, store, own_last_outcome, own_unread);
     let mut tooltip = format!(
@@ -8646,17 +8748,10 @@ fn render_local_root_row(
         tooltip.push_str(&format!("\n{} · {}", wt.branch, wt.path));
     }
 
-    let row_status = resolve_row_status(
-        trailing_pending,
-        trailing_pending_count,
-        trailing_running,
-        own_unread,
-        own_last_outcome == Some(TurnOutcome::Failed)
-            || thread.delegation_phase == Some(DelegationPhase::Failed),
-        thread.state == ThreadRunState::Completed
-            || thread.delegation_phase == Some(DelegationPhase::Succeeded),
-        false,
-    );
+    // WO-151: row trailing ALWAYS reflects this parent's own runtime/watch state identically
+    // whether collapsed or expanded (no collapsed=Idle vs expanded=Running flip-flop).
+    let row_status =
+        resolve_local_root_row_status(thread, store, unread_threads, last_turn_outcomes);
     let title_bold = is_selected || row_title_needs_attention(row_status, own_unread);
 
     let thread_ref = thread.to_reference();
@@ -9028,10 +9123,11 @@ fn render_local_child_row(
     let harness_icon =
         SidebarHarnessIcon::from_harness_and_model(thread.harness, thread.model_id.as_deref());
     let own_activity = classify_local_thread_activity(thread, store, unread_threads);
-    let row_status = resolve_row_status(
+    let row_status = resolve_row_status_with_watching(
         own_activity == Some(ActiveSessionBadge::PendingApproval),
         thread.pending_interactions.len().max(1),
         own_activity == Some(ActiveSessionBadge::Running),
+        store.active_watch_count_for(&thread.id),
         own_unread,
         own_last_outcome == Some(TurnOutcome::Failed)
             || thread.delegation_phase == Some(DelegationPhase::Failed),
@@ -9043,7 +9139,9 @@ fn render_local_child_row(
         theme.text
     } else if matches!(
         row_status,
-        SidebarRowStatus::Running | SidebarRowStatus::Pending { .. }
+        SidebarRowStatus::Running
+            | SidebarRowStatus::Pending { .. }
+            | SidebarRowStatus::Watching { .. }
     ) {
         theme.text_muted
     } else {
@@ -14116,6 +14214,7 @@ mod tests {
             harness_defaults: BTreeMap::new(),
             long_session_policy: Default::default(),
             long_session_enabled_threads: Vec::new(),
+            active_watch_counts: BTreeMap::new(),
             mcp_bridge: Default::default(),
         });
 
@@ -16173,6 +16272,123 @@ mod tests {
                 "context menu must preserve action `{required_id}`"
             );
         }
+    }
+
+    #[test]
+    fn wo_151_watching_state_consistent_collapsed_expanded_priority_filter_and_tooltip() {
+        let mut store = WorkbenchStore::empty_state();
+        let ws = WorkspaceProject::from_local_path("ws-1", r"D:\wo-151");
+        store.workspaces = vec![ws.clone()];
+        store.active_workspace_id = ws.id.clone();
+
+        let mut parent = make_thread("parent-151", None, None);
+        parent.state = ThreadRunState::Completed;
+        parent.updated_label = "刚刚".into();
+
+        let mut child = make_thread("child-151", Some("parent-151"), Some(DelegationPhase::Accepted));
+        child.state = ThreadRunState::Running {
+            action_summary: "executing subtask".into(),
+        };
+        store.threads = vec![parent.clone(), child.clone()];
+        store.apply_thread_watch_count_updated("parent-151".into(), 2);
+
+        let empty_unread = BTreeMap::new();
+        let empty_outcomes = BTreeMap::new();
+
+        // 1. Direct activity classifies Completed/Idle supervisor with active Watches as `Watching`.
+        assert_eq!(
+            classify_local_thread_activity(&parent, &store, &empty_unread),
+            Some(ActiveSessionBadge::Watching)
+        );
+        assert!(is_local_thread_active_for_filter(&parent, &store));
+
+        // 2. Priority invariant: Pending > Running > Watching > UnreadFailed > UnreadDone > Idle.
+        assert_eq!(
+            resolve_row_status_with_watching(true, 1, false, 2, None, false, true, false),
+            SidebarRowStatus::Pending { count: 1 }
+        );
+        assert_eq!(
+            resolve_row_status_with_watching(false, 0, true, 2, None, false, false, false),
+            SidebarRowStatus::Running
+        );
+        assert_eq!(
+            resolve_row_status_with_watching(
+                false,
+                0,
+                false,
+                2,
+                Some(TurnOutcome::Done),
+                false,
+                true,
+                false
+            ),
+            SidebarRowStatus::Watching { count: 2 }
+        );
+
+        // 3. Root row status is strictly `Watching { count: 2 }` identically whether collapsed OR expanded.
+        let collapsed_set: BTreeSet<String> = ["parent-151".to_string()].into_iter().collect();
+        let expanded_set = BTreeSet::new();
+        let empty_set = BTreeSet::new();
+        let proj_collapsed = build_sidebar_projection_with_unread(
+            &store,
+            &collapsed_set,
+            &SidebarHostFilter::Local,
+            &empty_set,
+            &[],
+            &empty_set,
+            &empty_set,
+            &empty_unread,
+        );
+        let proj_expanded = build_sidebar_projection_with_unread(
+            &store,
+            &expanded_set,
+            &SidebarHostFilter::Local,
+            &empty_set,
+            &[],
+            &empty_set,
+            &empty_set,
+            &empty_unread,
+        );
+        let SidebarWorkspaceSection::Local(ws_collapsed) = &proj_collapsed.workspaces[0] else {
+            panic!("expected local workspace section");
+        };
+        let SidebarWorkspaceSection::Local(ws_expanded) = &proj_expanded.workspaces[0] else {
+            panic!("expected local workspace section");
+        };
+        let root_collapsed = &ws_collapsed.families[0].family.root;
+        let root_expanded = &ws_expanded.families[0].family.root;
+        assert!(root_collapsed.collapsed);
+        assert!(!root_expanded.collapsed);
+        assert_eq!(
+            resolve_local_root_row_status(root_collapsed.thread, &store, &empty_unread, &empty_outcomes),
+            SidebarRowStatus::Watching { count: 2 }
+        );
+        assert_eq!(
+            resolve_local_root_row_status(root_expanded.thread, &store, &empty_unread, &empty_outcomes),
+            SidebarRowStatus::Watching { count: 2 }
+        );
+
+        // 4. Tooltip explicitly displays "监听中" with active Watch count.
+        let tip = format_local_sidebar_status_tooltip(&parent, &store, None, None);
+        assert!(
+            tip.contains("监听中（2 个活跃 Watch）"),
+            "unexpected watching tooltip: {tip}"
+        );
+
+        // 5. Once watches drop to 0, parent cleanly returns to Idle (or UnreadDone when unread).
+        store.apply_thread_watch_count_updated("parent-151".into(), 0);
+        assert!(!store.has_active_watches_for("parent-151"));
+        assert!(!is_local_thread_active_for_filter(&parent, &store));
+        assert_eq!(
+            resolve_local_root_row_status(&parent, &store, &empty_unread, &empty_outcomes),
+            SidebarRowStatus::Idle
+        );
+        let mut unread = BTreeMap::new();
+        unread.insert(local_thread_pref_key("parent-151"), TurnOutcome::Done);
+        assert_eq!(
+            resolve_local_root_row_status(&parent, &store, &unread, &empty_outcomes),
+            SidebarRowStatus::UnreadDone
+        );
     }
 
     #[test]

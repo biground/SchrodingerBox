@@ -984,7 +984,8 @@ fn wo080_pi_thinking_and_tool_activity_delay_termination() {
                 && matches!(
                     item,
                     TranscriptItem::UserMessage { content, .. }
-                        if is_watch_wake_user_message(content)
+                        if is_child_stall_check_user_message(content)
+                            || is_watch_wake_user_message(content)
                 )
         },
     );
@@ -993,7 +994,7 @@ fn wo080_pi_thinking_and_tool_activity_delay_termination() {
         "continuous thinking/tool updates must keep Pi child alive without false stall alert"
     );
 
-    // Stop emitting updates -> Pi child stalls and notifies parent!
+    // Stop emitting updates -> Pi child sends non-terminal Stall Notice (child stays alive, WO-C)!
     let pi_stall = wait_for_prompt_submitted(
         &handle_pi,
         &mut guard_pi,
@@ -1003,15 +1004,15 @@ fn wo080_pi_thinking_and_tool_activity_delay_termination() {
                 && matches!(
                     item,
                     TranscriptItem::UserMessage { content, .. }
-                        if is_watch_wake_user_message(content)
+                        if is_child_stall_check_user_message(content)
                 )
         },
     );
     assert!(
         pi_stall.is_some(),
-        "Pi child must trigger terminal watch after falling silent"
+        "Pi child must emit non-terminal stall notice after falling silent"
     );
-    // Wait for parent's Pi turn triggered by the terminal watch to finish so the mock server has
+    // Wait for parent's Pi turn triggered by the stall notice to finish so the mock server has
     // definitely received the `prompt` frame over the pipe.
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
@@ -1031,7 +1032,7 @@ fn wo080_pi_thinking_and_tool_activity_delay_termination() {
             .lock()
             .unwrap()
             .iter()
-            .any(|(tid, txt)| tid == &pi_parent.id && is_watch_wake_user_message(txt))
+            .any(|(tid, txt)| tid == &pi_parent.id && is_child_stall_check_user_message(txt))
     );
     handle_pi.shutdown();
     pi_mock.close_all_writers();
@@ -1145,16 +1146,17 @@ fn wo080_agy_thought_activity_delays_termination() {
                 && matches!(
                     item,
                     TranscriptItem::UserMessage { content, .. }
-                        if is_watch_wake_user_message(content)
+                        if is_child_stall_check_user_message(content)
+                            || is_watch_wake_user_message(content)
                 )
         },
     );
     assert!(
         premature_agy.is_none(),
-        "active agy thought chunks must prevent premature terminal watch"
+        "active agy thought chunks must prevent premature stall notice"
     );
 
-    // Now let agy child sit silent -> must trigger terminal watch!
+    // Now let agy child sit silent -> must emit non-terminal stall notice (child stays alive, WO-C)!
     let agy_stall = wait_for_prompt_submitted(
         &handle_agy,
         &mut guard_agy,
@@ -1164,13 +1166,13 @@ fn wo080_agy_thought_activity_delays_termination() {
                 && matches!(
                     item,
                     TranscriptItem::UserMessage { content, .. }
-                        if is_watch_wake_user_message(content)
+                        if is_child_stall_check_user_message(content)
                 )
         },
     );
     assert!(
         agy_stall.is_some(),
-        "agy child must trigger terminal watch after falling silent"
+        "agy child must emit non-terminal stall notice after falling silent"
     );
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
@@ -1190,7 +1192,7 @@ fn wo080_agy_thought_activity_delays_termination() {
             .lock()
             .unwrap()
             .iter()
-            .any(|(tid, txt)| tid == &agy_parent.id && is_watch_wake_user_message(txt))
+            .any(|(tid, txt)| tid == &agy_parent.id && is_child_stall_check_user_message(txt))
     );
     handle_agy.shutdown();
     agy_mock.close_all_writers();
@@ -1287,17 +1289,13 @@ fn wo080_terminated_child_notifies_busy_parent_once_when_idle() {
     };
     let watch_id = registered.record().id.clone();
     let mut observed = false;
-    let mut stopped = false;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        assert!(Instant::now() < deadline, "child failed to stop");
+        assert!(Instant::now() < deadline, "child failed to emit StallNotified");
         match wait_event(&handle, &mut guard).event {
             CoreEvent::PromptSubmitted { .. } => panic!("busy parent was interrupted"),
-            CoreEvent::TurnStopped { updated_thread, .. } => {
-                assert!(observed);
-                assert_eq!(updated_thread.id, child_thread.id);
-                assert!(!updated_thread.state.is_running());
-                stopped = true;
+            CoreEvent::TurnStopped { .. } => {
+                panic!("WO-C default watchdog must NEVER auto-terminate a silent child")
             }
             CoreEvent::WatchdogStatusUpdated { alerts } => {
                 if let Some(alert) = alerts.iter().find(|a| a.thread_id == child_thread.id) {
@@ -1305,25 +1303,39 @@ fn wo080_terminated_child_notifies_busy_parent_once_when_idle() {
                     assert_eq!(alert.parent_thread_id.as_ref(), Some(&parent_thread.id));
                     match alert.phase {
                         WatchdogEntryPhase::Observing { .. } => observed = true,
-                        WatchdogEntryPhase::Terminated => {
-                            assert!(stopped);
+                        WatchdogEntryPhase::StallNotified => {
+                            assert!(observed);
                             break;
                         }
-                        _ => panic!("unexpected child phase"),
+                        _ => panic!("unexpected child phase: {:?}", alert.phase),
                     }
                 }
             }
             _ => {}
         }
     }
+    // Formal Watch MUST still remain Armed while child is alive!
+    let watch_still_armed = handle
+        .control()
+        .call(
+            ControlRequest::GetWatch {
+                watch_id: watch_id.clone(),
+            },
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    assert!(matches!(
+        watch_still_armed,
+        ControlResponse::Watch(Some(w)) if w.state == WatchState::Armed
+    ));
     assert_eq!(
         mock.prompt_count_matching(
-            |tid, txt| tid == parent_native_tid && is_watch_wake_user_message(txt)
+            |tid, txt| tid == parent_native_tid && is_child_stall_check_user_message(txt)
         ),
         0
     );
 
-    // 3. Complete parent's active turn -> queued terminal watch must be delivered immediately!
+    // 3. Complete parent's active turn -> queued non-terminal Stall Notice drains once!
     mock.emit(serde_json::json!({
         "method": "turn/completed",
         "params": {
@@ -1345,14 +1357,34 @@ fn wo080_terminated_child_notifies_busy_parent_once_when_idle() {
                 && matches!(
                     item,
                     TranscriptItem::UserMessage { content, .. }
-                        if is_watch_wake_user_message(content)
+                        if is_child_stall_check_user_message(content)
                 )
         },
     );
-    let (_, item, origin) = delivered.expect("terminal notification after parent becomes idle");
-    assert!(matches!(origin, SubmitOrigin::WatchWake { watch_ids } if watch_ids == vec![watch_id]));
+    let (_, item, origin) = delivered.expect("stall notice after parent becomes idle");
+    assert!(matches!(origin, SubmitOrigin::WatchWake { watch_ids } if watch_ids.is_empty()));
     assert!(matches!(item, TranscriptItem::UserMessage { content, .. }
-        if content.contains("自动终止") && content.contains(&child_thread.id) && !content.contains("thread_read")));
+        if content.contains(&child_thread.id) && content.contains("thread_read")));
+    assert!(wait_for_thread_running(
+        &handle,
+        &mut guard,
+        &parent_thread.id,
+        Duration::from_secs(3)
+    ));
+
+    // Complete parent's inspection turn, then let the STILL-ALIVE child finish normally ->
+    // formal `[workbench thread watch]` MUST still be delivered for the original `watch_id`!
+    mock.emit(serde_json::json!({
+        "method": "turn/completed",
+        "params": {
+            "threadId": parent_native_tid,
+            "turn": {
+                "id": format!("turn-{parent_native_tid}-3"),
+                "status": "completed",
+                "durationMs": 20
+            }
+        }
+    }));
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if let CoreEvent::ThreadStateUpdated {
@@ -1366,15 +1398,72 @@ fn wo080_terminated_child_notifies_busy_parent_once_when_idle() {
         }
     }
 
+    let child_native_tid = "codex-stall-thr-2".to_string();
+    mock.emit(serde_json::json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": child_native_tid,
+            "turnId": format!("turn-{child_native_tid}-2"),
+            "item": {
+                "type": "agentMessage",
+                "id": "msg-child-later-done",
+                "text": "completed after stall notice"
+            }
+        }
+    }));
+    mock.emit(serde_json::json!({
+        "method": "turn/completed",
+        "params": {
+            "threadId": child_native_tid,
+            "turn": {
+                "id": format!("turn-{child_native_tid}-2"),
+                "status": "completed",
+                "durationMs": 80
+            }
+        }
+    }));
+    let (_, formal_item, formal_origin) = wait_for_prompt_submitted(
+        &handle,
+        &mut guard,
+        Duration::from_secs(3),
+        |thr, item, _| {
+            thr.id == parent_thread.id
+                && matches!(
+                    item,
+                    TranscriptItem::UserMessage { content, .. }
+                        if is_watch_wake_user_message(content)
+                )
+        },
+    )
+    .expect("original Watch must still deliver formal wake when child completes");
+    assert!(matches!(
+        formal_origin,
+        SubmitOrigin::WatchWake { watch_ids } if watch_ids == vec![watch_id]
+    ));
+    assert!(matches!(
+        formal_item,
+        TranscriptItem::UserMessage { content, .. }
+            if content.contains(&child_thread.id) && content.contains("succeeded")
+    ));
+    // Wait until async Codex `turn/start` for the formal wake is accepted on the mock transport.
+    assert!(wait_for_thread_running(
+        &handle,
+        &mut guard,
+        &parent_thread.id,
+        Duration::from_secs(3)
+    ));
+
+    assert_eq!(
+        mock.prompt_count_matching(
+            |tid, txt| tid == parent_native_tid && is_child_stall_check_user_message(txt)
+        ),
+        1
+    );
     assert_eq!(
         mock.prompt_count_matching(
             |tid, txt| tid == parent_native_tid && is_watch_wake_user_message(txt)
         ),
         1
-    );
-    assert_eq!(
-        mock.prompt_count_matching(|_, txt| is_child_stall_check_user_message(txt)),
-        0
     );
     handle.shutdown();
     mock.close_writer();
@@ -1554,13 +1643,14 @@ fn wo028_excludes_listening_state_armed_watch_active_sub_delegation_and_pending_
                 && matches!(
                     item,
                     TranscriptItem::UserMessage { content, .. }
-                        if is_watch_wake_user_message(content)
+                        if is_child_stall_check_user_message(content)
+                            || is_watch_wake_user_message(content)
                 )
         },
     );
     assert!(
         false_alarm.is_none(),
-        "listening child (armed watch) and pending-approval child must NEVER trigger terminal watch"
+        "listening child (armed watch) and pending-approval child must NEVER trigger stall notice"
     );
 
     // Cancel child_a's watch on grandchild -> child_a leaves listening state, stays silent -> NOW fires!
@@ -1583,16 +1673,29 @@ fn wo028_excludes_listening_state_armed_watch_active_sub_delegation_and_pending_
                 && matches!(
                     item,
                     TranscriptItem::UserMessage { content, .. }
-                        if is_watch_wake_user_message(content)
+                        if is_child_stall_check_user_message(content)
                 )
         },
     )
     .expect(
-        "child_a must trigger terminal watch after leaving listening state and remaining silent",
+        "child_a must trigger stall notice after leaving listening state and remaining silent",
     );
     if let TranscriptItem::UserMessage { content, .. } = after_listen_item {
         assert!(content.contains(&format!("thread://{}", child_a.id)));
         assert!(!content.contains(&format!("thread://{}", child_b.id)));
+    }
+    // Let parent's stall-check inspection turn finish so child_b's stall notice can drain cleanly.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let CoreEvent::ThreadStateUpdated {
+            thread_id,
+            state: ThreadRunState::Completed,
+            ..
+        } = wait_event(&handle, &mut guard).event
+            && thread_id == parent_thread.id
+        {
+            break;
+        }
     }
 
     // Resolve child_b's approval -> child_b leaves NeedsAttention; must NOT fire immediately,
@@ -1614,11 +1717,11 @@ fn wo028_excludes_listening_state_armed_watch_active_sub_delegation_and_pending_
                 && matches!(
                     item,
                     TranscriptItem::UserMessage { content, .. }
-                        if is_watch_wake_user_message(content)
+                        if is_child_stall_check_user_message(content)
                 )
         },
     )
-    .expect("child_b must trigger terminal watch after approval resolves and it stays silent");
+    .expect("child_b must trigger stall notice after approval resolves and it stays silent");
     if let TranscriptItem::UserMessage { content, .. } = after_approve_item {
         assert!(content.contains(&format!("thread://{}", child_b.id)));
     }
@@ -1975,8 +2078,20 @@ fn wo080_interrupt_ack_alone_does_not_terminate_or_notify() {
     worker
         .native_to_local_thread
         .insert("nat-child".into(), id.clone());
+    // Explicit opt-in legacy auto-termination requires both `auto_terminate_stalled_child = true`
+    // AND an explicit `WatchdogJudgeVerdict::Stalled` verdict (`WO-151` / WO-C).
+    worker.watchdog.auto_terminate_stalled_child = true;
     worker.watchdog.window = Duration::ZERO;
     worker.check_stalled_child_threads(now);
+    let (tx, rx) = flume::bounded(1);
+    tx.send(WatchdogJudgeVerdict::Stalled).unwrap();
+    worker.watchdog.states.insert(
+        id.clone(),
+        WatchdogObservationState::Judging {
+            deadline: Instant::now() + Duration::from_secs(20),
+            result: rx,
+        },
+    );
     worker.check_stalled_child_threads(now);
     let interrupted = events.recv_timeout(Duration::from_millis(500)).unwrap();
     assert!(worker.has_active_foreground_turn(&id));
@@ -2146,16 +2261,240 @@ fn wo080_judge_working_resets_and_late_stalled_result_is_discarded() {
             },
         );
         if working {
-            tx.send(true).unwrap();
+            tx.send(WatchdogJudgeVerdict::Working).unwrap();
         } else {
             worker.record_child_turn_activity(&id);
-            assert!(tx.send(false).is_err());
+            assert!(tx.send(WatchdogJudgeVerdict::Stalled).is_err());
         }
         worker.check_stalled_child_threads(unix_epoch_ms());
         assert!(worker.watchdog.states.is_empty());
         assert!(worker.watchdog.alerts.is_empty());
         assert!(worker.child_turn_last_activity_at[&id].elapsed() < Duration::from_secs(60));
     }
+}
+
+#[test]
+fn wo151_c_default_watchdog_sends_single_stall_notice_preserves_child_and_watch_zero_sleep() {
+    let (mut worker, child_id, _, delegation) = worker_with_subdelegation();
+    let now = unix_epoch_ms();
+    mark_terminal(
+        &mut worker.db,
+        &delegation,
+        DelegationPhase::Succeeded,
+        None,
+        None,
+        now,
+    )
+    .unwrap();
+    let parent_id = worker
+        .db
+        .get_thread_metadata(&child_id, now)
+        .unwrap()
+        .unwrap()
+        .parent_thread_id
+        .unwrap();
+    let watch = register_watch(
+        &mut worker.db,
+        &RegisterWatchRequest {
+            delegation_request_id: None,
+            target_thread_id: child_id.clone(),
+            target_host_id: None,
+            notify_thread_id: parent_id.clone(),
+            timeout_ms: None,
+        },
+        None,
+        now,
+    )
+    .unwrap()
+    .record()
+    .clone();
+
+    // Default WatchdogConfig: 300s silence + 30s observation, auto_terminate_stalled_child = false.
+    let cfg = WatchdogConfig::default();
+    assert!(!cfg.auto_terminate_stalled_child);
+    worker.set_watchdog_config(cfg);
+
+    let t0 = Instant::now();
+    worker.record_child_turn_activity_at(&child_id, t0);
+
+    // 1. 2 hours of continuous periodic activity (every 200s < 300s) MUST NEVER trigger any alert.
+    for step in 1..=36 {
+        let tick = t0 + Duration::from_secs(step * 200);
+        worker.check_stalled_child_threads_at(tick, now);
+        assert!(worker.watchdog.alerts.is_empty());
+        worker.record_child_turn_activity_at(&child_id, tick);
+    }
+
+    // 2. Child goes silent for 300s -> enters Observing (remaining 30s).
+    let silent_start = t0 + Duration::from_secs(36 * 200);
+    worker.check_stalled_child_threads_at(silent_start + Duration::from_secs(300), now);
+    assert_eq!(
+        worker.watchdog.alerts[&child_id].phase,
+        WatchdogEntryPhase::Observing { remaining_secs: 30 }
+    );
+
+    // 3. 30s observation elapses with process still alive -> StallNotified ONCE, child stays running,
+    //    formal Watch remains Armed, and stall notice is queued for parent!
+    worker.check_stalled_child_threads_at(silent_start + Duration::from_secs(330), now);
+    assert_eq!(
+        worker.watchdog.alerts[&child_id].phase,
+        WatchdogEntryPhase::StallNotified
+    );
+    assert!(worker.has_active_foreground_turn(&child_id));
+    assert!(worker.watchdog.stall_notified.contains(&child_id));
+    assert!(worker.watchdog.has_pending_stall_notices());
+    assert_eq!(
+        get_watch(&worker.db, &watch.id).unwrap().unwrap().state,
+        WatchState::Armed
+    );
+
+    // Subsequent ticks do NOT re-enter Observing or emit duplicate notices while already notified.
+    worker.check_stalled_child_threads_at(silent_start + Duration::from_secs(900), now);
+    assert_eq!(
+        worker.watchdog.alerts[&child_id].phase,
+        WatchdogEntryPhase::StallNotified
+    );
+
+    // 4. Child resumes activity -> clears StallNotified alert, resets one-shot flag, prunes queued notice!
+    worker.record_child_turn_activity_at(&child_id, silent_start + Duration::from_secs(950));
+    assert!(worker.watchdog.alerts.is_empty());
+    assert!(!worker.watchdog.stall_notified.contains(&child_id));
+    assert!(!worker.watchdog.has_pending_stall_notices());
+    assert_eq!(
+        get_watch(&worker.db, &watch.id).unwrap().unwrap().state,
+        WatchState::Armed
+    );
+
+    // 5. Child genuinely completes later -> original Watch settles cleanly as PendingDelivery(Succeeded).
+    worker.active_turns.remove(&child_id);
+    worker.clear_child_turn_activity(&child_id);
+    worker
+        .db
+        .update_thread_state_and_metrics(
+            &child_id,
+            &ThreadRunState::Completed,
+            &TurnMetrics::empty(),
+            now + 1000,
+        )
+        .unwrap();
+    worker.on_target_thread_terminal(&child_id, WatchTerminalOutcome::Succeeded, None, now + 1000);
+    let settled = get_watch(&worker.db, &watch.id).unwrap().unwrap();
+    assert_eq!(settled.state, WatchState::PendingDelivery);
+    assert_eq!(
+        settled.terminal_outcome,
+        Some(WatchTerminalOutcome::Succeeded)
+    );
+}
+
+#[test]
+fn wo151_c_judge_indeterminate_or_timeout_never_terminates_child_even_with_opt_in() {
+    for case in ["indeterminate", "timeout", "disconnected"] {
+        let (mut worker, child_id, _, delegation) = worker_with_subdelegation();
+        let now = unix_epoch_ms();
+        mark_terminal(
+            &mut worker.db,
+            &delegation,
+            DelegationPhase::Succeeded,
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+        let parent_id = worker
+            .db
+            .get_thread_metadata(&child_id, now)
+            .unwrap()
+            .unwrap()
+            .parent_thread_id
+            .unwrap();
+        let watch = register_watch(
+            &mut worker.db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child_id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent_id,
+                timeout_ms: None,
+            },
+            None,
+            now,
+        )
+        .unwrap()
+        .record()
+        .clone();
+
+        // Even if opt-in auto-termination is enabled, missing/indeterminate/timed-out judge MUST
+        // NEVER kill the child and MUST fall back to non-terminal StallNotified!
+        worker.watchdog.auto_terminate_stalled_child = true;
+        let t0 = Instant::now();
+        worker.record_child_turn_activity_at(&child_id, t0);
+        let check_tick = t0 + Duration::from_secs(400);
+
+        let (tx, rx) = flume::bounded(1);
+        let deadline = match case {
+            "indeterminate" => {
+                tx.send(WatchdogJudgeVerdict::Indeterminate).unwrap();
+                check_tick + Duration::from_secs(20)
+            }
+            "timeout" => check_tick,
+            "disconnected" => {
+                drop(tx);
+                check_tick + Duration::from_secs(20)
+            }
+            _ => unreachable!(),
+        };
+        worker.watchdog.states.insert(
+            child_id.clone(),
+            WatchdogObservationState::Judging {
+                deadline,
+                result: rx,
+            },
+        );
+
+        worker.check_stalled_child_threads_at(check_tick, now);
+        assert_eq!(
+            worker.watchdog.alerts[&child_id].phase,
+            WatchdogEntryPhase::StallNotified,
+            "case={case} must fall back to StallNotified, never Terminated"
+        );
+        assert!(worker.has_active_foreground_turn(&child_id));
+        assert_eq!(
+            get_watch(&worker.db, &watch.id).unwrap().unwrap().state,
+            WatchState::Armed
+        );
+    }
+}
+
+#[test]
+fn wo151_c_long_session_auto_compacting_excluded_from_stall_check() {
+    let (mut worker, child_id, _, delegation) = worker_with_subdelegation();
+    let now = unix_epoch_ms();
+    mark_terminal(
+        &mut worker.db,
+        &delegation,
+        DelegationPhase::Succeeded,
+        None,
+        None,
+        now,
+    )
+    .unwrap();
+    worker.long_session_states.insert(
+        child_id.clone(),
+        long_session::LongSessionRuntimeState {
+            phase: LongSessionPhase::Compacting {
+                usage_permille: 850,
+            },
+            auto_compacting: true,
+            ..Default::default()
+        },
+    );
+    let t0 = Instant::now();
+    worker.record_child_turn_activity_at(&child_id, t0);
+    worker.check_stalled_child_threads_at(t0 + Duration::from_secs(600), now);
+    assert!(
+        worker.watchdog.alerts.is_empty(),
+        "long-session auto-compacting child must not trigger stall alerts"
+    );
 }
 
 #[test]

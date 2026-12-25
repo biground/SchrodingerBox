@@ -6331,3 +6331,295 @@ fn wo_093_b4_steer_stop_no_ghost_restart_and_non_fallback_error_keeps_turn_alive
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo151_b_watched_codex_disconnect_auto_reconciles_readonly_without_resend() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicUsize;
+
+    for native_has_completed_turn in [true, false] {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-wo151-codex-{}-{}-{}",
+            native_has_completed_turn,
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let child_turn_starts = Arc::new(AtomicUsize::new(0));
+        let read_calls = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+
+        let spawn_f = Arc::clone(&spawn_count);
+        let child_turns_f = Arc::clone(&child_turn_starts);
+        let reads_f = Arc::clone(&read_calls);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let nth = spawn_f.fetch_add(1, Ordering::SeqCst) + 1;
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let child_turns = Arc::clone(&child_turns_f);
+            let reads = Arc::clone(&reads_f);
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let mut thread_seq = 0usize;
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": {
+                                    "userAgent": "mock/wo151",
+                                    "codexHome": "C:\\codex",
+                                    "platformFamily": "windows",
+                                    "platformOs": "windows"
+                                }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => {
+                            thread_seq += 1;
+                            let nat_id = if nth == 1 && thread_seq == 1 {
+                                "codex-wo151-child"
+                            } else {
+                                "codex-wo151-parent"
+                            };
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "thread": { "id": nat_id }, "model": "gpt-6" }
+                                }),
+                            );
+                        }
+                        "turn/start" => {
+                            let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                            if tid == "codex-wo151-child" {
+                                child_turns.fetch_add(1, Ordering::SeqCst);
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": id.unwrap(),
+                                        "result": { "turn": { "id": "turn-child-1", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/started",
+                                        "params": { "threadId": tid, "turn": { "id": "turn-child-1", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                // Crash/disconnect immediately mid-turn!
+                                break;
+                            }
+                            // Parent wake turn completes immediately.
+                            let wake_turn_id = "turn-parent-wake-1";
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": wake_turn_id, "status": "inProgress" } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": tid,
+                                        "turn": { "id": wake_turn_id, "status": "completed" }
+                                    }
+                                }),
+                            );
+                        }
+                        "thread/read" => {
+                            let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                            let include = msg["params"]["includeTurns"].as_bool().unwrap_or(false);
+                            reads.lock().unwrap().push((tid.clone(), include));
+                            let turns = if native_has_completed_turn {
+                                serde_json::json!([
+                                    {
+                                        "id": "turn-child-1",
+                                        "status": "completed",
+                                        "durationMs": 80,
+                                        "items": [
+                                            {
+                                                "id": "u-c1",
+                                                "type": "userMessage",
+                                                "content": [{ "type": "text", "text": "watched child job" }]
+                                            },
+                                            {
+                                                "id": "a-c1",
+                                                "type": "agentMessage",
+                                                "text": "native completed answer"
+                                            }
+                                        ]
+                                    }
+                                ])
+                            } else {
+                                serde_json::json!([])
+                            };
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "thread": { "id": tid, "turns": turns } }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory,
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\Projects\wo151-codex-watch".into(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::CreateThread {
+                workspace_id: ws_id.clone(),
+                title: "parent".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                native_session_id: None,
+            })
+            .unwrap();
+        let parent_tid = loop {
+            if let CoreEvent::ThreadCreated { thread, .. } = wait_event(&handle, &mut guard).event {
+                break thread.id;
+            }
+        };
+
+        handle
+            .try_send(UiCommand::CreateThread {
+                workspace_id: ws_id.clone(),
+                title: "child".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                native_session_id: None,
+            })
+            .unwrap();
+        let child_tid = loop {
+            if let CoreEvent::ThreadCreated { thread, .. } = wait_event(&handle, &mut guard).event {
+                break thread.id;
+            }
+        };
+
+        // Arm Watch BEFORE starting child's turn so disconnect immediately sees a watched thread.
+        let watch_id = handle
+            .control()
+            .register_watch(RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child_tid.clone(),
+                target_host_id: None,
+                notify_thread_id: parent_tid.clone(),
+                timeout_ms: None,
+            })
+            .unwrap()
+            .record()
+            .id
+            .clone();
+
+        // Start child turn -> disconnects mid-turn -> auto read-only `thread/read` reconciles and
+        // delivers terminal watch wake to parent WITHOUT ever resending `turn/start` to child!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id,
+                thread_id: Some(child_tid.clone()),
+                content: "watched child job".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+
+        let expected_outcome = if native_has_completed_turn {
+            WatchTerminalOutcome::Succeeded
+        } else {
+            WatchTerminalOutcome::Interrupted
+        };
+        let mut saw_parent_wake = false;
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            if let CoreEvent::PromptSubmitted {
+                thread,
+                origin: SubmitOrigin::WatchWake { watch_ids },
+                ..
+            } = wait_event(&handle, &mut guard).event
+                && thread.id == parent_tid
+                && watch_ids.contains(&watch_id)
+            {
+                saw_parent_wake = true;
+                break;
+            }
+        }
+        assert!(
+            saw_parent_wake,
+            "watched Codex disconnect must settle and wake parent (completed={native_has_completed_turn})"
+        );
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            if let Some(w) = handle.control().get_watch(&watch_id).unwrap()
+                && w.state == WatchState::Delivered
+            {
+                assert_eq!(w.terminal_outcome, Some(expected_outcome));
+                break;
+            }
+            let _ = wait_event(&handle, &mut guard);
+        }
+        let final_watch = handle.control().get_watch(&watch_id).unwrap().unwrap();
+        assert_eq!(final_watch.state, WatchState::Delivered);
+        assert_eq!(final_watch.terminal_outcome, Some(expected_outcome));
+        assert_eq!(
+            child_turn_starts.load(Ordering::SeqCst),
+            1,
+            "disconnect reconciliation must NEVER resend turn/start to child"
+        );
+        assert_eq!(
+            read_calls.lock().unwrap().as_slice(),
+            &[("codex-wo151-child".to_string(), true)]
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -145,6 +145,8 @@ pub struct CoreRuntimeConfig {
     pub stall_observation_window: Duration,
     pub watchdog_judge: Option<WatchdogJudgeConfig>,
     pub auto_wake_parent: bool,
+    /// Opt-in legacy policy for auto-terminating stalled child sessions; defaults to `false` (`WO-151`).
+    pub auto_terminate_stalled_child: bool,
     /// Optional override for agy's native home directory containing `.gemini/antigravity-cli`
     /// (`conversation_summaries.db`, `brain/<sid>/.system_generated/logs/transcript.jsonl`).
     pub agy_native_home: Option<PathBuf>,
@@ -186,6 +188,7 @@ impl Default for CoreRuntimeConfig {
             stall_observation_window: DEFAULT_STALL_OBSERVATION_WINDOW,
             watchdog_judge: None,
             auto_wake_parent: true,
+            auto_terminate_stalled_child: false,
             agy_native_home: None,
             agy_wake_poll_interval: DEFAULT_AGY_WAKE_POLL_INTERVAL,
             agy_wake_expect_timeout: DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
@@ -256,6 +259,7 @@ impl CoreRuntimeConfig {
         self.stall_observation_window = Duration::from_secs(config.observation_secs);
         self.watchdog_judge = config.judge;
         self.auto_wake_parent = config.auto_wake_parent;
+        self.auto_terminate_stalled_child = config.auto_terminate_stalled_child;
         self
     }
 
@@ -1184,6 +1188,12 @@ pub enum CoreEvent {
         thread_id: String,
         state: ThreadRunState,
         turn_metrics: TurnMetrics,
+    },
+    /// Authoritative count of active (`Armed` / `PendingDelivery`) watches waiting to notify
+    /// `thread_id` (`WO-151`), driving the independent "监听中 (Watching)" parent status.
+    ThreadWatchCountUpdated {
+        thread_id: String,
+        active_watch_count: usize,
     },
     /// Incremental elapsed-time or token-usage update for the 11 DIP composer status row.
     TurnMetricsUpdated {

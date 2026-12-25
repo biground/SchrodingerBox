@@ -24,8 +24,8 @@ use crate::model::{
 use crate::peer::normalize_sha256_hex;
 use crate::store::{StoreError, WorkbenchDb};
 use crate::watch::{
-    InitialTerminalSnapshot, RegisterWatchRequest, WatchListFilter, WatchState,
-    WatchTerminalOutcome, list_watches, normalize_watch_timeout_ms, register_watch,
+    InitialTerminalSnapshot, RegisterWatchRequest, WATCH_TIMEOUT_DEPRECATION_WARNING,
+    WatchListFilter, WatchState, WatchTerminalOutcome, list_watches, register_watch,
 };
 
 /// Default UTF-8 byte budget for `thread_read` (`view = "result"`, `16 KiB`).
@@ -343,9 +343,10 @@ fn handle_delegate_start(
     };
 
     // Validate optional watch arguments upfront before registering delegation.
-    if let Err(msg) = parse_delegate_watch_option(arguments) {
-        return invalid_arg_error(caller, &msg);
-    }
+    let watch_opt = match parse_delegate_watch_option(arguments) {
+        Ok(opt) => opt,
+        Err(msg) => return invalid_arg_error(caller, &msg),
+    };
 
     // V3-07: Strictly validate optional `--worktree <branch> [--base <ref>]` arguments and
     // hard-enforce `projects.worktree_policy == forbid` for local delegations before registering.
@@ -422,7 +423,7 @@ fn handle_delegate_start(
         Ok(outcome) => {
             let deduplicated = matches!(outcome, RegisterDelegationOutcome::Deduplicated(_));
             let record = outcome.record();
-            CodexDynamicToolCallResponse::ok_json(&json!({
+            let mut body = json!({
                 "ok": true,
                 "deduplicated": deduplicated,
                 "caller_thread_id": caller.thread_id,
@@ -432,7 +433,11 @@ fn handle_delegate_start(
                 "worktree_branch": worktree_branch,
                 "worktree_base_ref": worktree_base_ref,
                 "delegation": record,
-            }))
+            });
+            if watch_opt.deprecated_timeout_ignored {
+                body["warnings"] = json!([WATCH_TIMEOUT_DEPRECATION_WARNING]);
+            }
+            CodexDynamicToolCallResponse::ok_json(&body)
         }
         Err(err) => CodexDynamicToolCallResponse::err_json(&json!({
             "ok": false,
@@ -987,36 +992,51 @@ pub fn parse_thread_read_pin_args(
     Ok((pinned_seq, expected_sha256))
 }
 
-/// Parses optional `(watch, watch_timeout_ms)` flags on `delegate_start`.
+/// Parsed Watch intent from `delegate_start` arguments (`WO-151`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedDelegateWatchOption {
+    /// Whether a lifecycle-bound Watch should be registered for this delegation.
+    pub enabled: bool,
+    /// `true` when a deprecated wall-clock timeout field (`watch_timeout_ms` / `timeout_ms`)
+    /// was supplied and ignored for backward compatibility.
+    pub deprecated_timeout_ignored: bool,
+}
+
+/// Parses optional `watch` (and hidden deprecated `watch_timeout_ms` / `timeout_ms`) flags on
+/// `delegate_start` (`WO-151`).
 ///
-/// Returns:
-/// - `Ok(None)` when no watch should be registered;
-/// - `Ok(Some(None))` when a lifecycle-bound watch should be registered (`watch: true` without
-///   an explicit `watch_timeout_ms`, `WO-032`);
-/// - `Ok(Some(Some(timeout_ms)))` when a watch with an explicit normalized timeout should be
-///   registered.
-pub fn parse_delegate_watch_option(arguments: &Value) -> Result<Option<Option<i64>>, String> {
+/// Compatibility contract:
+/// - Explicit `watch: false` always wins (does not register a watch), even if a legacy timeout
+///   field was also passed.
+/// - Legacy callers passing ONLY `watch_timeout_ms` (without `watch`) continue implicitly
+///   enabling a lifecycle-bound Watch while ignoring the wall-clock deadline and surfacing one
+///   deprecation warning.
+pub fn parse_delegate_watch_option(arguments: &Value) -> Result<ParsedDelegateWatchOption, String> {
     let watch_flag = match arguments.get("watch") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),
         Some(_) => return Err("argument 'watch' must be a boolean".to_string()),
     };
-    let timeout_raw = match arguments.get("watch_timeout_ms") {
+    let timeout_raw = match arguments
+        .get("watch_timeout_ms")
+        .or_else(|| arguments.get("timeout_ms"))
+    {
         None | Some(Value::Null) => None,
         Some(v) => Some(
             v.as_i64()
                 .ok_or_else(|| "argument 'watch_timeout_ms' must be an integer".to_string())?,
         ),
     };
-    if watch_flag == Some(false) && timeout_raw.is_some() {
-        return Err("'watch_timeout_ms' cannot be combined with 'watch: false'".to_string());
-    }
-    if watch_flag == Some(true) || timeout_raw.is_some() {
-        let normalized = normalize_watch_timeout_ms(timeout_raw).map_err(|e| e.to_string())?;
-        Ok(Some(normalized))
-    } else {
-        Ok(None)
-    }
+    let deprecated_timeout_ignored = timeout_raw.is_some();
+    let enabled = match watch_flag {
+        Some(false) => false,
+        Some(true) => true,
+        None => deprecated_timeout_ignored,
+    };
+    Ok(ParsedDelegateWatchOption {
+        enabled,
+        deprecated_timeout_ignored,
+    })
 }
 
 fn handle_thread_watch(
@@ -1043,12 +1063,13 @@ fn handle_thread_watch(
     };
     let notify_thread_id = non_empty_str_arg(arguments, "notify_thread_id")
         .unwrap_or_else(|| caller.thread_id.clone());
-    let timeout_ms = match optional_i64_arg(arguments, "timeout_ms")
-        .and_then(|opt| match opt {
+    let deprecated_timeout_ignored = match optional_i64_arg(arguments, "timeout_ms").and_then(|opt| {
+        match opt {
             Some(v) => Ok(Some(v)),
             None => optional_i64_arg(arguments, "watch_timeout_ms"),
-        }) {
-        Ok(v) => v,
+        }
+    }) {
+        Ok(v) => v.is_some(),
         Err(msg) => return invalid_arg_error(caller, &msg),
     };
     let delegation_request_id = non_empty_str_arg(arguments, "delegation_request_id")
@@ -1098,7 +1119,7 @@ fn handle_thread_watch(
         target_thread_id: target_meta.id,
         target_host_id: parsed_target.host_id,
         notify_thread_id,
-        timeout_ms,
+        timeout_ms: None,
     };
 
     match register_watch(db, &req, initial_terminal.as_ref(), now_ms) {
@@ -1106,13 +1127,17 @@ fn handle_thread_watch(
             let deduplicated = outcome.is_existing();
             let watch = outcome.record();
             let already_terminal = watch.state == WatchState::PendingDelivery;
-            CodexDynamicToolCallResponse::ok_json(&json!({
+            let mut body = json!({
                 "ok": true,
                 "deduplicated": deduplicated,
                 "already_terminal": already_terminal,
                 "caller_thread_id": caller.thread_id,
                 "watch": watch,
-            }))
+            });
+            if deprecated_timeout_ignored {
+                body["warnings"] = json!([WATCH_TIMEOUT_DEPRECATION_WARNING]);
+            }
+            CodexDynamicToolCallResponse::ok_json(&body)
         }
         Err(err) => CodexDynamicToolCallResponse::err_json(&json!({
             "ok": false,

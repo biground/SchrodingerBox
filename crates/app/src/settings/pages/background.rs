@@ -391,7 +391,7 @@ fn watchdog_card(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> gpui::Div {
     render_inspector_section(
         theme,
         "会话卡死巡检（看门狗 2.0）",
-        Some("触发后先观察 30 秒，有新活动自动取消，确认卡死后自动终止子会话"),
+        Some("触发后先观察 30 秒，有新活动自动取消；默认仅向主会话发送一次停滞提醒，不自动终止子会话、不注销 Watch"),
     )
     .child(render_inspector_row(
         theme,

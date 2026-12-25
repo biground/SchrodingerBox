@@ -237,12 +237,7 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     },
                     "watch": {
                         "type": "boolean",
-                        "description": "When true, registers a durable terminal Watch that wakes the caller thread once the delegated child thread finishes."
-                    },
-                    "watch_timeout_ms": {
-                        "type": "integer",
-                        "minimum": 100,
-                        "description": "Optional absolute Watch timeout in milliseconds (omit to bind the Watch to the child thread lifecycle with no wall-clock timeout; implies watch=true unless watch=false)."
+                        "description": "When true, registers an asynchronous, durable, lifecycle-bound Watch that wakes the caller thread once the delegated child thread reaches a terminal state. Registration returns immediately with no timeout required."
                     },
                     "worktree": {
                         "type": "string",
@@ -347,7 +342,7 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
         ),
         CodexDynamicToolSpec::function(
             "thread_watch",
-            "Register a durable one-shot Watch on a target thread so the caller thread is woken automatically once the target thread reaches terminal state (never triggered by needsInput).",
+            "Register an asynchronous, durable, lifecycle-bound one-shot Watch on a target thread so the caller thread is woken automatically once the target thread reaches a terminal state (never triggered by needsInput). Registration returns immediately with no timeout required.",
             json!({
                 "type": "object",
                 "properties": {
@@ -366,11 +361,6 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     "notify_thread_id": {
                         "type": "string",
                         "description": "Optional thread ID to wake on completion (defaults to the verified caller thread)."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 100,
-                        "description": "Optional absolute watch timeout in milliseconds (omit to bind the Watch to the target thread lifecycle with no wall-clock timeout)."
                     },
                     "delegation_request_id": {
                         "type": "string",
