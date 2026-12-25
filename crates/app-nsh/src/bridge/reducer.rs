@@ -1666,8 +1666,9 @@ pub fn reduce(
                 .filter(|p| p.revoked)
                 .map(|p| p.host_id.clone())
                 .collect();
-            let (prev_workspace, affected_active, revoked_active_remote) = {
+            let (prev_workspace, should_converge, revoked_active_remote, revoked_draft_remote) = {
                 let model = ui.model.borrow();
+                let is_revoked = |h: &str| revoked_hosts.iter().any(|rh| rh == h);
                 let ws = model
                     .active_thread()
                     .map(|t| t.workspace_id.clone())
@@ -1675,25 +1676,27 @@ pub fn reduce(
                 let active_remote = model
                     .active_remote_thread
                     .as_ref()
-                    .filter(|v| revoked_hosts.iter().any(|h| h == &v.host_id))
+                    .filter(|v| is_revoked(&v.host_id))
                     .map(|v| (v.host_id.clone(), v.summary.thread_id.clone()));
                 let draft_remote = model
                     .remote_new_thread_draft
                     .as_ref()
-                    .is_some_and(|d| revoked_hosts.iter().any(|h| h == &d.host_id));
-                let sel_revoked =
-                    ui.latest_selection
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|sel| match sel {
-                            LatestSelectionTarget::Thread {
-                                host_id: Some(h), ..
-                            }
-                            | LatestSelectionTarget::NewThread {
-                                host_id: Some(h), ..
-                            } => revoked_hosts.iter().any(|rh| rh == h),
-                            _ => false,
-                        });
+                    .is_some_and(|d| is_revoked(&d.host_id));
+                let latest_selection_validity =
+                    ui.latest_selection.borrow().as_ref().map(|sel| match sel {
+                        LatestSelectionTarget::Thread {
+                            host_id: Some(h), ..
+                        }
+                        | LatestSelectionTarget::NewThread {
+                            host_id: Some(h), ..
+                        } => !is_revoked(h),
+                        LatestSelectionTarget::Thread {
+                            host_id: None,
+                            thread_id,
+                            ..
+                        } => !model.is_thread_archived(thread_id),
+                        LatestSelectionTarget::NewThread { host_id: None, .. } => true,
+                    });
                 let tab_revoked = ui
                     .session_tabs
                     .borrow()
@@ -1701,38 +1704,26 @@ pub fn reduce(
                     .as_deref()
                     .and_then(|k| k.strip_prefix("remote:"))
                     .and_then(|rest| rest.split_once(':'))
-                    .is_some_and(|(h, _)| revoked_hosts.iter().any(|rh| rh == h));
-                let has_valid_explicit_active =
-                    ui.latest_selection
-                        .borrow()
+                    .is_some_and(|(h, _)| is_revoked(h));
+                let has_valid_model_active = model
+                    .remote_new_thread_draft
+                    .as_ref()
+                    .is_some_and(|d| !is_revoked(&d.host_id))
+                    || model
+                        .active_remote_thread
                         .as_ref()
-                        .is_some_and(|sel| match sel {
-                            LatestSelectionTarget::Thread {
-                                host_id: Some(h), ..
-                            }
-                            | LatestSelectionTarget::NewThread {
-                                host_id: Some(h), ..
-                            } => !revoked_hosts.iter().any(|rh| rh == h),
-                            LatestSelectionTarget::Thread { host_id: None, .. }
-                            | LatestSelectionTarget::NewThread { host_id: None, .. } => true,
-                        })
-                        || model
-                            .remote_new_thread_draft
-                            .as_ref()
-                            .is_some_and(|d| !revoked_hosts.iter().any(|rh| rh == &d.host_id))
-                        || model
-                            .active_remote_thread
-                            .as_ref()
-                            .is_some_and(|v| !revoked_hosts.iter().any(|rh| rh == &v.host_id))
-                        || model.active_thread_id.is_some();
-                (
-                    ws,
-                    active_remote.is_some()
-                        || draft_remote
-                        || sel_revoked
-                        || (tab_revoked && !has_valid_explicit_active),
-                    active_remote,
-                )
+                        .is_some_and(|v| !is_revoked(&v.host_id))
+                    || model.active_thread_id.is_some();
+                let should_converge = match latest_selection_validity {
+                    Some(true) => false,
+                    Some(false) => true,
+                    None => {
+                        active_remote.is_some()
+                            || draft_remote
+                            || (tab_revoked && !has_valid_model_active)
+                    }
+                };
+                (ws, should_converge, active_remote, draft_remote)
             };
             {
                 let mut model = ui.model.borrow_mut();
@@ -1752,36 +1743,31 @@ pub fn reduce(
                     model.remote_new_thread_draft = None;
                 }
             }
+            let cleared_active_remote = revoked_active_remote.is_some();
             if let Some((host, tid)) = revoked_active_remote {
                 dirty.mark_dispose_thread(Origin::Remote { host }, tid);
+                dirty.evict_non_resident_rows = true;
+                dirty.workspace = true;
+                dirty.composer = true;
+                dirty.active_thread_changed = true;
             }
-            // R2-06: synchronously prune tabs, in-flight opens, and converge active target away
-            // from revoked remote hosts so subsequent `Lagged` NEVER recovers a revoked host!
+            if revoked_draft_remote {
+                dirty.composer = true;
+                dirty.workspace = true;
+            }
+            // R2-06: synchronously purge open tabs, closed undo stack, and remote open counts for
+            // revoked hosts; preserve any valid in-flight `latest_selection` while clearing stale
+            // remote views & stream scope!
             if !revoked_hosts.is_empty() {
-                ui.in_flight_remote_opens
-                    .borrow_mut()
-                    .retain(|(h, _)| !revoked_hosts.iter().any(|rh| rh == h));
-                ui.accepted_remote_opens
-                    .borrow_mut()
-                    .retain(|(h, _)| !revoked_hosts.iter().any(|rh| rh == h));
-                let tabs_to_remove: Vec<String> = ui
-                    .session_tabs
-                    .borrow()
-                    .tabs
-                    .iter()
-                    .filter(|key| {
-                        key.strip_prefix("remote:")
-                            .and_then(|rest| rest.split_once(':'))
-                            .is_some_and(|(h, _)| revoked_hosts.iter().any(|rh| rh == h))
-                    })
-                    .cloned()
-                    .collect();
-                if ui.remove_session_tabs_authoritative(&tabs_to_remove) {
+                ui.clear_remote_opens_for_hosts(&revoked_hosts);
+                if ui.remove_remote_hosts_from_session_tabs_authoritative(&revoked_hosts) {
                     dirty.session_tabs = true;
                 }
             }
-            if affected_active {
+            if cleared_active_remote || should_converge {
                 effects.push(EffectRequest::ClearRemoteStreamScope);
+            }
+            if should_converge {
                 converge_active_target_after_removal(
                     ui,
                     &prev_workspace,
@@ -1798,7 +1784,7 @@ pub fn reduce(
         }
         CoreEvent::PairedPeerRemoved { host_id, peers } => {
             ui.paired_peers_authoritative.set(true);
-            let (prev_workspace, affected_active, removed_active_remote) = {
+            let (prev_workspace, should_converge, removed_active_remote, removed_draft_remote) = {
                 let model = ui.model.borrow();
                 let ws = model
                     .active_thread()
@@ -1813,19 +1799,21 @@ pub fn reduce(
                     .remote_new_thread_draft
                     .as_ref()
                     .is_some_and(|d| d.host_id == host_id);
-                let sel_removed =
-                    ui.latest_selection
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|sel| match sel {
-                            LatestSelectionTarget::Thread {
-                                host_id: Some(h), ..
-                            }
-                            | LatestSelectionTarget::NewThread {
-                                host_id: Some(h), ..
-                            } => h == &host_id,
-                            _ => false,
-                        });
+                let latest_selection_validity =
+                    ui.latest_selection.borrow().as_ref().map(|sel| match sel {
+                        LatestSelectionTarget::Thread {
+                            host_id: Some(h), ..
+                        }
+                        | LatestSelectionTarget::NewThread {
+                            host_id: Some(h), ..
+                        } => h != &host_id,
+                        LatestSelectionTarget::Thread {
+                            host_id: None,
+                            thread_id,
+                            ..
+                        } => !model.is_thread_archived(thread_id),
+                        LatestSelectionTarget::NewThread { host_id: None, .. } => true,
+                    });
                 let tab_removed = ui
                     .session_tabs
                     .borrow()
@@ -1834,41 +1822,30 @@ pub fn reduce(
                     .and_then(|k| k.strip_prefix("remote:"))
                     .and_then(|rest| rest.split_once(':'))
                     .is_some_and(|(h, _)| h == host_id.as_str());
-                let has_valid_explicit_active =
-                    ui.latest_selection
-                        .borrow()
+                let has_valid_model_active = model
+                    .remote_new_thread_draft
+                    .as_ref()
+                    .is_some_and(|d| d.host_id != host_id)
+                    || model
+                        .active_remote_thread
                         .as_ref()
-                        .is_some_and(|sel| match sel {
-                            LatestSelectionTarget::Thread {
-                                host_id: Some(h), ..
-                            }
-                            | LatestSelectionTarget::NewThread {
-                                host_id: Some(h), ..
-                            } => h != &host_id,
-                            LatestSelectionTarget::Thread { host_id: None, .. }
-                            | LatestSelectionTarget::NewThread { host_id: None, .. } => true,
-                        })
-                        || model
-                            .remote_new_thread_draft
-                            .as_ref()
-                            .is_some_and(|d| d.host_id != host_id)
-                        || model
-                            .active_remote_thread
-                            .as_ref()
-                            .is_some_and(|v| v.host_id != host_id)
-                        || model.active_thread_id.is_some();
-                (
-                    ws,
-                    active_remote.is_some()
-                        || draft_remote
-                        || sel_removed
-                        || (tab_removed && !has_valid_explicit_active),
-                    active_remote,
-                )
+                        .is_some_and(|v| v.host_id != host_id)
+                    || model.active_thread_id.is_some();
+                let should_converge = match latest_selection_validity {
+                    Some(true) => false,
+                    Some(false) => true,
+                    None => {
+                        active_remote.is_some()
+                            || draft_remote
+                            || (tab_removed && !has_valid_model_active)
+                    }
+                };
+                (ws, should_converge, active_remote, draft_remote)
             };
             ui.model
                 .borrow_mut()
                 .apply_paired_peer_removed(&host_id, peers);
+            let cleared_active_remote = removed_active_remote.is_some();
             if let Some(tid) = removed_active_remote {
                 dirty.mark_dispose_thread(
                     Origin::Remote {
@@ -1876,28 +1853,23 @@ pub fn reduce(
                     },
                     tid,
                 );
+                dirty.workspace = true;
+                dirty.composer = true;
             }
-            ui.in_flight_remote_opens
-                .borrow_mut()
-                .retain(|(h, _)| h != &host_id);
-            ui.accepted_remote_opens
-                .borrow_mut()
-                .retain(|(h, _)| h != &host_id);
+            if removed_draft_remote {
+                dirty.composer = true;
+                dirty.workspace = true;
+            }
+            let removed_hosts = [host_id.clone()];
+            ui.clear_remote_opens_for_hosts(&removed_hosts);
+            let _ = ui.remove_remote_hosts_from_session_tabs_authoritative(&removed_hosts);
             let prefix = format!("remote:{host_id}:");
-            let tabs_to_remove: Vec<String> = ui
-                .session_tabs
-                .borrow()
-                .tabs
-                .iter()
-                .filter(|key| key.starts_with(&prefix))
-                .cloned()
-                .collect();
-            let _ = ui.remove_session_tabs_authoritative(&tabs_to_remove);
             let _ = clear_unread_prefix_preference(&prefix);
             let _ = ui.sync_preferences_from_authoritative();
-            effects.push(EffectRequest::ClearRemoteStreamScope);
-            if affected_active {
-                let removed_hosts = [host_id];
+            if cleared_active_remote || should_converge {
+                effects.push(EffectRequest::ClearRemoteStreamScope);
+            }
+            if should_converge {
                 converge_active_target_after_removal(
                     ui,
                     &prev_workspace,
@@ -1993,17 +1965,16 @@ pub fn reduce(
             let tid = thread.thread_id.clone();
             let sw_id = thread.shared_workspace_id.clone();
 
-            // R2-03 / R2-P2-01: preserve whether this reply came from a known explicit/tab/
-            // recovery `OpenRemoteThread` BEFORE removing the tracking entry!
-            let open_key = (host_id.clone(), tid.clone());
-            let was_in_flight_open = ui.in_flight_remote_opens.borrow_mut().remove(&open_key);
-            let _ = ui.accepted_remote_opens.borrow_mut().remove(&open_key);
+            // R2-03 / R2-P2-01: consume strictly ONE accepted remote-open count for `(host, tid)`
+            // so duplicate accepted opens `(U1, U2)` preserve origin marking for `U2` even after
+            // `U1` arrives and the user navigates back to `NewThread(H, W)`.
+            let was_accepted_open = ui.consume_accepted_remote_open(&host_id, &tid);
             let explicitly_selected_remote = ui
                 .latest_selection
                 .borrow()
                 .as_ref()
                 .is_some_and(|sel| sel.matches_remote(&host_id, &tid));
-            let from_known_open = explicitly_selected_remote || was_in_flight_open;
+            let from_known_open = explicitly_selected_remote || was_accepted_open;
 
             // R2-03: a reply from a known explicit/tab/recovery `OpenRemoteThread` MUST NEVER
             // clear `ExpiredAwaitingVerification`, pop `unresolved_expired_remote_creates`,
@@ -2930,13 +2901,11 @@ pub fn reduce(
             {
                 return;
             }
-            if base_op == "OpenRemoteThread"
+            if matches!(base_op, "OpenRemoteThread" | "RemoteThreadStream")
                 && let Some(arg) = target_arg
                 && let Some((h, t)) = arg.split_once('/')
             {
-                let key = (h.to_owned(), t.to_owned());
-                ui.in_flight_remote_opens.borrow_mut().remove(&key);
-                ui.accepted_remote_opens.borrow_mut().remove(&key);
+                let _ = ui.consume_accepted_remote_open(h, t);
             }
             let mut cleared = false;
             {
@@ -3269,16 +3238,14 @@ fn maybe_reconcile_expired_remote_create_from_model(ui: &UiStore) -> bool {
     false
 }
 
-/// R2-04 monotonic guard before prepending an older transcript page into `tid`.
+/// R2-04 deduplication-aware per-item strict monotonic guard before prepending an older
+/// transcript page into `tid`.
 fn is_older_page_monotonic_for_thread(
     ui: &UiStore,
     tid: &str,
     page: &workbench_core::model::TranscriptPage,
     matched_req: Option<&crate::store::ActivePageRequest>,
 ) -> bool {
-    if page.items.is_empty() {
-        return true;
-    }
     let model = ui.model.borrow();
     let cur_thread = model.threads.iter().find(|t| t.id == tid).or_else(|| {
         model
@@ -3295,37 +3262,35 @@ fn is_older_page_monotonic_for_thread(
     let Some(cur_earliest) = thr.earliest_loaded_seq else {
         return true;
     };
-    let page_max = page
-        .latest_seq
-        .or_else(|| page.items.iter().map(|i| i.item_seq).max());
-    if page_max.is_some_and(|max_seq| max_seq < cur_earliest) {
-        return true;
+    if page.items.is_empty() {
+        return matched_req.is_none_or(|req| req.cursor_seq <= cur_earliest)
+            && page.earliest_seq.is_none_or(|e| e < cur_earliest);
     }
-    // Allow an explicit cursor request ONLY when the thread's window has NOT been replaced since
-    // the request was created (`origin_window_*` unchanged), `cursor_seq > cur_earliest`, and the
-    // returned page strictly satisfies `page_max < cursor_seq`. Any window shift or unsolicited
-    // misplaced page (e.g. 251..=260 after window changed to 42..=89) is strictly rejected!
-    if let Some(req) = matched_req
-        && req.origin_window_earliest == Some(cur_earliest)
-        && req.origin_window_latest == thr.latest_loaded_seq
-        && req.cursor_seq > cur_earliest
-        && page_max.is_some_and(|max_seq| max_seq < req.cursor_seq)
-    {
-        return true;
+    let existing_ids: BTreeSet<&str> = thr.transcript.iter().map(|item| item.id()).collect();
+    let mut saw_new_item = false;
+    for seq_item in &page.items {
+        if !existing_ids.contains(seq_item.item.id()) {
+            saw_new_item = true;
+            if seq_item.item_seq >= cur_earliest {
+                return false;
+            }
+        }
     }
-    false
+    if saw_new_item {
+        true
+    } else {
+        page.earliest_seq.is_some_and(|e| e < cur_earliest)
+    }
 }
 
-/// R2-04 monotonic guard before appending a newer transcript page into `tid`.
+/// R2-04 deduplication-aware per-item strict monotonic guard before appending a newer
+/// transcript page into `tid`.
 fn is_newer_page_monotonic_for_thread(
     ui: &UiStore,
     tid: &str,
     page: &workbench_core::model::TranscriptPage,
     matched_req: Option<&crate::store::ActivePageRequest>,
 ) -> bool {
-    if page.items.is_empty() {
-        return true;
-    }
     let model = ui.model.borrow();
     let cur_thread = model.threads.iter().find(|t| t.id == tid).or_else(|| {
         model
@@ -3342,21 +3307,25 @@ fn is_newer_page_monotonic_for_thread(
     let Some(cur_latest) = thr.latest_loaded_seq else {
         return true;
     };
-    let page_min = page
-        .earliest_seq
-        .or_else(|| page.items.iter().map(|i| i.item_seq).min());
-    if page_min.is_some_and(|min_seq| min_seq > cur_latest) {
-        return true;
+    if page.items.is_empty() {
+        return matched_req.is_none_or(|req| req.cursor_seq >= cur_latest)
+            && page.latest_seq.is_none_or(|l| l > cur_latest);
     }
-    if let Some(req) = matched_req
-        && req.origin_window_earliest == thr.earliest_loaded_seq
-        && req.origin_window_latest == Some(cur_latest)
-        && req.cursor_seq < cur_latest
-        && page_min.is_some_and(|min_seq| min_seq > req.cursor_seq)
-    {
-        return true;
+    let existing_ids: BTreeSet<&str> = thr.transcript.iter().map(|item| item.id()).collect();
+    let mut saw_new_item = false;
+    for seq_item in &page.items {
+        if !existing_ids.contains(seq_item.item.id()) {
+            saw_new_item = true;
+            if seq_item.item_seq <= cur_latest {
+                return false;
+            }
+        }
     }
-    false
+    if saw_new_item {
+        true
+    } else {
+        page.latest_seq.is_some_and(|l| l > cur_latest)
+    }
 }
 
 /// R2-04: when `ThreadSelected` or `ThreadTailPageLoaded` replaces `tid`'s transcript window,
@@ -3434,8 +3403,6 @@ fn reconcile_transcript_pagination_on_window_replace(
                 {
                     queued.cursor_seq = e;
                     queued.generation = new_gen;
-                    queued.origin_window_earliest = new_earliest;
-                    queued.origin_window_latest = new_latest;
                 } else {
                     coord.queued_older_transcript = None;
                 }
@@ -3447,8 +3414,6 @@ fn reconcile_transcript_pagination_on_window_replace(
             {
                 req.cursor_seq = e;
                 req.generation = new_gen;
-                req.origin_window_earliest = new_earliest;
-                req.origin_window_latest = new_latest;
                 coord.queued_older_transcript = Some(req);
             }
             if !coord.is_read_isolated()
@@ -3473,8 +3438,6 @@ fn reconcile_transcript_pagination_on_window_replace(
                 coord.queued_older_transcript = None;
             } else {
                 queued.cursor_seq = e;
-                queued.origin_window_earliest = new_earliest;
-                queued.origin_window_latest = new_latest;
             }
         }
 
@@ -3513,8 +3476,6 @@ fn reconcile_transcript_pagination_on_window_replace(
                 {
                     queued.cursor_seq = l;
                     queued.generation = new_gen;
-                    queued.origin_window_earliest = new_earliest;
-                    queued.origin_window_latest = new_latest;
                 } else {
                     coord.queued_newer_transcript = None;
                 }
@@ -3525,8 +3486,6 @@ fn reconcile_transcript_pagination_on_window_replace(
             {
                 req.cursor_seq = l;
                 req.generation = new_gen;
-                req.origin_window_earliest = new_earliest;
-                req.origin_window_latest = new_latest;
                 coord.queued_newer_transcript = Some(req);
             }
             if !coord.is_read_isolated()
@@ -3551,8 +3510,6 @@ fn reconcile_transcript_pagination_on_window_replace(
                 coord.queued_newer_transcript = None;
             } else {
                 queued.cursor_seq = l;
-                queued.origin_window_earliest = new_earliest;
-                queued.origin_window_latest = new_latest;
             }
         }
 
@@ -3580,9 +3537,11 @@ fn reconcile_transcript_pagination_on_window_replace(
     }
 }
 
-/// R2-06: reconciles all remote views, drafts, selection targets, tabs, preferences, in-flight
-/// opens, and queued backpressured navigation against the authoritative paired-peer table stored
-/// in `ui.model.paired_peers` (including when that table is authoritatively empty!).
+/// R2-06: reconciles all remote views, drafts, selection targets, open tabs, closed-tab undo
+/// stack, preferences, tracked remote opens, and queued backpressured navigation against the
+/// authoritative paired-peer table stored in `ui.model.paired_peers` (including when that table
+/// is authoritatively empty!). Always clears stale invalid remote views while preserving any
+/// valid in-flight `latest_selection`.
 fn reconcile_authoritative_paired_peers(
     ui: &UiStore,
     dirty: &mut DirtyFlags,
@@ -3592,9 +3551,9 @@ fn reconcile_authoritative_paired_peers(
     let (
         prev_workspace,
         invalid_hosts,
-        invalid_remote_tabs,
-        affected_active,
+        should_converge,
         invalid_active_remote,
+        invalid_draft_remote,
     ) = {
         let model = ui.model.borrow();
         let is_valid_host = |host_id: &str| {
@@ -3608,7 +3567,6 @@ fn reconcile_authoritative_paired_peers(
             .map(|t| t.workspace_id.clone())
             .unwrap_or_else(|| model.active_workspace_id.clone());
         let mut hosts = BTreeSet::new();
-        let mut tabs_to_remove = Vec::new();
 
         let active_remote = model
             .active_remote_thread
@@ -3626,11 +3584,8 @@ fn reconcile_authoritative_paired_peers(
                 false
             }
         });
-        let sel_invalid = ui
-            .latest_selection
-            .borrow()
-            .as_ref()
-            .is_some_and(|sel| match sel {
+        let latest_selection_validity =
+            ui.latest_selection.borrow().as_ref().map(|sel| match sel {
                 LatestSelectionTarget::Thread {
                     host_id: Some(h), ..
                 }
@@ -3639,21 +3594,25 @@ fn reconcile_authoritative_paired_peers(
                 } => {
                     if !is_valid_host(h) {
                         hosts.insert(h.clone());
-                        true
-                    } else {
                         false
+                    } else {
+                        true
                     }
                 }
-                _ => false,
+                LatestSelectionTarget::Thread {
+                    host_id: None,
+                    thread_id,
+                    ..
+                } => !model.is_thread_archived(thread_id),
+                LatestSelectionTarget::NewThread { host_id: None, .. } => true,
             });
         let tabs = ui.session_tabs.borrow();
-        for key in &tabs.tabs {
+        for key in tabs.tabs.iter().chain(tabs.closed_stack.iter()) {
             if let Some(rest) = key.strip_prefix("remote:")
                 && let Some((h, _)) = rest.split_once(':')
                 && !is_valid_host(h)
             {
                 hosts.insert(h.to_owned());
-                tabs_to_remove.push(key.clone());
             }
         }
         let tab_invalid = tabs
@@ -3674,44 +3633,47 @@ fn reconcile_authoritative_paired_peers(
                 hosts.insert(h.clone());
             }
         }
-        // Only treat a stale `session_tabs.active_tab` as affecting the active view when the user
-        // has NOT already navigated to another valid selection, valid remote draft, or valid
-        // active thread — preventing removal of an old peer from wiping a valid active composer!
-        let has_valid_explicit_active =
-            ui.latest_selection
-                .borrow()
+        for (h, _) in ui.accepted_remote_opens.borrow().keys() {
+            if !is_valid_host(h) {
+                hosts.insert(h.clone());
+            }
+        }
+        for (h, _) in ui.backpressured_remote_opens.borrow().keys() {
+            if !is_valid_host(h) {
+                hosts.insert(h.clone());
+            }
+        }
+        for (h, _) in ui.pending_effect_remote_opens.borrow().keys() {
+            if !is_valid_host(h) {
+                hosts.insert(h.clone());
+            }
+        }
+        let has_valid_model_active = model
+            .remote_new_thread_draft
+            .as_ref()
+            .is_some_and(|d| is_valid_host(&d.host_id))
+            || model
+                .active_remote_thread
                 .as_ref()
-                .is_some_and(|sel| match sel {
-                    LatestSelectionTarget::Thread {
-                        host_id: Some(h), ..
-                    }
-                    | LatestSelectionTarget::NewThread {
-                        host_id: Some(h), ..
-                    } => is_valid_host(h),
-                    LatestSelectionTarget::Thread { host_id: None, .. }
-                    | LatestSelectionTarget::NewThread { host_id: None, .. } => true,
-                })
-                || model
-                    .remote_new_thread_draft
-                    .as_ref()
-                    .is_some_and(|d| is_valid_host(&d.host_id))
-                || model
-                    .active_remote_thread
-                    .as_ref()
-                    .is_some_and(|v| is_valid_host(&v.host_id))
-                || model.active_thread_id.is_some();
+                .is_some_and(|v| is_valid_host(&v.host_id))
+            || model.active_thread_id.is_some();
+        let should_converge = match latest_selection_validity {
+            Some(true) => false,
+            Some(false) => true,
+            None => {
+                active_remote.is_some() || draft_remote || (tab_invalid && !has_valid_model_active)
+            }
+        };
         (
             ws,
             hosts.into_iter().collect::<Vec<String>>(),
-            tabs_to_remove,
-            active_remote.is_some()
-                || draft_remote
-                || sel_invalid
-                || (tab_invalid && !has_valid_explicit_active),
+            should_converge,
             active_remote,
+            draft_remote,
         )
     };
 
+    let cleared_active_remote = invalid_active_remote.is_some();
     if !invalid_hosts.is_empty() {
         {
             let mut model = ui.model.borrow_mut();
@@ -3732,28 +3694,29 @@ fn reconcile_authoritative_paired_peers(
         }
         if let Some((host, tid)) = invalid_active_remote {
             dirty.mark_dispose_thread(Origin::Remote { host }, tid);
+            dirty.evict_non_resident_rows = true;
+            dirty.workspace = true;
+            dirty.composer = true;
+            dirty.active_thread_changed = true;
         }
-        ui.in_flight_remote_opens
-            .borrow_mut()
-            .retain(|(h, _)| !invalid_hosts.iter().any(|ih| ih == h));
-        ui.accepted_remote_opens
-            .borrow_mut()
-            .retain(|(h, _)| !invalid_hosts.iter().any(|ih| ih == h));
-        if !invalid_remote_tabs.is_empty()
-            && ui.remove_session_tabs_authoritative(&invalid_remote_tabs)
-        {
+        if invalid_draft_remote {
+            dirty.composer = true;
+            dirty.workspace = true;
+        }
+        ui.clear_remote_opens_for_hosts(&invalid_hosts);
+        if ui.remove_remote_hosts_from_session_tabs_authoritative(&invalid_hosts) {
             dirty.session_tabs = true;
         }
         for host in &invalid_hosts {
             let prefix = format!("remote:{host}:");
             let _ = clear_unread_prefix_preference(&prefix);
         }
-        if !invalid_remote_tabs.is_empty() {
-            let _ = ui.sync_preferences_from_authoritative();
-        }
+        let _ = ui.sync_preferences_from_authoritative();
     }
-    if affected_active {
+    if cleared_active_remote || should_converge {
         effects.push(EffectRequest::ClearRemoteStreamScope);
+    }
+    if should_converge {
         converge_active_target_after_removal(
             ui,
             &prev_workspace,
@@ -3938,9 +3901,7 @@ fn converge_active_target_after_removal(
             });
             ui.notify_recovery_target(None, None, Some((host_id.clone(), thread_id.clone(), None)));
             if !already_resident {
-                ui.in_flight_remote_opens
-                    .borrow_mut()
-                    .insert((host_id.clone(), thread_id.clone()));
+                ui.record_pending_effect_remote_open(host_id.clone(), thread_id.clone());
                 effects.push(EffectRequest::DispatchCommand(Box::new(
                     UiCommand::OpenRemoteThread {
                         host_id,
@@ -4023,6 +3984,7 @@ fn maybe_schedule_startup_active_tab_load(ui: &UiStore, effects: &mut Vec<Effect
                 target_local_seq: None,
                 generation: next_gen,
             });
+            let _ = super::dispatch::prune_invalid_navigation_backpressure(ui);
             effects.push(EffectRequest::DispatchCommand(Box::new(
                 UiCommand::SelectThread {
                     thread_id: local_id.to_owned(),
@@ -4050,9 +4012,8 @@ fn maybe_schedule_startup_active_tab_load(ui: &UiStore, effects: &mut Vec<Effect
                 target_local_seq: None,
                 generation: next_gen,
             });
-            ui.in_flight_remote_opens
-                .borrow_mut()
-                .insert((host_id.to_owned(), thread_id.to_owned()));
+            let _ = super::dispatch::prune_invalid_navigation_backpressure(ui);
+            ui.record_pending_effect_remote_open(host_id.to_owned(), thread_id.to_owned());
             effects.push(EffectRequest::DispatchCommand(Box::new(
                 UiCommand::OpenRemoteThread {
                     host_id: host_id.to_owned(),

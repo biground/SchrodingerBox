@@ -9,7 +9,7 @@ pub mod selectors;
 pub mod signals;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -289,11 +289,6 @@ pub struct ActivePageRequest {
     pub limit: usize,
     pub until_seq: Option<i64>,
     pub generation: u64,
-    /// Resident window boundaries (`earliest_loaded_seq`, `latest_loaded_seq`) on `thread_id`
-    /// when this request was created or refreshed (`R2-04`), enabling exact window-shift
-    /// detection without rejecting explicit cursor requests on an unchanged window.
-    pub origin_window_earliest: Option<i64>,
-    pub origin_window_latest: Option<i64>,
 }
 
 /// Consumer-isolated single-flight coordinator for transcript pagination (`R2-04`).
@@ -577,6 +572,10 @@ pub const MAX_UNRESOLVED_EXPIRED_REMOTE_CREATES_PER_WORKSPACE: usize = 16;
 /// Bounded cap on `(host_id, shared_workspace_id, thread_id)` triples remembered as already
 /// consumed for expired-remote-create reconciliation/disambiguation (`R2-03`).
 pub const MAX_RECONCILED_EXPIRED_REMOTE_IDS: usize = 256;
+
+/// Bounded per-key upper cap on tracked remote open counts to prevent unbounded accumulation
+/// when superseded remote streams are cancelled without emitting a terminal reply (`R2-03`).
+pub const MAX_REMOTE_OPEN_COUNT_PER_KEY: usize = 1024;
 
 /// Bounded deterministic FIFO deduplication ring of `(host_id, shared_workspace_id, thread_id)`
 /// triples already consumed by expired-remote-create reconciliation/disambiguation (`R2-03`,
@@ -863,6 +862,18 @@ impl LatestSelectionTarget {
         )
     }
 
+    pub fn matches_local_with_seq(&self, tid: &str, expected_seq: Option<i64>) -> bool {
+        matches!(
+            self,
+            Self::Thread {
+                host_id: None,
+                thread_id,
+                target_local_seq,
+                ..
+            } if thread_id == tid && *target_local_seq == expected_seq
+        )
+    }
+
     pub fn matches_remote(&self, hid: &str, tid: &str) -> bool {
         matches!(
             self,
@@ -1135,12 +1146,21 @@ pub struct UiStore {
     /// `R3 P2-2`), preventing a thread consumed for an earlier expired `X1` from falsely popping a
     /// second queued `X2` on subsequent snapshots or replies.
     pub reconciled_expired_remote_ids: RefCell<ReconciledExpiredRemoteIdRing>,
-    /// In-flight `(host_id, thread_id)` remote opens dispatched prior to receiving
-    /// `RemoteThreadOpened` or `CoreEvent::Error("OpenRemoteThread(...)")` (`R2-03`, `R2-P2-01`).
+    /// Derived key set of `(host_id, thread_id)` remote opens with at least one pending effect,
+    /// backpressured command, or Core-accepted in-flight `OpenRemoteThread` (`R2-03`, `R2-P2-01`).
     pub in_flight_remote_opens: RefCell<HashSet<(String, String)>>,
-    /// Subset of [`Self::in_flight_remote_opens`] confirmed accepted by Core, so pruning a later
-    /// unaccepted backpressured open never erases an already-accepted open's origin marker (`R2-03`).
-    pub accepted_remote_opens: RefCell<HashSet<(String, String)>>,
+    /// Exact count of `OpenRemoteThread(host_id, thread_id)` calls confirmed accepted by Core
+    /// (`Queued | Coalesced` or backpressure retry success) and not yet consumed by
+    /// `RemoteThreadOpened` or `CoreEvent::Error("OpenRemoteThread" | "RemoteThreadStream")`
+    /// (`R2-03`, `P2-1`).
+    pub accepted_remote_opens: RefCell<HashMap<(String, String), usize>>,
+    /// Exact count of `OpenRemoteThread(host_id, thread_id)` commands currently queued in
+    /// `pending_backpressure` awaiting Core channel capacity (`R2-03`, `P2-1`).
+    pub backpressured_remote_opens: RefCell<HashMap<(String, String), usize>>,
+    /// Exact count of `OpenRemoteThread(host_id, thread_id)` commands emitted as reducer effects
+    /// (`EffectRequest::DispatchCommand`) prior to entering `dispatch_core_command_with_tracking`
+    /// (`R2-03`).
+    pub pending_effect_remote_opens: RefCell<HashMap<(String, String), usize>>,
     /// True once an authoritative paired-peer list/snapshot (`InitialStateLoaded`,
     /// `PairedPeersLoaded`, `PairedPeerRevocationUpdated`, `PairedPeerRemoved`, `PeerPaired`) has
     /// been applied, distinguishing startup unknown peers from an authoritative empty list (`R2-06`).
@@ -1394,7 +1414,9 @@ impl UiStore {
             unresolved_expired_remote_creates: RefCell::new(BTreeMap::new()),
             reconciled_expired_remote_ids: RefCell::new(ReconciledExpiredRemoteIdRing::default()),
             in_flight_remote_opens: RefCell::new(HashSet::new()),
-            accepted_remote_opens: RefCell::new(HashSet::new()),
+            accepted_remote_opens: RefCell::new(HashMap::new()),
+            backpressured_remote_opens: RefCell::new(HashMap::new()),
+            pending_effect_remote_opens: RefCell::new(HashMap::new()),
             paired_peers_authoritative: Cell::new(false),
             pending_recovery_target: RefCell::new(None),
             pending_initial_hydration: RefCell::new(needs_hydration),
@@ -1619,15 +1641,222 @@ impl UiStore {
         if removed { next_active } else { None }
     }
 
-    /// Single authoritative session-tab undo restore (`R2-06`): restores the top key from the
-    /// closed undo stack through the exact same 64-cap authoritative mutation path.
-    pub fn reopen_closed_session_tab_authoritative(&self) -> Option<String> {
-        let candidate = self.session_tabs.borrow().closed_stack.last()?.clone();
-        if !self.open_and_activate_session_tab(candidate.clone()) {
-            return None;
+    /// Returns whether `host_id` is permitted to open a remote thread (`R2-06`):
+    /// before an authoritative paired-peer snapshot/list has been loaded, startup opens remain
+    /// permitted; once authoritative, `host_id` must exist in `model.paired_peers` with `!revoked`.
+    pub fn is_remote_host_valid_for_open(&self, host_id: &str) -> bool {
+        !self.paired_peers_authoritative.get()
+            || self
+                .model
+                .borrow()
+                .paired_peers
+                .iter()
+                .any(|p| p.host_id == host_id && !p.revoked)
+    }
+
+    fn sync_in_flight_remote_open_key(&self, key: &(String, String)) {
+        let active = self.accepted_remote_opens.borrow().contains_key(key)
+            || self.backpressured_remote_opens.borrow().contains_key(key)
+            || self.pending_effect_remote_opens.borrow().contains_key(key);
+        let mut opens = self.in_flight_remote_opens.borrow_mut();
+        if active {
+            opens.insert(key.clone());
+        } else {
+            opens.remove(key);
         }
-        let _ = self.session_tabs.borrow_mut().closed_stack.pop();
-        Some(candidate)
+    }
+
+    /// Records a reducer-emitted `OpenRemoteThread` effect before it reaches the dispatcher (`R2-03`).
+    pub fn record_pending_effect_remote_open(&self, host_id: String, thread_id: String) {
+        let key = (host_id, thread_id);
+        {
+            let mut pending = self.pending_effect_remote_opens.borrow_mut();
+            let entry = pending.entry(key.clone()).or_insert(0);
+            *entry = entry.saturating_add(1).min(MAX_REMOTE_OPEN_COUNT_PER_KEY);
+        }
+        self.sync_in_flight_remote_open_key(&key);
+    }
+
+    /// Releases one reducer-emitted `OpenRemoteThread` effect that was pruned, deduplicated, or
+    /// rejected before Core acceptance without ever touching `accepted_remote_opens` (`R2-03`).
+    pub fn release_pending_effect_remote_open(&self, host_id: &str, thread_id: &str) {
+        let key = (host_id.to_owned(), thread_id.to_owned());
+        {
+            let mut pending = self.pending_effect_remote_opens.borrow_mut();
+            let _ = decrement_remote_open_count(&mut pending, &key);
+        }
+        self.sync_in_flight_remote_open_key(&key);
+    }
+
+    /// Records one Core-accepted `OpenRemoteThread` (`Queued | Coalesced`), transferring any
+    /// matching pending-effect token without double-counting (`R2-03`, `P2-1`).
+    pub fn record_accepted_remote_open(&self, host_id: String, thread_id: String) {
+        let key = (host_id, thread_id);
+        {
+            let mut pending = self.pending_effect_remote_opens.borrow_mut();
+            let _ = decrement_remote_open_count(&mut pending, &key);
+        }
+        {
+            let mut accepted = self.accepted_remote_opens.borrow_mut();
+            let entry = accepted.entry(key.clone()).or_insert(0);
+            *entry = entry.saturating_add(1).min(MAX_REMOTE_OPEN_COUNT_PER_KEY);
+        }
+        self.sync_in_flight_remote_open_key(&key);
+    }
+
+    /// Records one backpressured `OpenRemoteThread` queued in `pending_backpressure`, transferring
+    /// any matching pending-effect token without touching `accepted_remote_opens` (`R2-03`, `P2-1`).
+    pub fn record_backpressured_remote_open(&self, host_id: String, thread_id: String) {
+        let key = (host_id, thread_id);
+        {
+            let mut pending = self.pending_effect_remote_opens.borrow_mut();
+            let _ = decrement_remote_open_count(&mut pending, &key);
+        }
+        {
+            let mut bp = self.backpressured_remote_opens.borrow_mut();
+            let entry = bp.entry(key.clone()).or_insert(0);
+            *entry = entry.saturating_add(1).min(MAX_REMOTE_OPEN_COUNT_PER_KEY);
+        }
+        self.sync_in_flight_remote_open_key(&key);
+    }
+
+    /// Transfers one backpressured `OpenRemoteThread` into `accepted_remote_opens` upon retry
+    /// acceptance (`R2-03`, `P2-1`).
+    pub fn promote_backpressured_remote_open_to_accepted(
+        &self,
+        host_id: String,
+        thread_id: String,
+    ) {
+        let key = (host_id, thread_id);
+        {
+            let mut bp = self.backpressured_remote_opens.borrow_mut();
+            let _ = decrement_remote_open_count(&mut bp, &key);
+        }
+        {
+            let mut accepted = self.accepted_remote_opens.borrow_mut();
+            let entry = accepted.entry(key.clone()).or_insert(0);
+            *entry = entry.saturating_add(1).min(MAX_REMOTE_OPEN_COUNT_PER_KEY);
+        }
+        self.sync_in_flight_remote_open_key(&key);
+    }
+
+    /// Releases one dropped or retry-exhausted backpressured `OpenRemoteThread` without ever
+    /// touching `accepted_remote_opens` (`R2-03`, `P2-1`).
+    pub fn release_backpressured_remote_open(&self, host_id: &str, thread_id: &str) {
+        let key = (host_id.to_owned(), thread_id.to_owned());
+        {
+            let mut bp = self.backpressured_remote_opens.borrow_mut();
+            let _ = decrement_remote_open_count(&mut bp, &key);
+        }
+        self.sync_in_flight_remote_open_key(&key);
+    }
+
+    /// Consumes strictly ONE accepted `OpenRemoteThread` token on `RemoteThreadOpened` or
+    /// `CoreEvent::Error("OpenRemoteThread" | "RemoteThreadStream")` (`R2-03`, `P2-1`), falling
+    /// back to one pending-effect token only if an effect was never passed through the dispatcher.
+    pub fn consume_accepted_remote_open(&self, host_id: &str, thread_id: &str) -> bool {
+        let key = (host_id.to_owned(), thread_id.to_owned());
+        let consumed = {
+            let mut accepted = self.accepted_remote_opens.borrow_mut();
+            decrement_remote_open_count(&mut accepted, &key)
+        } || {
+            let mut pending = self.pending_effect_remote_opens.borrow_mut();
+            decrement_remote_open_count(&mut pending, &key)
+        };
+        if consumed {
+            self.sync_in_flight_remote_open_key(&key);
+        }
+        consumed
+    }
+
+    /// Clears all accepted, backpressured, pending-effect, and derived in-flight remote open
+    /// markers belonging to any host in `hosts` (`R2-03`, `R2-06`).
+    pub fn clear_remote_opens_for_hosts(&self, hosts: &[String]) {
+        if hosts.is_empty() {
+            return;
+        }
+        self.accepted_remote_opens
+            .borrow_mut()
+            .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+        self.backpressured_remote_opens
+            .borrow_mut()
+            .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+        self.pending_effect_remote_opens
+            .borrow_mut()
+            .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+        self.in_flight_remote_opens
+            .borrow_mut()
+            .retain(|(h, _)| !hosts.iter().any(|target| target == h));
+    }
+
+    /// Single authoritative session-tab undo restore (`R2-06`): discards any closed undo entries
+    /// whose remote host is currently removed or revoked (never writing them to preferences or
+    /// activating them), then restores the top valid key through the 64-cap authoritative path.
+    pub fn reopen_closed_session_tab_authoritative(&self) -> Option<String> {
+        loop {
+            let candidate = self.session_tabs.borrow().closed_stack.last()?.clone();
+            if let Some(rest) = candidate.strip_prefix("remote:")
+                && let Some((host_id, _)) = rest.split_once(':')
+                && !self.is_remote_host_valid_for_open(host_id)
+            {
+                let _ = self.session_tabs.borrow_mut().closed_stack.pop();
+                continue;
+            }
+            if !self.open_and_activate_session_tab(candidate.clone()) {
+                return None;
+            }
+            let _ = self.session_tabs.borrow_mut().closed_stack.pop();
+            return Some(candidate);
+        }
+    }
+
+    /// Authoritatively purges all open tabs, active selection key, and closed-tab undo stack
+    /// entries belonging to any remote host in `hosts` (`R2-06`).
+    pub fn remove_remote_hosts_from_session_tabs_authoritative(&self, hosts: &[String]) -> bool {
+        if hosts.is_empty() {
+            return false;
+        }
+        let matches_host = |key: &str| {
+            key.strip_prefix("remote:")
+                .and_then(|rest| rest.split_once(':'))
+                .is_some_and(|(h, _)| hosts.iter().any(|target| target == h))
+        };
+        let prefs_changed = update_ui_preferences_if_changed(|prefs| {
+            let before = prefs.session_tabs.len();
+            let active_removed = prefs
+                .session_tab_active
+                .as_deref()
+                .is_some_and(matches_host);
+            let active_pos = prefs
+                .session_tab_active
+                .as_deref()
+                .and_then(|a| prefs.session_tabs.iter().position(|k| k == a));
+            prefs.session_tabs.retain(|k| !matches_host(k));
+            if active_removed {
+                let next = active_pos
+                    .and_then(|pos| {
+                        if pos < prefs.session_tabs.len() {
+                            prefs.session_tabs.get(pos).cloned()
+                        } else {
+                            prefs.session_tabs.last().cloned()
+                        }
+                    })
+                    .or_else(|| prefs.session_tabs.first().cloned());
+                prefs.session_tab_active = next;
+            }
+            prefs.session_tabs.len() != before || active_removed
+        });
+        let stack_changed = {
+            let mut tabs = self.session_tabs.borrow_mut();
+            let before = tabs.closed_stack.len();
+            tabs.closed_stack.retain(|k| !matches_host(k));
+            tabs.closed_stack.len() != before
+        };
+        let synced = self.sync_preferences_from_authoritative();
+        self.session_tabs
+            .borrow_mut()
+            .sync_from_preferences(&synced);
+        prefs_changed || stack_changed
     }
 
     /// Single authoritative batch tab removal used by `ThreadArchived` and peer revocation (`R2-06`).
@@ -1979,6 +2208,21 @@ impl UiStore {
     pub fn dispose_dynamic_rows(&self) {
         self.rows.borrow_mut().dispose_all();
     }
+}
+
+fn decrement_remote_open_count(
+    map: &mut HashMap<(String, String), usize>,
+    key: &(String, String),
+) -> bool {
+    let Some(count) = map.get_mut(key) else {
+        return false;
+    };
+    if *count > 1 {
+        *count -= 1;
+    } else {
+        map.remove(key);
+    }
+    true
 }
 
 /// Synchronizes pinned local/remote sets and open local session tabs into `WorkbenchStore` so
