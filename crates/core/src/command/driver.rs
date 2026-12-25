@@ -146,6 +146,7 @@ impl CoreWorker {
 
         self.poll_codex_interrupts(now);
         self.tick_agy_background_and_wake_observers(now);
+        self.check_quota_recovery_banners(now);
         self.drain_all_pending_watches(now);
         self.drain_all_pending_stall_notices(now);
         self.check_stalled_child_threads(now);
@@ -943,6 +944,7 @@ impl CoreWorker {
                             error: None,
                         });
                         self.refresh_and_persist_quota_backcalc_from_ledger(HarnessKind::Agy, now);
+                        self.check_quota_recovery_banners(now);
                     }
                     Err(err) => {
                         let bump = if err.severe { 2 } else { 1 };
@@ -1395,6 +1397,7 @@ pub(super) fn run_worker_loop(
         long_session_policy: initial_long_session_policy,
         long_session_enabled_threads: initial_long_session_enabled_threads,
         long_session_states: HashMap::new(),
+        handoff_state: handoff::HandoffRuntimeState::default(),
         thread_mailbox: long_session::ThreadMailbox::new(),
         mcp_bridge_config: initial_mcp_bridge_config,
         mcp_bridge_shared,

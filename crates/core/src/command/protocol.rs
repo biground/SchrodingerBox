@@ -27,14 +27,15 @@ pub use crate::watch::{
 use crate::model::{
     AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgyQuotaSnapshot, AgySlashCommand,
     ArchivedThreadRecord,
-    CodexRateLimitsSnapshot, DraftAnnotation, DraftPayload, HarnessDefaultConfig, HarnessKind,
-    InitialStoreSnapshot, InteractionResolution, LocalSessionImportItem, LocalSessionImportOutcome,
+    CodexRateLimitsSnapshot, DraftAnnotation, DraftPayload, HandoffChainSnapshot, HandoffMode,
+    HandoffTriggerKind, HarnessDefaultConfig, HarnessKind, InitialStoreSnapshot,
+    InteractionResolution, LocalSessionImportItem, LocalSessionImportOutcome,
     LocalSessionScanRoots, LocalSessionScanSummary, LongSessionPhase, LongSessionPolicyConfig,
-    ModelOption, PayloadBlobKind, PayloadBlobMeta,
-    PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
-    PinnedMessageCandidate, QuestionPromptAnswer, QuotaWindowUsageSample, SequencedTranscriptItem,
-    SessionUsageSnapshot,
-    SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo,
+    ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange,
+    PeerTransportKind, PendingInteractionRef, PinnedMessageCandidate, QuestionPromptAnswer,
+    QuotaRecoveredBannerState, QuotaWindowUsageSample, RateLimitNoticeState,
+    SequencedTranscriptItem, SessionUsageSnapshot, SlashPromptTemplate, StitchedEpisodeData,
+    StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadHandoffEdge,
     ThreadPromptAnchor, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage,
     ThreadSummary, ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics,
     UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
@@ -628,6 +629,42 @@ pub enum UiCommand {
     SeamlessRelayThread {
         thread_id: String,
     },
+    /// Commit-on-Send cross-engine in-place handoff (`WO-154`): atomically creates or re-activates
+    /// the target physical thread inside the same `handoff_chain_id`, inherits Worktree metadata,
+    /// migrates armed `delegation_watches`, packs deterministic 12/16 KiB carried context, and
+    /// dispatches the user's message on the target harness.
+    HandoffAndSubmitPrompt {
+        source_thread_id: String,
+        target_harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        handoff_mode: HandoffMode,
+        trigger_kind: HandoffTriggerKind,
+        content: String,
+        origin: SubmitOrigin,
+        references: Vec<ThreadReference>,
+        annotations: Vec<DraftAnnotation>,
+        images: Vec<crate::model::ImageAttachment>,
+    },
+    /// Executes one-click rate-limit replay (`ReplayCleanTurn`) or partial continuation
+    /// (`ContinueFromPartial`) on a backup engine without duplicating user bubbles or rolling back
+    /// disk files (`WO-154`).
+    HandoffRateLimitTurn {
+        source_thread_id: String,
+        target_harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        handoff_mode: HandoffMode,
+    },
+    /// Dismisses an active stream-tail rate-limit notice card without handing off (`WO-154`).
+    DismissRateLimitNotice {
+        thread_id: String,
+    },
+    /// Silences a Composer top-cap quota recovery reminder for the current reset cycle (`WO-154`).
+    DismissQuotaRecoveredBanner {
+        chain_id: String,
+        cycle_key: String,
+    },
     /// Reads the local host's Ed25519 `host_id` and DER X.509 `cert_sha256` summary (`M6-01`).
     GetLocalHostIdentity,
     /// Generates an out-of-band one-time pairing code (`wbpair1:...`) backed by a single-use nonce (`M6-01`).
@@ -987,6 +1024,10 @@ impl UiCommand {
             Self::UpdateLongSessionPolicy(_) => "UpdateLongSessionPolicy",
             Self::SetThreadLongSessionEnabled { .. } => "SetThreadLongSessionEnabled",
             Self::SeamlessRelayThread { .. } => "SeamlessRelayThread",
+            Self::HandoffAndSubmitPrompt { .. } => "HandoffAndSubmitPrompt",
+            Self::HandoffRateLimitTurn { .. } => "HandoffRateLimitTurn",
+            Self::DismissRateLimitNotice { .. } => "DismissRateLimitNotice",
+            Self::DismissQuotaRecoveredBanner { .. } => "DismissQuotaRecoveredBanner",
             Self::GetLocalHostIdentity => "GetLocalHostIdentity",
             Self::GeneratePairingCode { .. } => "GeneratePairingCode",
             Self::GeneratePermissionedPairingCode { .. } => "GeneratePermissionedPairingCode",
@@ -1310,6 +1351,37 @@ pub enum CoreEvent {
         thread_id: String,
         phase: LongSessionPhase,
         compaction_count: u32,
+    },
+    /// Atomic cross-engine handoff committed (`WO-154`): swaps active head in-place while
+    /// preserving full stitched history across independent physical threads.
+    ThreadHandoffCommitted {
+        previous_head_thread_id: String,
+        chain: HandoffChainSnapshot,
+        edge: ThreadHandoffEdge,
+        new_head_thread: ThreadSummary,
+        user_item: Option<SequencedTranscriptItem>,
+        tail_page: TranscriptPage,
+        stitched_prefix_episodes: Vec<StitchedEpisodeData>,
+        migrated_watch_count: usize,
+        worktree: Option<ThreadWorktreeInfo>,
+        degraded_to_fresh: bool,
+        origin: Option<SubmitOrigin>,
+    },
+    /// Stitched historical episodes hydrated alongside `ThreadSelected` for a handoff chain head (`WO-154`).
+    HandoffChainViewLoaded {
+        thread_id: String,
+        chain: HandoffChainSnapshot,
+        stitched_prefix_episodes: Vec<StitchedEpisodeData>,
+    },
+    /// Six-gate stream-tail rate-limit notice card state updated or cleared (`WO-154`).
+    RateLimitNoticeUpdated {
+        thread_id: String,
+        notice: Option<RateLimitNoticeState>,
+    },
+    /// Composer top-cap quota recovery reminder banner updated or cleared (`WO-154`).
+    QuotaRecoveredBannerUpdated {
+        chain_id: String,
+        banner: Option<QuotaRecoveredBannerState>,
     },
     /// Local host Ed25519 cryptographic identity summary (`M6-01`).
     LocalHostIdentityLoaded(HostIdentitySummary),

@@ -409,6 +409,30 @@ impl CoreWorker {
                 "resource not found",
             )));
         }
+        // WO-154: Peer infectious least-privilege invariant — a handoff thread carries context
+        // from all earlier segments in its chain, so caller must hold grants for every participating
+        // harness up to this thread; otherwise fail closed with 404.
+        match self.db.list_chain_harnesses_up_to(&meta.id) {
+            Ok(chain_harnesses) => {
+                if chain_harnesses
+                    .iter()
+                    .any(|&h| !grant.allowed_harnesses.contains(&h))
+                {
+                    return Err(Box::new(PeerRpcControlReply::err(
+                        404,
+                        "not_found",
+                        "resource not found",
+                    )));
+                }
+            }
+            Err(err) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    500,
+                    "store_error",
+                    err.to_string(),
+                )));
+            }
+        }
         Ok((meta, auth_ws))
     }
 

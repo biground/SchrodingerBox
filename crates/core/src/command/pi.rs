@@ -2614,6 +2614,14 @@ impl CoreWorker {
             state: final_state,
             turn_metrics: metrics,
         });
+        if had_error || matches!(settling.stop_reason.as_deref(), Some("error")) {
+            self.evaluate_pi_turn_rate_limit(
+                local_tid,
+                settling.stop_reason.as_deref(),
+                pi_err_notice.as_deref(),
+                now,
+            );
+        }
         let compact_ok = !had_error
             && !matches!(
                 settling.stop_reason.as_deref(),

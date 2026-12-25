@@ -559,8 +559,15 @@ impl WorkbenchShell {
             }
             CoreEvent::PayloadChunkLoaded(slice) => {
                 let thread_id = slice.thread_id.clone();
+                let item_id = slice.item_id.clone();
+                let is_active_or_stitched = self.store.active_thread_id.as_deref()
+                    == Some(thread_id.as_str())
+                    || self.store.stitched_item_origins.values().any(|origin| {
+                        origin.physical_thread_id == thread_id
+                            && origin.original_item_id == item_id
+                    });
                 if let Some(row_idx) = self.store.apply_payload_slice(slice)
-                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                    && is_active_or_stitched
                 {
                     self.transcript.remeasure_item(row_idx);
                 }
@@ -2711,6 +2718,12 @@ impl WorkbenchShell {
                     self.editing_user_message_submitting = false;
                     self.show_toast(crate::theme::ToastTone::Error, message.clone(), cx);
                 }
+                if operation == "HandoffRateLimitTurn" || operation == "HandoffAndSubmitPrompt" {
+                    self.rate_limit_handoff_dispatching = false;
+                    self.submit_guard.cancel_active();
+                    self.clear_submit_guard_timeout();
+                    self.show_toast(crate::theme::ToastTone::Error, message.clone(), cx);
+                }
                 if operation == "StopTurn" || operation.starts_with("StopRemoteThread(") {
                     self.stop_pending_for = None;
                     self.stop_pending_timeout_task = None;
@@ -3007,6 +3020,146 @@ impl WorkbenchShell {
                     existing.revoked_at_ms = Some(workbench_core::store::unix_epoch_ms());
                 }
                 cleared_files
+            }
+            CoreEvent::ThreadHandoffCommitted {
+                previous_head_thread_id,
+                chain,
+                edge,
+                new_head_thread,
+                user_item: _,
+                tail_page,
+                stitched_prefix_episodes,
+                migrated_watch_count,
+                worktree,
+                degraded_to_fresh,
+                origin,
+            } => {
+                let new_head_id = new_head_thread.id.clone();
+                let target_harness = new_head_thread.harness;
+                let prev_key = crate::theme::local_thread_pref_key(&previous_head_thread_id);
+                let new_key = crate::theme::local_thread_pref_key(&new_head_id);
+                self.cold_start_ignition.interrupt();
+                self.rate_limit_handoff_dispatching = false;
+                self.staged_handoff = None;
+                self.return_dual_choice = None;
+                self.rate_limit_backup_dropdown_open = false;
+                self.composer_menu = None;
+                if origin.is_some() {
+                    self.submit_guard.cancel_active();
+                    self.clear_submit_guard_timeout();
+                }
+                if previous_head_thread_id != new_head_id {
+                    self.turn_start_sweep
+                        .rekey(&previous_head_thread_id, &new_head_id);
+                    self.queued_messages
+                        .rekey_thread(&previous_head_thread_id, &new_head_id);
+                    self.predictions
+                        .rekey(&previous_head_thread_id, &new_head_id);
+                }
+                if let Some((_, draft_version)) = origin
+                    .as_ref()
+                    .and_then(workbench_core::model::SubmitOrigin::user_draft_key_and_version)
+                {
+                    let _ = self.store.clear_draft_if_version_matches(
+                        Some(&previous_head_thread_id),
+                        draft_version,
+                    );
+                    self.confirmed_slash_commands
+                        .remove(&Some(previous_head_thread_id.clone()));
+                }
+                self.store.apply_thread_handoff_committed(
+                    &previous_head_thread_id,
+                    chain,
+                    new_head_thread,
+                    tail_page,
+                    stitched_prefix_episodes,
+                    worktree,
+                );
+                if prev_key != new_key {
+                    let prev_k = prev_key.clone();
+                    let new_k = new_key.clone();
+                    let _ = crate::theme::reconcile_session_tabs_preference(
+                        move |prefs| {
+                            let mut changed = prefs.replace_session_tab(&prev_k, new_k.clone());
+                            if prefs.pinned_threads.remove(&prev_k) {
+                                prefs.pinned_threads.insert(new_k.clone());
+                                if let Some(pos) =
+                                    prefs.pinned_order.iter().position(|k| k == &prev_k)
+                                {
+                                    if prefs.pinned_order.iter().any(|k| k == &new_k) {
+                                        prefs.pinned_order.remove(pos);
+                                    } else {
+                                        prefs.pinned_order[pos] = new_k.clone();
+                                    }
+                                } else if !prefs.pinned_order.iter().any(|k| k == &new_k) {
+                                    prefs.pinned_order.push(new_k.clone());
+                                }
+                                changed = true;
+                            }
+                            if let Some(unread) = prefs.unread_threads.remove(&prev_k) {
+                                prefs.unread_threads.insert(new_k, unread);
+                                changed = true;
+                            }
+                            changed
+                        },
+                        cx,
+                    );
+                }
+                self.last_core_error = None;
+                self.mention_pinned_loaded_key = None;
+                self.question_inputs.clear();
+                self.question_textareas.clear();
+                self.reset_transcript_for_thread_switch(None, window, cx);
+                self.ensure_question_inputs_for_active_thread(window, cx);
+                self.sync_composer_from_store_draft(window, cx);
+                self.sync_right_files_workspace_state(cx);
+                crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+                let engine_name = workbench_core::model::display_harness_name(target_harness);
+                let mut msg = match edge.handoff_mode {
+                    workbench_core::model::HandoffMode::ResumeExisting => {
+                        format!("已恢复原 {engine_name} 会话继续执行")
+                    }
+                    workbench_core::model::HandoffMode::FreshThread => {
+                        format!("已原地切换至 {engine_name} 接力")
+                    }
+                };
+                if degraded_to_fresh {
+                    msg.push_str("（原会话不可恢复，已自动新建干净会话）");
+                }
+                if migrated_watch_count > 0 {
+                    msg.push_str(&format!(" · 已迁移 {migrated_watch_count} 个后台监听"));
+                }
+                self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+                true
+            }
+            CoreEvent::HandoffChainViewLoaded {
+                thread_id,
+                chain,
+                stitched_prefix_episodes,
+            } => {
+                let is_active = self.store.active_remote_thread.is_none()
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                self.store
+                    .apply_handoff_chain_stitched_view(chain, stitched_prefix_episodes);
+                if is_active {
+                    let focused_id = self.store.focused_interaction_id.clone();
+                    self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
+                }
+                true
+            }
+            CoreEvent::RateLimitNoticeUpdated { thread_id, notice } => {
+                let is_active = self.store.active_remote_thread.is_none()
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                self.store.apply_rate_limit_notice_updated(thread_id, notice);
+                if is_active {
+                    self.transcript.remeasure_last_display_row();
+                }
+                true
+            }
+            CoreEvent::QuotaRecoveredBannerUpdated { chain_id, banner } => {
+                self.store
+                    .apply_quota_recovered_banner_updated(chain_id, banner);
+                true
             }
             CoreEvent::McpBridgeStatusUpdated(status) => {
                 self.store.apply_mcp_bridge_status(status);

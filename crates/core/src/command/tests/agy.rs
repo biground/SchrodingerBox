@@ -7051,6 +7051,7 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
         long_session_policy: Default::default(),
         long_session_enabled_threads: HashSet::new(),
         long_session_states: HashMap::new(),
+        handoff_state: handoff::HandoffRuntimeState::default(),
         thread_mailbox: long_session::ThreadMailbox::new(),
         mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
         mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
@@ -7369,6 +7370,7 @@ pub(super) fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) 
         long_session_policy: Default::default(),
         long_session_enabled_threads: HashSet::new(),
         long_session_states: HashMap::new(),
+        handoff_state: handoff::HandoffRuntimeState::default(),
         thread_mailbox: long_session::ThreadMailbox::new(),
         mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
         mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
@@ -11233,6 +11235,7 @@ fn wo152_codex_tps_excludes_tool_and_approval_wait_and_persists_across_reclaim_a
             long_session_policy: Default::default(),
             long_session_enabled_threads: HashSet::new(),
             long_session_states: HashMap::new(),
+            handoff_state: handoff::HandoffRuntimeState::default(),
             thread_mailbox: long_session::ThreadMailbox::new(),
             mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
             mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
@@ -11674,6 +11677,7 @@ fn wo152_pi_and_agy_tps_cost_and_quota_backcalc_survive_reclaim_and_restart() {
             long_session_policy: Default::default(),
             long_session_enabled_threads: HashSet::new(),
             long_session_states: HashMap::new(),
+            handoff_state: handoff::HandoffRuntimeState::default(),
             thread_mailbox: long_session::ThreadMailbox::new(),
             mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
             mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
@@ -12069,6 +12073,7 @@ fn wo152_r1_pi_turn_reset_agy_tps_preserve_codex_multi_req_reasoning_and_rollove
             long_session_policy: Default::default(),
             long_session_enabled_threads: HashSet::new(),
             long_session_states: HashMap::new(),
+            handoff_state: handoff::HandoffRuntimeState::default(),
             thread_mailbox: long_session::ThreadMailbox::new(),
             mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
             mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(

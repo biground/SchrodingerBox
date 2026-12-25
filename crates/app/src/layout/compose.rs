@@ -1833,15 +1833,34 @@ impl WorkbenchShell {
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
         self.add_workspace_menu_open = false;
+        self.return_dual_choice = None;
+        self.rate_limit_backup_dropdown_open = false;
         self.composer_menu = if self.composer_menu == Some(menu) {
             None
         } else {
             self.composer_menu_gen = self.composer_menu_gen.saturating_add(1);
             Some(menu)
         };
-        if self.composer_menu == Some(ComposerPopupMenu::Model) && self.is_new_session_draft() {
-            let active_harness = self.store.active_harness();
-            let _ = self.auto_sync_new_session_harness_models(active_harness, cx);
+        if self.composer_menu == Some(ComposerPopupMenu::Model) {
+            if self.is_new_session_draft() {
+                let active_harness = self.store.active_harness();
+                let _ = self.auto_sync_new_session_harness_models(active_harness, cx);
+            } else if let Some(target_harness) = self
+                .store
+                .active_thread_id
+                .as_deref()
+                .and_then(|tid| self.staged_handoff_for(tid))
+                .map(|s| s.target_harness)
+                && !self
+                    .store
+                    .available_models
+                    .iter()
+                    .any(|m| m.harness == target_harness)
+            {
+                let _ = self.try_dispatch_core_command(UiCommand::RefreshModels {
+                    harness: target_harness,
+                });
+            }
         }
         cx.notify();
     }
@@ -1954,6 +1973,30 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
+        // Uncommitted Commit-on-Send handoff target (`WO-154`): update ONLY the staged target
+        // in-memory with zero SQL writes and without mutating the currently committed thread.
+        if let Some(active_tid) = self.store.active_thread_id.as_deref()
+            && self
+                .staged_handoff
+                .as_ref()
+                .is_some_and(|s| s.source_thread_id == active_tid)
+        {
+            if let Some(ref mut staged) = self.staged_handoff {
+                let target_harness = staged.target_harness;
+                let resolved_label = self
+                    .store
+                    .available_models
+                    .iter()
+                    .find(|m| m.harness == target_harness && m.id == model_id)
+                    .map(|m| m.label.clone())
+                    .unwrap_or_else(|| model_id.clone());
+                staged.model_id = Some(model_id);
+                staged.model_label = resolved_label;
+            }
+            self.composer_menu = None;
+            cx.notify();
+            return;
+        }
         if self.store.select_model(&model_id) {
             let model_harness = self
                 .store
@@ -2008,6 +2051,20 @@ impl WorkbenchShell {
         // Remote new-thread draft: update only the remote draft target (never local defaults!).
         if let Some(draft) = self.store.remote_new_thread_draft.as_mut() {
             draft.thinking_level = level;
+            self.composer_menu = None;
+            cx.notify();
+            return;
+        }
+        // Uncommitted Commit-on-Send handoff target (`WO-154`): mutate staged thinking in-memory.
+        if let Some(active_tid) = self.store.active_thread_id.as_deref()
+            && self
+                .staged_handoff
+                .as_ref()
+                .is_some_and(|s| s.source_thread_id == active_tid)
+        {
+            if let Some(ref mut staged) = self.staged_handoff {
+                staged.thinking_level = level;
+            }
             self.composer_menu = None;
             cx.notify();
             return;
@@ -2954,15 +3011,42 @@ impl WorkbenchShell {
 
             let existing_tid = thread_id.clone().expect("checked Some above");
             let existing_scope = existing_tid.clone();
+            let staged_handoff = self.staged_handoff_for(&existing_tid).cloned();
             let Some(guard_id) = self.submit_guard.try_begin(
                 PendingSubmitKind::ExistingLocal {
-                    thread_id: existing_tid,
+                    thread_id: existing_tid.clone(),
                 },
                 Instant::now(),
             ) else {
                 return;
             };
-            let cmd = if !images.is_empty() {
+            let cmd = if let Some(staged) = staged_handoff.clone() {
+                let trigger_kind = if self
+                    .store
+                    .quota_recovered_banner_for_thread(&existing_tid)
+                    .is_some_and(|b| b.recovered_harness == staged.target_harness)
+                {
+                    workbench_core::model::HandoffTriggerKind::QuotaRecoveredReturn
+                } else {
+                    workbench_core::model::HandoffTriggerKind::ManualSwitch
+                };
+                self.staged_handoff = None;
+                self.return_dual_choice = None;
+                self.rate_limit_backup_dropdown_open = false;
+                UiCommand::HandoffAndSubmitPrompt {
+                    source_thread_id: existing_tid,
+                    target_harness: staged.target_harness,
+                    model_id: staged.model_id,
+                    thinking_level: Some(staged.thinking_level),
+                    handoff_mode: staged.handoff_mode,
+                    trigger_kind,
+                    content: raw,
+                    origin,
+                    references,
+                    annotations,
+                    images,
+                }
+            } else if !images.is_empty() {
                 UiCommand::SubmitMediaPrompt {
                     workspace_id,
                     thread_id,
@@ -3000,6 +3084,11 @@ impl WorkbenchShell {
                     annotations,
                 }
             };
+            let err_op = if staged_handoff.is_some() {
+                "HandoffAndSubmitPrompt"
+            } else {
+                "SubmitPrompt"
+            };
             match self.try_dispatch_core_command(cmd) {
                 Ok(()) => {
                     self.clear_contextual_error_if_scope_matches(&existing_scope);
@@ -3012,7 +3101,10 @@ impl WorkbenchShell {
                 }
                 Err(err) => {
                     self.submit_guard.cancel_active();
-                    self.set_submit_contextual_error_for_scope(existing_scope, "SubmitPrompt", err);
+                    if let Some(staged) = staged_handoff {
+                        self.staged_handoff = Some(staged);
+                    }
+                    self.set_submit_contextual_error_for_scope(existing_scope, err_op, err);
                 }
             }
             cx.notify();
@@ -4794,6 +4886,32 @@ impl WorkbenchShell {
                 cx.stop_propagation();
                 return;
             }
+        }
+        // WO-154: Ctrl+Alt+H (or Cmd+Alt+H) toggles the active-thread Composer engine picker.
+        if (mods.control || mods.platform)
+            && mods.alt
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("h")
+            && !self.has_blocking_modal_overlay(cx)
+            && !self.editing_user_message.is_some()
+        {
+            self.toggle_composer_handoff_shortcut(cx);
+            cx.stop_propagation();
+            return;
+        }
+        // WO-154: Escape dismisses open handoff dual-choice sheet or rate-limit backup dropdown.
+        if !mods.control
+            && !mods.alt
+            && !mods.platform
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("escape")
+            && (self.return_dual_choice.is_some() || self.rate_limit_backup_dropdown_open)
+        {
+            self.return_dual_choice = None;
+            self.rate_limit_backup_dropdown_open = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
         // F6 / Shift+F6: cycle visible shell regions (`005` / F1).
         if !mods.control

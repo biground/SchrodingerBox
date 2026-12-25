@@ -2143,7 +2143,8 @@ pub fn render_usage_metrics_popover(
 
     card = match kind {
         UsagePopoverKind::Quota => {
-            card.child(render_quota_popover_body(theme, state, popover_w, None, cx))
+            let relay = crate::composer::handoff::render_quota_popover_relay_slot(theme, state, cx);
+            card.child(render_quota_popover_body(theme, state, popover_w, relay, cx))
         }
         UsagePopoverKind::Context => card.child(render_context_popover_body(theme, state)),
         UsagePopoverKind::LongSessionHelp => {

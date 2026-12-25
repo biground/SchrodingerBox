@@ -1,4 +1,4 @@
-//! SQLite persistence for system-level scheduled tasks and execution history (`Schema v20`, `WO-159`).
+//! SQLite persistence for system-level scheduled tasks and execution history (`Schema v21`, `WO-159`).
 
 use std::collections::BTreeMap;
 
