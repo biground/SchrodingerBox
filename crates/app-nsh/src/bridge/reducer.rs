@@ -631,7 +631,7 @@ pub fn reduce(
                 return;
             }
             let tid = page.thread_id.clone();
-            let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
+            let (matched_req, is_valid_gen, unsolicited_fallback) = {
                 let mut coord = ui.page_coordinator.borrow_mut();
                 let matches_older = |req: &crate::store::ActivePageRequest| {
                     req.thread_id == tid && page.latest_seq.is_none_or(|s| s < req.cursor_seq)
@@ -658,34 +658,17 @@ pub fn reduce(
                 if let Some(req) = taken_req {
                     let valid = req.generation
                         == coord.current_generation(req.consumer, PageDirection::Older);
-                    let next = if coord.older_in_flight.is_none()
-                        && coord.older_pending_dispatch.is_none()
-                    {
-                        coord.take_next_queued(PageDirection::Older)
-                    } else {
-                        None
-                    };
-                    if let Some(ref n) = next {
-                        coord.older_pending_dispatch = Some(n.clone());
-                        *ui.active_page_request.borrow_mut() = Some(n.clone());
-                    } else {
-                        *ui.active_page_request.borrow_mut() = coord
-                            .older_in_flight
-                            .clone()
-                            .or_else(|| coord.older_pending_dispatch.clone())
-                            .or_else(|| coord.newer_in_flight.clone())
-                            .or_else(|| coord.newer_pending_dispatch.clone());
-                    }
-                    (Some(req), valid, false, next)
+                    (Some(req), valid, false)
                 } else if coord.older_in_flight.is_none() && coord.older_pending_dispatch.is_none()
                 {
                     let unsolicited = !coord.has_any_request();
-                    (None, unsolicited, unsolicited, None)
+                    (None, unsolicited, unsolicited)
                 } else {
-                    (None, false, false, None)
+                    (None, false, false)
                 }
             };
 
+            let had_matched_req = matched_req.is_some();
             if let Some(req) = matched_req {
                 if is_valid_gen {
                     match req.consumer {
@@ -716,6 +699,53 @@ pub fn reduce(
                 }
             }
 
+            let next_queued = if had_matched_req {
+                let mut coord = ui.page_coordinator.borrow_mut();
+                let next =
+                    if coord.older_in_flight.is_none() && coord.older_pending_dispatch.is_none() {
+                        coord.take_next_queued(PageDirection::Older).map(|mut n| {
+                            if n.consumer == PageConsumer::Transcript {
+                                let cur_earliest = {
+                                    let model = ui.model.borrow();
+                                    model
+                                        .threads
+                                        .iter()
+                                        .find(|t| t.id == n.thread_id)
+                                        .or_else(|| {
+                                            model
+                                                .viewing_archived_thread
+                                                .as_ref()
+                                                .filter(|t| t.id == n.thread_id)
+                                        })
+                                        .and_then(|t| t.earliest_loaded_seq)
+                                };
+                                if let Some(e) = cur_earliest
+                                    && n.cursor_seq < e
+                                {
+                                    n.cursor_seq = e;
+                                }
+                            }
+                            n
+                        })
+                    } else {
+                        None
+                    };
+                if let Some(ref n) = next {
+                    coord.older_pending_dispatch = Some(n.clone());
+                    *ui.active_page_request.borrow_mut() = Some(n.clone());
+                } else {
+                    *ui.active_page_request.borrow_mut() = coord
+                        .older_in_flight
+                        .clone()
+                        .or_else(|| coord.older_pending_dispatch.clone())
+                        .or_else(|| coord.newer_in_flight.clone())
+                        .or_else(|| coord.newer_pending_dispatch.clone());
+                }
+                next
+            } else {
+                None
+            };
+
             if let Some(next) = next_queued {
                 let read_track = ReadTrackMeta::Page {
                     consumer: next.consumer,
@@ -736,7 +766,7 @@ pub fn reduce(
                 return;
             }
             let tid = page.thread_id.clone();
-            let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
+            let (matched_req, is_valid_gen, unsolicited_fallback) = {
                 let mut coord = ui.page_coordinator.borrow_mut();
                 let matches_newer = |req: &crate::store::ActivePageRequest| {
                     req.thread_id == tid && page.earliest_seq.is_none_or(|s| s > req.cursor_seq)
@@ -763,34 +793,17 @@ pub fn reduce(
                 if let Some(req) = taken_req {
                     let valid = req.generation
                         == coord.current_generation(req.consumer, PageDirection::Newer);
-                    let next = if coord.newer_in_flight.is_none()
-                        && coord.newer_pending_dispatch.is_none()
-                    {
-                        coord.take_next_queued(PageDirection::Newer)
-                    } else {
-                        None
-                    };
-                    if let Some(ref n) = next {
-                        coord.newer_pending_dispatch = Some(n.clone());
-                        *ui.active_page_request.borrow_mut() = Some(n.clone());
-                    } else {
-                        *ui.active_page_request.borrow_mut() = coord
-                            .newer_in_flight
-                            .clone()
-                            .or_else(|| coord.newer_pending_dispatch.clone())
-                            .or_else(|| coord.older_in_flight.clone())
-                            .or_else(|| coord.older_pending_dispatch.clone());
-                    }
-                    (Some(req), valid, false, next)
+                    (Some(req), valid, false)
                 } else if coord.newer_in_flight.is_none() && coord.newer_pending_dispatch.is_none()
                 {
                     let unsolicited = !coord.has_any_request();
-                    (None, unsolicited, unsolicited, None)
+                    (None, unsolicited, unsolicited)
                 } else {
-                    (None, false, false, None)
+                    (None, false, false)
                 }
             };
 
+            let had_matched_req = matched_req.is_some();
             if let Some(req) = matched_req {
                 if is_valid_gen {
                     match req.consumer {
@@ -820,6 +833,53 @@ pub fn reduce(
                     dirty.prompt_rail = true;
                 }
             }
+
+            let next_queued = if had_matched_req {
+                let mut coord = ui.page_coordinator.borrow_mut();
+                let next =
+                    if coord.newer_in_flight.is_none() && coord.newer_pending_dispatch.is_none() {
+                        coord.take_next_queued(PageDirection::Newer).map(|mut n| {
+                            if n.consumer == PageConsumer::Transcript {
+                                let cur_latest = {
+                                    let model = ui.model.borrow();
+                                    model
+                                        .threads
+                                        .iter()
+                                        .find(|t| t.id == n.thread_id)
+                                        .or_else(|| {
+                                            model
+                                                .viewing_archived_thread
+                                                .as_ref()
+                                                .filter(|t| t.id == n.thread_id)
+                                        })
+                                        .and_then(|t| t.latest_loaded_seq)
+                                };
+                                if let Some(l) = cur_latest
+                                    && n.cursor_seq > l
+                                {
+                                    n.cursor_seq = l;
+                                }
+                            }
+                            n
+                        })
+                    } else {
+                        None
+                    };
+                if let Some(ref n) = next {
+                    coord.newer_pending_dispatch = Some(n.clone());
+                    *ui.active_page_request.borrow_mut() = Some(n.clone());
+                } else {
+                    *ui.active_page_request.borrow_mut() = coord
+                        .newer_in_flight
+                        .clone()
+                        .or_else(|| coord.newer_pending_dispatch.clone())
+                        .or_else(|| coord.older_in_flight.clone())
+                        .or_else(|| coord.older_pending_dispatch.clone());
+                }
+                next
+            } else {
+                None
+            };
 
             if let Some(next) = next_queued {
                 let read_track = ReadTrackMeta::Page {
@@ -1950,6 +2010,9 @@ pub fn reduce(
             dirty.sidebar = true;
         }
         CoreEvent::RemoteHostThreadsLoaded(page) => {
+            if !ui.is_remote_host_valid_for_open(&page.host_id) {
+                return;
+            }
             ui.model.borrow_mut().apply_remote_host_threads_loaded(page);
             // R2-03 (R5 §2.1): list snapshots / pagination pages can reveal previously unloaded
             // old threads (`U` on page 2 or after a search filter change) and therefore MUST NEVER
@@ -1969,6 +2032,14 @@ pub fn reduce(
             pending_interactions,
             subscription_id,
         } => {
+            // R2-06 / R-205i: re-verify authoritative peer validity BEFORE touching open
+            // provenance, sidebar summaries, pending/unresolved creations, active view,
+            // preferences, or remote stream binding so a late reply for an already-removed or
+            // revoked host has zero business side effects.
+            if !ui.is_remote_host_valid_for_open(&host_id) {
+                ui.clear_remote_opens_for_hosts(std::slice::from_ref(&host_id));
+                return;
+            }
             let tid = thread.thread_id.clone();
             let sw_id = thread.shared_workspace_id.clone();
 
@@ -2926,17 +2997,12 @@ pub fn reduce(
                 && let Some(arg) = target_arg
                 && let Some((h, t)) = arg.split_once('/')
             {
-                // R2-03 / R-205h P1 & R2: a `RemoteThreadStream` error emitted AFTER
-                // `RemoteThreadOpened` (or when an `Opened` frame may have been lost via recovery
-                // `DropStale` / `DropAmbiguousAndRefetch` / `Lagged` / forward `AcceptedWithGap`)
-                // must NEVER consume a subsequent accepted `OpenRemoteThread` token (`U2`); only
-                // certain pre-open stream failures decrement `accepted_remote_opens`.
-                if !ui.consume_opened_remote_stream(h, t)
-                    && !ui.consume_uncertain_opened_stream(h, t)
-                    && !ui.remote_stream_mirror_uncertain.get()
-                {
-                    let _ = ui.consume_accepted_remote_open(h, t);
-                }
+                // R2-03 / R-205i: `Error("RemoteThreadStream")` carries no stream generation ID
+                // and may originate from an unobserved auto-opened stream whose `Opened` frame was
+                // dropped by `Lagged` even after all UI mirrors appear empty. Update stream mirrors
+                // only and NEVER consume `accepted_remote_opens`.
+                let _ = ui.consume_opened_remote_stream(h, t);
+                let _ = ui.consume_uncertain_opened_stream(h, t);
                 ui.maybe_reset_remote_stream_mirror_uncertain();
             }
             let mut cleared = false;
@@ -3294,6 +3360,11 @@ fn is_older_page_monotonic_for_thread(
     let Some(cur_earliest) = thr.earliest_loaded_seq else {
         return true;
     };
+    if let Some(req) = matched_req
+        && req.cursor_seq < cur_earliest
+    {
+        return false;
+    }
     if page.items.is_empty() {
         return match matched_req {
             Some(req) => {
@@ -3343,6 +3414,11 @@ fn is_newer_page_monotonic_for_thread(
     let Some(cur_latest) = thr.latest_loaded_seq else {
         return true;
     };
+    if let Some(req) = matched_req
+        && req.cursor_seq > cur_latest
+    {
+        return false;
+    }
     if page.items.is_empty() {
         return match matched_req {
             Some(req) => {
