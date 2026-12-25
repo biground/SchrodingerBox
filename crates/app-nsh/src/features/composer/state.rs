@@ -40,6 +40,8 @@ pub struct PendingSubmitSnapshot {
     pub payload: SendDraftPayload,
     /// Queue item ID when this submission originated from queue auto-dequeue or manual steer.
     pub source_queue_id: Option<u64>,
+    /// True when this submission originated from automatic turn-completion dequeue (`WO-209c`, `R2-P1-02`).
+    pub from_auto_dequeue: bool,
     /// Ensures a single `PreflightRevalidateNotice` triggers at most one revalidation attempt.
     pub revalidated_once: bool,
 }
@@ -98,6 +100,40 @@ pub struct PendingDangerousPermission {
     pub draft_generation: u64,
     pub harness: HarnessKind,
     pub mode_id: String,
+}
+
+/// Committed authoritative composer target identity used to separate real target switches
+/// from late/background `CoreEvent` replies (`WO-209c`, `R2-P1-01`, `R2-P1-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthoritativeComposerTarget {
+    pub active_thread: crate::store::ActiveThreadSignal,
+    pub draft_key: String,
+    pub workspace_id: String,
+    pub is_remote_new_draft: bool,
+}
+
+/// Captures the current committed authoritative composer target from [`UiStore::model`].
+pub fn snapshot_authoritative_composer_target(ui: &UiStore) -> AuthoritativeComposerTarget {
+    let model = ui.model.borrow();
+    let active_thread = if let Some(remote) = model.active_remote_thread.as_ref() {
+        crate::store::ActiveThreadSignal::remote(
+            remote.host_id.clone(),
+            remote.summary.thread_id.clone(),
+        )
+    } else if let Some(tid) = model.active_thread_id.as_ref() {
+        crate::store::ActiveThreadSignal::local(tid.clone())
+    } else {
+        crate::store::ActiveThreadSignal::default()
+    };
+    let draft_key = model.active_composer_draft_key().unwrap_or_default();
+    let workspace_id = model.active_workspace_id.clone();
+    let is_remote_new_draft = model.remote_new_thread_draft.is_some();
+    AuthoritativeComposerTarget {
+        active_thread,
+        draft_key,
+        workspace_id,
+        is_remote_new_draft,
+    }
 }
 
 /// Mutable interior state of one composer runtime bound to a single [`UiStore`].
@@ -177,6 +213,12 @@ pub struct ComposerState {
     /// Last draft text seen in `on_change` per `draft_key` to derive accurate post-edit caret
     /// offsets before NSH's subsequent `SelectionChange` arrives (`P1-1`).
     pub last_observed_draft_text: BTreeMap<String, String>,
+    /// Last committed authoritative composer target observed by lifecycle hooks (`WO-209c`, `R2-P1-03`).
+    pub last_authoritative_target: Option<AuthoritativeComposerTarget>,
+    /// Last observed `UiStore::local_new_draft_generation()` (`WO-209c`, `R2-P1-01`, `R2-P2-02`).
+    pub last_observed_draft_generation: u64,
+    /// Ensures the reactive target/generation cleanup effect is registered at most once per store.
+    pub authoritative_target_effect_installed: bool,
 }
 
 impl Default for ComposerState {
@@ -224,6 +266,9 @@ impl Default for ComposerState {
             draft_model_overrides: BTreeMap::new(),
             draft_thinking_overrides: BTreeMap::new(),
             last_observed_draft_text: BTreeMap::new(),
+            last_authoritative_target: None,
+            last_observed_draft_generation: 0,
+            authoritative_target_effect_installed: false,
         }
     }
 }

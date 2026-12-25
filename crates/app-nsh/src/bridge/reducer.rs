@@ -179,8 +179,9 @@ pub fn reduce(
             let explicit_override = *ui.lifecycle_mode_explicit.borrow();
             let current_bg = ui.signals.background_host_mode.get_untracked();
             let authoritative_prefs = ui.sync_preferences_from_authoritative();
-            let (effective_bg, has_pending) = {
+            let (effective_bg, has_pending, workspace_changed) = {
                 let mut model = ui.model.borrow_mut();
+                let prev_workspace_id = model.active_workspace_id.clone();
                 // F6: synchronize pinned & session-tab retention sets before applying initial snapshot.
                 crate::store::sync_model_retention_sets(&mut model, &authoritative_prefs);
                 model.apply_initial_snapshot(snapshot);
@@ -194,8 +195,13 @@ pub fn reduce(
                     || model
                         .active_display_thread()
                         .is_some_and(|t| !t.pending_interactions.is_empty());
-                (model.background_host_mode, pending)
+                let ws_changed = model.active_workspace_id != prev_workspace_id;
+                (model.background_host_mode, pending, ws_changed)
             };
+            if workspace_changed {
+                let _ = ui.invalidate_local_new_draft_permission();
+                dirty.transient = true;
+            }
             *ui.initial_state_loaded.borrow_mut() = true;
             *ui.startup_retry_dispatched.borrow_mut() = false;
             ui.transient.borrow_mut().startup_error = None;
@@ -292,10 +298,14 @@ pub fn reduce(
             ui.model
                 .borrow_mut()
                 .apply_workspace_opened(project, projects);
+            // WO-209c / R2-P1-01: authoritative workspace activation/switch invalidates any
+            // staged local Codex new-draft permission and advances draft generation.
+            let _ = ui.invalidate_local_new_draft_permission();
             dirty.sidebar = true;
             dirty.workspace = true;
             dirty.composer = true;
             dirty.settings = true;
+            dirty.transient = true;
         }
         CoreEvent::WorkspaceRemoved {
             project_id,
@@ -303,9 +313,17 @@ pub fn reduce(
             shared_workspaces,
             ..
         } => {
-            ui.model
-                .borrow_mut()
-                .apply_workspace_removed(&project_id, projects, shared_workspaces);
+            let workspace_changed = {
+                let mut model = ui.model.borrow_mut();
+                let prev_workspace_id = model.active_workspace_id.clone();
+                model.apply_workspace_removed(&project_id, projects, shared_workspaces);
+                model.active_workspace_id != prev_workspace_id || prev_workspace_id == project_id
+            };
+            if workspace_changed {
+                let _ = ui.invalidate_local_new_draft_permission();
+                dirty.composer = true;
+                dirty.transient = true;
+            }
             dirty.sidebar = true;
             dirty.workspace = true;
             dirty.peers = true;

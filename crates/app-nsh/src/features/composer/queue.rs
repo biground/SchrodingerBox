@@ -21,7 +21,9 @@ use crate::contracts::{DraftMutation, DraftSubmitSource, DraftTarget, SendDraftP
 use crate::store::{DirtyFlags, ThreadTransitionRecord, UiStore};
 use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
 
-use super::preflight::{ComposerSubmitDecision, submit_with_preflight};
+use super::preflight::{
+    ComposerSubmitDecision, submit_with_preflight, submit_with_preflight_auto_dequeue,
+};
 use super::slash::ConfirmedSlashCommand;
 use super::state::ComposerRuntime;
 
@@ -408,6 +410,21 @@ pub fn handle_steer_or_queue_intent(
     true
 }
 
+/// Explicitly resumes a user-paused queue owner (`WO-209c`, `R2-P1-02`).
+pub fn resume_queue_for_owner(runtime: &ComposerRuntime, owner_key: &str) -> bool {
+    let resumed = {
+        let mut st = runtime.state.borrow_mut();
+        let was_paused = st.queue.is_paused(owner_key);
+        st.queue.resume_owner(owner_key);
+        was_paused
+    };
+    if resumed {
+        runtime.bump_queue();
+        runtime.bump_local();
+    }
+    resumed
+}
+
 /// Immediately sends a specific queued item via the unified preflight pipeline (e.g. "立即发送"
 /// / Steer button on a queued row).
 ///
@@ -420,12 +437,14 @@ pub fn dispatch_queued_item_now(
     owner_key: &str,
     queue_id: u64,
 ) -> Option<ComposerSubmitDecision> {
-    let item = runtime
-        .state
-        .borrow()
-        .queue
-        .find_item(owner_key, queue_id)?
-        .clone();
+    let item = {
+        let mut st = runtime.state.borrow_mut();
+        let item = st.queue.find_item(owner_key, queue_id)?.clone();
+        // Explicit user "立即发" resumes auto-dequeue pause for this owner (`WO-209c`, `R2-P1-02`).
+        st.queue.resume_owner(owner_key);
+        st.stop_pending_threads.remove(owner_key);
+        item
+    };
     let decision = submit_with_preflight(ui, runtime, item.payload, Some(item.queue_id));
     runtime.bump_queue();
     Some(decision)
@@ -477,6 +496,12 @@ pub fn dispatch_all_queued_for_owner(
     let mut results = Vec::new();
     if *ui.shutdown_closing.borrow() {
         return results;
+    }
+    {
+        // Explicit user "发送全部" resumes auto-dequeue pause for this owner (`WO-209c`, `R2-P1-02`).
+        let mut st = runtime.state.borrow_mut();
+        st.queue.resume_owner(owner_key);
+        st.stop_pending_threads.remove(owner_key);
     }
     loop {
         let next = runtime.state.borrow().queue.peek_front(owner_key).cloned();
@@ -789,7 +814,7 @@ pub fn process_pending_thread_transitions(
             continue;
         };
         let queue_id = item.queue_id;
-        let decision = submit_with_preflight(ui, runtime, item.payload, Some(queue_id));
+        let decision = submit_with_preflight_auto_dequeue(ui, runtime, item.payload, queue_id);
         dispatched.push((owner_key, queue_id, decision));
     }
 
@@ -799,15 +824,22 @@ pub fn process_pending_thread_transitions(
     dispatched
 }
 
-/// Authoritative pre-dequeue eligibility check re-reading live `UiStore::model`, pause flags, and
-/// transport/disconnect state (`WO-209b`, `P1-02`).
-fn can_auto_dequeue_owner(ui: &UiStore, runtime: &ComposerRuntime, owner_key: &str) -> bool {
+/// Authoritative pre-dequeue eligibility check re-reading live `UiStore::model`, pause flags,
+/// `stop_pending_threads`, and transport/disconnect state (`WO-209b P1-02`, `WO-209c R2-P1-02`).
+pub(crate) fn can_auto_dequeue_owner(
+    ui: &UiStore,
+    runtime: &ComposerRuntime,
+    owner_key: &str,
+) -> bool {
     if *ui.shutdown_closing.borrow() || *ui.transport_disconnected.borrow() {
         return false;
     }
     {
         let st = runtime.state.borrow();
-        if st.queue.is_paused(owner_key) || st.queue.len_for(owner_key) == 0 {
+        if st.queue.is_paused(owner_key)
+            || st.stop_pending_threads.contains(owner_key)
+            || st.queue.len_for(owner_key) == 0
+        {
             return false;
         }
     }
