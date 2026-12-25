@@ -1745,8 +1745,15 @@ fn p0_1_structural_keys_detect_single_to_tool_group_same_count_replace_and_prepe
         proj_merged.structural_keys[1]
     );
     assert!(!matches!(
-        compute_display_list_patch(&proj_before.rows, &proj_merged.rows),
-        DisplayListPatch::Noop
+        compute_display_list_patch(
+            &proj_before.rows,
+            &proj_before.structural_keys,
+            proj_before.rows.len(),
+            &proj_merged.rows,
+            &proj_merged.structural_keys,
+            true,
+        ),
+        DisplayListPatch::None
     ));
 
     // 2. Same-count full page replacement (`[u-1, a-1]` -> `[u-9, a-9]`): structural keys change.
@@ -1816,8 +1823,9 @@ fn p0_1_structural_keys_detect_single_to_tool_group_same_count_replace_and_prepe
     install_transcript_hooks(&cx);
     let ctrl = ensure_controller(&cx);
 
+    let cx_mount = cx.clone();
     let (mount_owner, ()) = create_root(|| {
-        let _stream_el = mount_transcript_stream(&cx);
+        let _stream_el = mount_transcript_stream(cx_mount);
     });
 
     // Trigger same-count `Single -> ToolGroup` merge (`2 rows -> 2 rows`).
@@ -1827,7 +1835,10 @@ fn p0_1_structural_keys_detect_single_to_tool_group_same_count_replace_and_prepe
         &ui,
         &CoreEvent::TranscriptItemUpserted {
             thread_id: "t-p0".to_owned(),
-            item: make_tool_call("t-2", "read", ToolCategory::Read, ToolStatus::Succeeded),
+            item: SequencedTranscriptItem {
+                item_seq: 3,
+                item: make_tool_call("t-2", "read", ToolCategory::Read, ToolStatus::Succeeded),
+            },
         },
     );
     assert!(ctrl.projection_rev.get_untracked() > rev_before_merge);
@@ -1839,7 +1850,10 @@ fn p0_1_structural_keys_detect_single_to_tool_group_same_count_replace_and_prepe
         &ui,
         &CoreEvent::TranscriptItemUpserted {
             thread_id: "t-p0".to_owned(),
-            item: TranscriptItem::assistant("a-9", "new a", "11:01", false),
+            item: SequencedTranscriptItem {
+                item_seq: 4,
+                item: TranscriptItem::assistant("a-9", "new a", "11:01", false),
+            },
         },
     );
     assert!(ctrl.projection_rev.get_untracked() > rev_before_replace);
@@ -1852,7 +1866,6 @@ fn p0_1_structural_keys_detect_single_to_tool_group_same_count_replace_and_prepe
             thread_id: "t-p0".to_owned(),
             item_id: "a-9".to_owned(),
             delta: " more".to_owned(),
-            timestamp: "11:01".to_owned(),
         },
     );
     assert_eq!(ctrl.projection_rev.get_untracked(), rev_before_delta);

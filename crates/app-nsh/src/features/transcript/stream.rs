@@ -1346,9 +1346,16 @@ fn render_active_transcript_view(
         let proj = build_transcript_display_projection(&items);
         let patch = {
             let prev = ctrl_proj.last_projection.borrow();
-            compute_display_list_patch(&prev.rows, &proj.rows)
+            compute_display_list_patch(
+                &prev.rows,
+                &prev.structural_keys,
+                prev.rows.len(),
+                &proj.rows,
+                &proj.structural_keys,
+                true,
+            )
         };
-        if !matches!(patch, DisplayListPatch::Noop) {
+        if !matches!(patch, DisplayListPatch::None) {
             ctrl_proj
                 .structural_patch_count
                 .set(ctrl_proj.structural_patch_count.get().saturating_add(1));
