@@ -16178,9 +16178,8 @@ mod tests {
     fn wo_157_pinned_top_level_order_stays_fixed_across_selection_messages_and_state_changes() {
         use workbench_core::model::{
             PendingInteractionKind, PendingInteractionRef, RemoteHostSidebarState,
-            RemotePendingInteraction,
         };
-        use workbench_core::peer::PairedPeerRecord;
+        use workbench_core::peer::{PairedPeerRecord, RemotePendingInteraction};
 
         let mut store = WorkbenchStore::empty_state();
         store.workspaces = vec![WorkspaceProject::from_local_path("ws-1", r"/workspace/alpha")];
