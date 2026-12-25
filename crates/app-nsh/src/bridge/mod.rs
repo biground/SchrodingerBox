@@ -4132,7 +4132,7 @@ mod tests {
             assert!(ui.signals.recovery_error.get_untracked().is_some());
             assert!(ui.needs_page_reload.borrow().contains(&(
                 Origin::Remote {
-                    host_id: "peer-a".to_owned()
+                    host: "peer-a".to_owned()
                 },
                 "thr-shared".to_owned()
             )));
