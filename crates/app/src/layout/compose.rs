@@ -1543,6 +1543,8 @@ impl WorkbenchShell {
         reference: ThreadReference,
         cx: &mut Context<Self>,
     ) {
+        self.pinned_drag_target = None;
+        self.sidebar_scroll_drag_inside = false;
         self.drag_tracker.mark_dropped();
         self.attach_reference_to_active_composer(reference, cx);
     }

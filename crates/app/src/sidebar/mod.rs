@@ -7,11 +7,11 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Easing as SpriteEasing, Entity, Focusable as _, Global,
-    HighlightStyle, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage as _, StyledText, TimedTransformation, Transformation, Window, div, img,
-    prelude::FluentBuilder as _, px, svg,
+    AnyElement, AppContext as _, Context, DragMoveEvent, Easing as SpriteEasing, Entity,
+    Focusable as _, Global, HighlightStyle, Image, ImageFormat, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, StyledText, TimedTransformation,
+    Transformation, Window, div, img, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::tooltip::Tooltip;
@@ -40,7 +40,7 @@ use crate::composer::{DraggedThreadRef, ThreadDragPreview};
 use crate::layout::WorkbenchShell;
 use crate::settings::SettingsSection;
 use crate::theme::{
-    GpuiTheme, TurnOutcome, local_thread_pref_key, remote_thread_pref_key,
+    GpuiTheme, PinnedDropPlacement, TurnOutcome, local_thread_pref_key, remote_thread_pref_key,
     thread_reference_pref_key,
 };
 
@@ -152,11 +152,28 @@ impl ThreadDragThresholdTracker {
         }
     }
 
-    #[cfg(test)]
     pub fn has_exceeded_threshold(&self) -> bool {
         self.pressed
             .as_ref()
             .is_some_and(|p| p.max_distance_px >= THREAD_DRAG_THRESHOLD_PX)
+    }
+
+    /// Returns the stable pref key (`local:<id>` / `remote:<host_id>:<id>`) of the sidebar row
+    /// currently being actively dragged past [`THREAD_DRAG_THRESHOLD_PX`], if any (`WO-157`).
+    pub fn active_drag_pref_key(&self) -> Option<String> {
+        let press = self.pressed.as_ref()?;
+        if !press.gpui_drag_started
+            || press.dropped
+            || press.max_distance_px < THREAD_DRAG_THRESHOLD_PX
+        {
+            return None;
+        }
+        Some(match &press.target {
+            SidebarRowPressTarget::Local { thread_id, .. } => local_thread_pref_key(thread_id),
+            SidebarRowPressTarget::Remote {
+                host_id, thread_id, ..
+            } => remote_thread_pref_key(host_id, thread_id),
+        })
     }
 
     /// Returns `true` when `.on_click` on local `thread_id` must be suppressed because the pointer
@@ -209,6 +226,67 @@ impl ThreadDragThresholdTracker {
             SidebarRowPressTarget::Remote { .. } => None,
         }
     }
+}
+
+/// Active drag-over target inside the sidebar「置顶」section (`WO-157`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedDragHoverTarget {
+    /// Stable pref key of the pinned top-level session currently being dragged.
+    pub dragged_key: String,
+    /// Stable pref key of the hovered pinned top-level session slot.
+    pub target_key: String,
+    /// Whether dropping here inserts before (top half) or after (bottom half) `target_key`.
+    pub placement: PinnedDropPlacement,
+}
+
+/// Returns `true` when moving `from_idx` to `(target_idx, placement)` leaves the list unchanged (`WO-157`).
+pub fn is_noop_pinned_drop(
+    from_idx: usize,
+    target_idx: usize,
+    placement: PinnedDropPlacement,
+) -> bool {
+    if from_idx == target_idx {
+        return true;
+    }
+    match placement {
+        PinnedDropPlacement::Before => from_idx + 1 == target_idx,
+        PinnedDropPlacement::After => target_idx + 1 == from_idx,
+    }
+}
+
+/// Resolves whether dragging `dragged_key` at pointer `pointer_y` over pinned top-level slot
+/// `target_key` (vertical span `[row_top_y, row_top_y + row_height]`) yields a meaningful
+/// reorder target inside `visible_pinned_keys` (`WO-157`).
+///
+/// Returns `None` when dragging a non-pinned or child thread, hovering the dragged item itself,
+/// or hovering a no-op half immediately adjacent to the dragged item's current position.
+pub fn resolve_pinned_drag_target(
+    visible_pinned_keys: &[String],
+    dragged_key: &str,
+    target_key: &str,
+    pointer_y: f32,
+    row_top_y: f32,
+    row_height: f32,
+) -> Option<PinnedDragHoverTarget> {
+    if dragged_key == target_key || row_height <= 0.0 {
+        return None;
+    }
+    let from_idx = visible_pinned_keys.iter().position(|k| k == dragged_key)?;
+    let target_idx = visible_pinned_keys.iter().position(|k| k == target_key)?;
+    let midpoint = row_top_y + row_height * 0.5;
+    let placement = if pointer_y < midpoint {
+        PinnedDropPlacement::Before
+    } else {
+        PinnedDropPlacement::After
+    };
+    if is_noop_pinned_drop(from_idx, target_idx, placement) {
+        return None;
+    }
+    Some(PinnedDragHoverTarget {
+        dragged_key: dragged_key.to_string(),
+        target_key: target_key.to_string(),
+        placement,
+    })
 }
 
 /// Active right-click context menu state anchored to a sidebar thread row (`M4-07`, `WO-018`, `WO-029`).
@@ -2976,11 +3054,17 @@ pub enum SidebarPinnedEntry<'a> {
 }
 
 impl<'a> SidebarPinnedEntry<'a> {
-    pub fn sort_timestamp_ms(&self) -> i64 {
+    /// Returns the stable `UiPreferences` key (`local:<id>` / `remote:<host_id>:<id>`)
+    /// identifying this pinned top-level entry (`WO-157`).
+    pub fn pref_key(&self) -> String {
         match self {
-            Self::Local(entry) => entry.latest_activity_ms,
-            Self::Remote(entry) => entry.family.latest_activity_ms,
-            Self::RemotePending(entry) => entry.updated_at_ms,
+            Self::Local(entry) => local_thread_pref_key(&entry.family.root.thread.id),
+            Self::Remote(entry) => {
+                remote_thread_pref_key(entry.host_id, &entry.family.root.remote.thread_id)
+            }
+            Self::RemotePending(entry) => {
+                remote_thread_pref_key(&entry.host_id, &entry.thread_id)
+            }
         }
     }
 
@@ -3368,18 +3452,22 @@ pub fn build_sidebar_projection<'a>(
         collapsed_parents,
         host_filter,
         pinned_threads,
+        &[],
         detached_threads,
         hidden_workspaces,
         &BTreeMap::new(),
     )
 }
 
-/// Projects the left sidebar with independent turn unread marks (`WO-018`, `WO-029`).
+/// Projects the left sidebar with user-defined fixed pinned order (`WO-157`) and independent turn
+/// unread marks (`WO-018`, `WO-029`).
+#[allow(clippy::too_many_arguments)]
 pub fn build_sidebar_projection_with_unread<'a>(
     store: &'a WorkbenchStore,
     collapsed_parents: &BTreeSet<String>,
     host_filter: &SidebarHostFilter,
     pinned_threads: &BTreeSet<String>,
+    pinned_order: &[String],
     detached_threads: &BTreeSet<String>,
     hidden_workspaces: &BTreeSet<String>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
@@ -3800,9 +3888,26 @@ pub fn build_sidebar_projection_with_unread<'a>(
         }
     }
 
+    // WO-157: Pinned top-level sessions strictly follow user-defined `pinned_order` with
+    // deterministic key tiebreak for any legacy unordered entries — never jumping on activity,
+    // selection, or run-state updates. Descendants beneath each pinned root keep their existing sort.
+    let mut pinned_rank: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, key) in pinned_order.iter().enumerate() {
+        pinned_rank.entry(key.as_str()).or_insert(idx);
+    }
     pinned_entries.sort_by(|a, b| {
-        b.sort_timestamp_ms()
-            .cmp(&a.sort_timestamp_ms())
+        let key_a = a.pref_key();
+        let key_b = b.pref_key();
+        let rank_a = pinned_rank
+            .get(key_a.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
+        let rank_b = pinned_rank
+            .get(key_b.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
+        rank_a
+            .cmp(&rank_b)
             .then_with(|| a.sort_tiebreak_key().cmp(&b.sort_tiebreak_key()))
     });
 
@@ -3839,6 +3944,9 @@ pub struct SidebarRenderProps<'a> {
     pub stashed_empty_draft_workspaces: &'a BTreeSet<String>,
     pub collapsed_parent_threads: &'a BTreeSet<String>,
     pub pinned_threads: &'a BTreeSet<String>,
+    pub pinned_order: &'a [String],
+    pub active_pinned_drag_key: Option<&'a str>,
+    pub pinned_drag_target: Option<&'a PinnedDragHoverTarget>,
     pub detached_threads: &'a BTreeSet<String>,
     pub hidden_workspaces: &'a BTreeSet<String>,
     pub unread_threads: &'a BTreeMap<String, TurnOutcome>,
@@ -4636,6 +4744,12 @@ pub fn render_sidebar(
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
+                .on_drag_move::<DraggedThreadRef>(cx.listener(
+                    |this, event: &DragMoveEvent<DraggedThreadRef>, _, cx| {
+                        let inside = event.bounds.contains(&event.event.position);
+                        this.set_sidebar_scroll_drag_inside(inside, cx);
+                    },
+                ))
                 .child(render_threads_body(theme, &props, window, cx)),
         )
         .child(
@@ -5400,6 +5514,9 @@ fn render_threads_body(
     let stashed_empty_draft_workspaces = props.stashed_empty_draft_workspaces;
     let collapsed_parents = props.collapsed_parent_threads;
     let pinned_threads = props.pinned_threads;
+    let pinned_order = props.pinned_order;
+    let active_pinned_drag_key = props.active_pinned_drag_key;
+    let pinned_drag_target = props.pinned_drag_target;
     let detached_threads = props.detached_threads;
     let hidden_workspaces = props.hidden_workspaces;
     let unread_threads = props.unread_threads;
@@ -5416,9 +5533,16 @@ fn render_threads_body(
         collapsed_parents,
         props.host_filter,
         pinned_threads,
+        pinned_order,
         detached_threads,
         hidden_workspaces,
         unread_threads,
+    );
+    let visible_pinned_keys: Arc<[String]> = Arc::from(
+        pinned_entries
+            .iter()
+            .map(SidebarPinnedEntry::pref_key)
+            .collect::<Vec<_>>(),
     );
     let pinned_count = pinned_entries.len();
     let has_pinned = !pinned_entries.is_empty();
@@ -5694,14 +5818,21 @@ fn render_threads_body(
                 inner.child(render_empty_filter_notice(theme, store, cx))
             }
         })
-        // WO-018 Section 1: Dedicated Pinned section (shown only when >= 1 pinned session exists)
+        // WO-018 / WO-157 Section 1: Dedicated Pinned section (fixed user order + drag-drop reorder)
         .when(has_pinned, |col| {
             col.child(
                 div()
                     .id("sidebar-pinned-section")
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .pb(px(2.))
+                    .on_drag_move::<DraggedThreadRef>(cx.listener(
+                        |this, event: &DragMoveEvent<DraggedThreadRef>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                this.clear_pinned_drag_target(cx);
+                            }
+                        },
+                    ))
                     .child(
                         div()
                             .id("sidebar-pinned-group-header")
@@ -5712,6 +5843,13 @@ fn render_threads_body(
                             .flex_row()
                             .items_center()
                             .gap(px(6.))
+                            .on_drag_move::<DraggedThreadRef>(cx.listener(
+                                |this, event: &DragMoveEvent<DraggedThreadRef>, _, cx| {
+                                    if event.bounds.contains(&event.event.position) {
+                                        this.clear_pinned_drag_target(cx);
+                                    }
+                                },
+                            ))
                             .child(
                                 svg()
                                     .path(IconName::Pin.path())
@@ -5744,7 +5882,8 @@ fn render_threads_body(
                             ),
                     )
                     .children(pinned_entries.into_iter().enumerate().map(|(idx, entry)| {
-                        match entry {
+                        let entry_key = entry.pref_key();
+                        let entry_el = match entry {
                             SidebarPinnedEntry::Local(local) => render_local_thread_family(
                                 theme,
                                 store,
@@ -5787,7 +5926,17 @@ fn render_threads_body(
                             SidebarPinnedEntry::RemotePending(pending) => {
                                 render_remote_pending_row(theme, store, pending, idx, true, true, cx)
                             }
-                        }
+                        };
+                        render_pinned_sortable_slot(
+                            theme,
+                            idx,
+                            entry_key,
+                            Arc::clone(&visible_pinned_keys),
+                            active_pinned_drag_key,
+                            pinned_drag_target,
+                            entry_el,
+                            cx,
+                        )
                     })),
             )
         })
@@ -5937,6 +6086,123 @@ fn render_threads_body(
                     )
             },
         ))
+}
+
+/// Renders the restrained brand-colored horizontal insertion line + endcap dot indicating
+/// where a dragged pinned top-level session will land (`WO-157`).
+fn render_pinned_drop_indicator(
+    theme: &GpuiTheme,
+    placement: PinnedDropPlacement,
+) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(4.))
+        .right(px(6.))
+        .h(px(6.))
+        .when(placement == PinnedDropPlacement::Before, |el| {
+            el.top(px(-3.))
+        })
+        .when(placement == PinnedDropPlacement::After, |el| {
+            el.bottom(px(-3.))
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .child(
+            div()
+                .size(px(6.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(theme.brand),
+        )
+        .child(
+            div()
+                .flex_1()
+                .h(px(2.))
+                .ml(px(-1.))
+                .rounded_full()
+                .bg(theme.brand),
+        )
+        .into_any_element()
+}
+
+/// Wraps one pinned top-level family entry with GPUI drag-over/drop reorder hooks and visual
+/// source/insertion-line feedback without affecting descendant rows or composer drops (`WO-157`).
+#[allow(clippy::too_many_arguments)]
+fn render_pinned_sortable_slot(
+    theme: &GpuiTheme,
+    idx: usize,
+    entry_key: String,
+    visible_pinned_keys: Arc<[String]>,
+    active_pinned_drag_key: Option<&str>,
+    pinned_drag_target: Option<&PinnedDragHoverTarget>,
+    child: AnyElement,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let is_drag_source = active_pinned_drag_key == Some(entry_key.as_str());
+    let drop_placement = pinned_drag_target
+        .filter(|target| target.target_key == entry_key)
+        .map(|target| target.placement);
+
+    let move_keys = Arc::clone(&visible_pinned_keys);
+    let move_target_key = entry_key.clone();
+    let can_drop_keys = visible_pinned_keys;
+    let can_drop_target_key = entry_key.clone();
+    let drop_target_key = entry_key.clone();
+
+    div()
+        .id(SharedString::from(format!(
+            "sidebar-pinned-slot-{idx}-{entry_key}"
+        )))
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .py(px(1.))
+        .rounded(px(7.))
+        .flex()
+        .flex_col()
+        .when(is_drag_source, |el| el.opacity(0.45))
+        .when(drop_placement.is_some(), |el| {
+            el.bg(theme.brand.opacity(0.06))
+        })
+        .can_drop(move |value, _, _| {
+            let Some(dragged) = value.downcast_ref::<DraggedThreadRef>() else {
+                return false;
+            };
+            let dragged_key = thread_reference_pref_key(&dragged.0);
+            dragged_key != can_drop_target_key
+                && can_drop_keys.iter().any(|k| k == &dragged_key)
+        })
+        .on_drag_move::<DraggedThreadRef>(cx.listener(
+            move |this, event: &DragMoveEvent<DraggedThreadRef>, _, cx| {
+                if !event.bounds.contains(&event.event.position) {
+                    return;
+                }
+                let Some(dragged) = event.dragged_item().downcast_ref::<DraggedThreadRef>() else {
+                    return;
+                };
+                let dragged_key = thread_reference_pref_key(&dragged.0);
+                this.update_pinned_drag_hover(
+                    move_keys.as_ref(),
+                    &dragged_key,
+                    &move_target_key,
+                    f32::from(event.event.position.y),
+                    f32::from(event.bounds.origin.y),
+                    f32::from(event.bounds.size.height),
+                    cx,
+                );
+            },
+        ))
+        .on_drop(cx.listener(
+            move |this, dragged: &DraggedThreadRef, window, cx| {
+                this.drop_pinned_thread_on_target(dragged, &drop_target_key, window, cx);
+            },
+        ))
+        .child(child)
+        .when_some(drop_placement, |el, placement| {
+            el.child(render_pinned_drop_indicator(theme, placement))
+        })
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9405,6 +9671,9 @@ fn render_remote_pending_row(
     let host_id = entry.host_id.clone();
     let thread_id = entry.thread_id.clone();
     let sw_id = entry.shared_workspace_id.clone();
+    let host_down = host_id.clone();
+    let tid_down = thread_id.clone();
+    let sw_down = sw_id.clone();
     let iid = entry.first_interaction_id.clone();
     let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
         v.host_id == entry.host_id && v.summary.thread_id == entry.thread_id
@@ -9416,6 +9685,10 @@ fn render_remote_pending_row(
         entry.thread_title.clone(),
         entry.harness,
     );
+    let drag_ref = ctx_ref.clone();
+    let drag_host_label = entry.host_display_name.clone();
+    let drag_theme = theme.clone();
+    let weak_shell = cx.weak_entity();
     let more_ctx_ref = ctx_ref.clone();
     let row_scope = if is_pinned { "pin" } else { "ws" };
     let id_suffix = format!("rem-pend-{row_scope}-{row_idx}-{}", entry.thread_id);
@@ -9534,21 +9807,51 @@ fn render_remote_pending_row(
         })
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.begin_remote_sidebar_row_press(
+                    host_down.clone(),
+                    tid_down.clone(),
+                    sw_down.clone(),
+                    event.position,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 this.open_thread_context_menu(ctx_ref.clone(), event.position, cx);
                 cx.stop_propagation();
             }),
         )
+        .on_drag(
+            DraggedThreadRef(drag_ref),
+            move |dragged, _cursor_offset, _window, cx| {
+                let _ = weak_shell.update(cx, |this, _| {
+                    this.mark_sidebar_drag_started();
+                });
+                let host_label = drag_host_label.clone();
+                cx.new(|_| {
+                    ThreadDragPreview::with_host_label(
+                        dragged.0.clone(),
+                        Some(host_label),
+                        drag_theme.clone(),
+                    )
+                })
+            },
+        )
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.open_remote_thread_at_interaction(
-                host_id.clone(),
-                thread_id.clone(),
-                Some(sw_id.clone()),
-                Some(iid.clone()),
-                window,
-                cx,
-            );
+            if !this.should_suppress_remote_sidebar_row_click(&host_id, &thread_id) {
+                this.open_remote_thread_at_interaction(
+                    host_id.clone(),
+                    thread_id.clone(),
+                    Some(sw_id.clone()),
+                    Some(iid.clone()),
+                    window,
+                    cx,
+                );
+            }
         }))
         .child(
             div()
@@ -12147,6 +12450,7 @@ mod tests {
             &BTreeSet::new(),
             &SidebarHostFilter::Local,
             &BTreeSet::new(),
+            &[],
             &BTreeSet::new(),
             &BTreeSet::new(),
             &unread,
@@ -12191,6 +12495,7 @@ mod tests {
             &collapsed,
             &SidebarHostFilter::Local,
             &BTreeSet::new(),
+            &[],
             &BTreeSet::new(),
             &BTreeSet::new(),
             &unread,
@@ -13428,7 +13733,8 @@ mod tests {
         pinned.insert(remote_thread_pref_key("chaos", "r-1"));
         pinned.insert(remote_thread_pref_key("chaos", "r-pend"));
 
-        // 1. All view: 4 pinned entries sorted by latest_activity_ms DESC, zero duplicates in workspaces!
+        // 1. All view: 4 pinned entries follow fixed deterministic tiebreak (WO-157: never jumping
+        //    by activity timestamps), with zero duplicates in workspaces!
         let all_proj = build_sidebar_projection(
             &store,
             &empty,
@@ -13446,10 +13752,10 @@ mod tests {
                 SidebarPinnedEntry::RemotePending(p) => p.thread_id.as_str(),
             })
             .collect();
-        assert_eq!(pinned_ids, vec!["r-pend", "r-1", "loc-p1", "loc-c2a"]);
+        assert_eq!(pinned_ids, vec!["loc-c2a", "loc-p1", "r-1", "r-pend"]);
 
         // Pinned `loc-p1` retains its child `loc-c1` inside Pinned.
-        match &all_proj.pinned_entries[2] {
+        match &all_proj.pinned_entries[1] {
             SidebarPinnedEntry::Local(l) => {
                 assert_eq!(l.family.descendants.len(), 1);
                 assert_eq!(l.family.descendants[0].thread.id, "loc-c1");
@@ -15193,6 +15499,7 @@ mod tests {
             &empty,
             &SidebarHostFilter::Local,
             &empty,
+            &[],
             &empty,
             &empty,
             &unread,
@@ -15863,6 +16170,415 @@ mod tests {
             assert!(
                 ctx_src.contains(required_id),
                 "context menu must preserve action `{required_id}`"
+            );
+        }
+    }
+
+    #[test]
+    fn wo_157_pinned_top_level_order_stays_fixed_across_selection_messages_and_state_changes() {
+        use workbench_core::model::{
+            PendingInteractionKind, PendingInteractionRef, RemoteHostSidebarState,
+            RemotePendingInteraction,
+        };
+        use workbench_core::peer::PairedPeerRecord;
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path("ws-1", r"/workspace/alpha")];
+        store.active_workspace_id = "ws-1".into();
+
+        let mut pin_c = make_thread("pin-c", None, None);
+        pin_c.updated_at_ms = 1_000;
+        let mut pin_a = make_thread("pin-a", None, None);
+        pin_a.updated_at_ms = 2_000;
+        let mut pin_b = make_thread("pin-b", None, None);
+        pin_b.updated_at_ms = 9_000;
+        store.threads = vec![pin_c, pin_a, pin_b];
+
+        store.paired_peers = vec![PairedPeerRecord {
+            host_id: "chaos".into(),
+            display_name: "Chaos".into(),
+            cert_sha256: "f".repeat(64),
+            endpoints: vec!["100.64.0.99:7443".into()],
+            relay_url: None,
+            paired_at_ms: 1_000,
+            revoked: false,
+            updated_at_ms: 1_000,
+        }];
+        store.remote_host_states.insert(
+            "chaos".into(),
+            RemoteHostSidebarState {
+                threads: vec![RemoteThreadSummary {
+                    host_id: "chaos".into(),
+                    shared_workspace_id: "sws-1".into(),
+                    thread_id: "r-1".into(),
+                    title: "Remote Pinned".into(),
+                    harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
+                    state: ThreadRunState::Idle,
+                    updated_label: "刚刚".into(),
+                    updated_at_ms: 500,
+                    total_transcript_items: 2,
+                    parent_thread_id: None,
+                    delegation_request_id: None,
+                    delegation_phase: None,
+                    pending_interaction_count: 0,
+                }],
+                pending_interactions: vec![RemotePendingInteraction {
+                    host_id: "chaos".into(),
+                    shared_workspace_id: "sws-1".into(),
+                    thread_id: "r-pend".into(),
+                    thread_title: "Remote Pending Pinned".into(),
+                    harness: HarnessKind::Agy,
+                    interaction_id: "int-r-pend".into(),
+                    kind: PendingInteractionKind::Approval,
+                    summary: "Approve".into(),
+                    updated_at_ms: 50_000,
+                }],
+                ..Default::default()
+            },
+        );
+
+        let pinned_order = vec![
+            local_thread_pref_key("pin-c"),
+            remote_thread_pref_key("chaos", "r-1"),
+            local_thread_pref_key("pin-a"),
+            remote_thread_pref_key("chaos", "r-pend"),
+            local_thread_pref_key("pin-b"),
+        ];
+        let pinned_set: BTreeSet<String> = pinned_order.iter().cloned().collect();
+        let empty = BTreeSet::new();
+
+        let extract_keys = |proj: &SidebarProjection<'_>| -> Vec<String> {
+            proj.pinned_entries
+                .iter()
+                .map(SidebarPinnedEntry::pref_key)
+                .collect()
+        };
+
+        // 1. Initial projection strictly obeys `pinned_order` despite inverted timestamps.
+        let proj_initial = build_sidebar_projection_with_unread(
+            &store,
+            &empty,
+            &SidebarHostFilter::All,
+            &pinned_set,
+            &pinned_order,
+            &empty,
+            &empty,
+            &BTreeMap::new(),
+        );
+        assert_eq!(extract_keys(&proj_initial), pinned_order);
+
+        // 2. Select bottom-most `pin-b`, surge its timestamp, attach a pending approval, mark it
+        //    unread, transition `pin-a` to Running, and spawn a fresh active child under `pin-b`.
+        store.active_thread_id = Some("pin-b".into());
+        store.threads[2].updated_at_ms = 999_999;
+        store.threads[2].pending_interactions.push(PendingInteractionRef {
+            id: "int-pin-b".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "Run deploy".into(),
+        });
+        store.threads[1].state = ThreadRunState::Running {
+            action_summary: "执行测试".into(),
+        };
+        store.threads[1].updated_at_ms = 888_888;
+        let mut pin_b_child = make_thread("pin-b-child", Some("pin-b"), Some(DelegationPhase::Accepted));
+        pin_b_child.updated_at_ms = 1_500_000;
+        pin_b_child.state = ThreadRunState::Running {
+            action_summary: "子代理工作中".into(),
+        };
+        store.threads.push(pin_b_child);
+
+        let mut unread = BTreeMap::new();
+        unread.insert(local_thread_pref_key("pin-b"), TurnOutcome::Done);
+        unread.insert(local_thread_pref_key("pin-a"), TurnOutcome::Failed);
+
+        let proj_after = build_sidebar_projection_with_unread(
+            &store,
+            &empty,
+            &SidebarHostFilter::All,
+            &pinned_set,
+            &pinned_order,
+            &empty,
+            &empty,
+            &unread,
+        );
+        assert_eq!(
+            extract_keys(&proj_after),
+            pinned_order,
+            "WO-157: pinned top-level order must never jump on selection, activity, unread, or state transitions"
+        );
+    }
+
+    #[test]
+    fn wo_157_pinned_root_descendants_keep_existing_activity_sort_while_roots_stay_fixed() {
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path("ws-1", r"/workspace/alpha")];
+        store.active_workspace_id = "ws-1".into();
+
+        let mut pin_top = make_thread("pin-top", None, None);
+        pin_top.updated_at_ms = 1_000;
+        let mut c1 = make_thread("kid-1", Some("pin-top"), Some(DelegationPhase::Succeeded));
+        c1.updated_at_ms = 2_000;
+        let mut c2 = make_thread("kid-2", Some("pin-top"), Some(DelegationPhase::Succeeded));
+        c2.updated_at_ms = 3_000;
+        let mut c3 = make_thread("kid-3", Some("pin-top"), Some(DelegationPhase::Succeeded));
+        c3.updated_at_ms = 4_000;
+
+        let mut pin_bottom = make_thread("pin-bottom", None, None);
+        pin_bottom.updated_at_ms = 10_000;
+        let mut b_kid = make_thread("bottom-kid", Some("pin-bottom"), Some(DelegationPhase::Accepted));
+        b_kid.updated_at_ms = 500_000;
+
+        store.threads = vec![pin_top, c1, c2, c3, pin_bottom, b_kid];
+
+        let pinned_order = vec![
+            local_thread_pref_key("pin-top"),
+            local_thread_pref_key("pin-bottom"),
+        ];
+        let pinned_set: BTreeSet<String> = pinned_order.iter().cloned().collect();
+        let empty = BTreeSet::new();
+
+        let proj_1 = build_sidebar_projection_with_unread(
+            &store,
+            &empty,
+            &SidebarHostFilter::Local,
+            &pinned_set,
+            &pinned_order,
+            &empty,
+            &empty,
+            &BTreeMap::new(),
+        );
+        let root_ids_1: Vec<&str> = proj_1
+            .pinned_entries
+            .iter()
+            .map(|e| match e {
+                SidebarPinnedEntry::Local(l) => l.family.root.thread.id.as_str(),
+                other => panic!("expected local pinned entry, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(root_ids_1, vec!["pin-top", "pin-bottom"]);
+        let SidebarPinnedEntry::Local(top_1) = &proj_1.pinned_entries[0] else {
+            panic!("expected pin-top local entry");
+        };
+        let child_ids_1: Vec<&str> = top_1
+            .family
+            .descendants
+            .iter()
+            .map(|n| n.thread.id.as_str())
+            .collect();
+        assert_eq!(child_ids_1, vec!["kid-3", "kid-2", "kid-1"]);
+
+        // Reawaken `kid-1` with latest activity: `kid-1` bubbles to top inside `pin-top`,
+        // while pinned roots stay fixed as [`pin-top`, `pin-bottom`] despite `bottom-kid` at 500_000.
+        store.threads[1].updated_at_ms = 9_500;
+        store.threads[1].state = ThreadRunState::Running {
+            action_summary: "重新唤醒".into(),
+        };
+        let proj_2 = build_sidebar_projection_with_unread(
+            &store,
+            &empty,
+            &SidebarHostFilter::Local,
+            &pinned_set,
+            &pinned_order,
+            &empty,
+            &empty,
+            &BTreeMap::new(),
+        );
+        let root_ids_2: Vec<&str> = proj_2
+            .pinned_entries
+            .iter()
+            .map(|e| match e {
+                SidebarPinnedEntry::Local(l) => l.family.root.thread.id.as_str(),
+                other => panic!("expected local pinned entry, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(root_ids_2, vec!["pin-top", "pin-bottom"]);
+        let SidebarPinnedEntry::Local(top_2) = &proj_2.pinned_entries[0] else {
+            panic!("expected pin-top local entry");
+        };
+        let child_ids_2: Vec<&str> = top_2
+            .family
+            .descendants
+            .iter()
+            .map(|n| n.thread.id.as_str())
+            .collect();
+        assert_eq!(child_ids_2, vec!["kid-1", "kid-3", "kid-2"]);
+    }
+
+    #[test]
+    fn wo_157_pinned_drag_hit_test_threshold_reorder_and_persistence_restore_end_to_end() {
+        use crate::theme::{
+            UI_PREFERENCES_FILE, UiPreferences, load_persisted_ui_preferences,
+            persist_ui_preferences_to_path,
+        };
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path("ws-1", r"/workspace/alpha")];
+        store.active_workspace_id = "ws-1".into();
+
+        let mut t_a = make_thread("thr-a", None, None);
+        t_a.updated_at_ms = 1_000;
+        let mut t_b = make_thread("thr-b", None, None);
+        t_b.updated_at_ms = 2_000;
+        let mut t_c = make_thread("thr-c", None, None);
+        t_c.updated_at_ms = 3_000;
+        let mut t_child = make_thread("thr-b-child", Some("thr-b"), Some(DelegationPhase::Succeeded));
+        t_child.updated_at_ms = 4_000;
+        let mut t_normal = make_thread("thr-normal", None, None);
+        t_normal.updated_at_ms = 5_000;
+        store.threads = vec![t_a, t_b, t_c, t_child, t_normal];
+
+        let k_a = local_thread_pref_key("thr-a");
+        let k_b = local_thread_pref_key("thr-b");
+        let k_c = local_thread_pref_key("thr-c");
+        let k_child = local_thread_pref_key("thr-b-child");
+        let k_normal = local_thread_pref_key("thr-normal");
+
+        // 1. Pin in sequence b -> a -> c; visible list matches [b, a, c].
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.toggle_thread_pinned(k_b.clone()));
+        assert!(prefs.toggle_thread_pinned(k_a.clone()));
+        assert!(prefs.toggle_thread_pinned(k_c.clone()));
+        let visible = vec![k_b.clone(), k_a.clone(), k_c.clone()];
+
+        // 2. Hit-test midpoint split, self/no-op suppression, and child/unpinned rejection.
+        assert_eq!(
+            resolve_pinned_drag_target(&visible, &k_b, &k_b, 10.0, 0.0, 32.0),
+            None
+        );
+        // Dragging index 0 (`b`) onto top half of index 1 (`a`) is a no-op -> None.
+        assert_eq!(
+            resolve_pinned_drag_target(&visible, &k_b, &k_a, 40.0, 32.0, 32.0),
+            None
+        );
+        // Dragging index 0 (`b`) onto bottom half of index 1 (`a`) inserts After `a`.
+        let drop_after_a = resolve_pinned_drag_target(&visible, &k_b, &k_a, 54.0, 32.0, 32.0)
+            .expect("dragging b onto bottom half of a must produce After target");
+        assert_eq!(drop_after_a.placement, PinnedDropPlacement::After);
+        // Dragging index 2 (`c`) onto top half of index 0 (`b`) inserts Before `b`.
+        let drop_before_b = resolve_pinned_drag_target(&visible, &k_c, &k_b, 6.0, 0.0, 32.0)
+            .expect("dragging c onto top half of b must produce Before target");
+        assert_eq!(drop_before_b.placement, PinnedDropPlacement::Before);
+        // Non-pinned workspace thread or descendant child row can never reorder pinned slots.
+        assert_eq!(
+            resolve_pinned_drag_target(&visible, &k_normal, &k_b, 6.0, 0.0, 32.0),
+            None
+        );
+        assert_eq!(
+            resolve_pinned_drag_target(&visible, &k_child, &k_a, 40.0, 32.0, 32.0),
+            None
+        );
+
+        // 3. Apply drag reorder (`c` Before `b` -> [c, b, a]), persist to disk, reload & project.
+        assert!(prefs.reorder_pinned_thread(
+            &drop_before_b.dragged_key,
+            &drop_before_b.target_key,
+            drop_before_b.placement,
+        ));
+        let unique = format!(
+            "wo-157-sidebar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let pref_path = temp_dir.join(UI_PREFERENCES_FILE);
+        persist_ui_preferences_to_path(&pref_path, &prefs).expect("persist reordered prefs");
+        let restored =
+            load_persisted_ui_preferences(Some(&pref_path)).expect("reload reordered prefs");
+        let empty = BTreeSet::new();
+        let proj_restored = build_sidebar_projection_with_unread(
+            &store,
+            &empty,
+            &SidebarHostFilter::Local,
+            &restored.pinned_threads,
+            &restored.pinned_order,
+            &empty,
+            &empty,
+            &BTreeMap::new(),
+        );
+        let restored_keys: Vec<String> = proj_restored
+            .pinned_entries
+            .iter()
+            .map(SidebarPinnedEntry::pref_key)
+            .collect();
+        assert_eq!(restored_keys, vec![k_c.clone(), k_b.clone(), k_a.clone()]);
+
+        // 4. Unpin middle item `b` -> remaining order stays [c, a] and `b` returns to workspace.
+        let mut after_unpin = restored;
+        assert!(!after_unpin.toggle_thread_pinned(k_b.clone()));
+        let proj_unpinned = build_sidebar_projection_with_unread(
+            &store,
+            &empty,
+            &SidebarHostFilter::Local,
+            &after_unpin.pinned_threads,
+            &after_unpin.pinned_order,
+            &empty,
+            &empty,
+            &BTreeMap::new(),
+        );
+        let remaining_keys: Vec<String> = proj_unpinned
+            .pinned_entries
+            .iter()
+            .map(SidebarPinnedEntry::pref_key)
+            .collect();
+        assert_eq!(remaining_keys, vec![k_c, k_a]);
+
+        // 5. Drag threshold tracker gates `active_drag_pref_key()` cleanly at 6px and clears on drop.
+        let mut tracker = ThreadDragThresholdTracker::default();
+        tracker.begin_press("thr-c".into(), None, 20.0, 20.0);
+        tracker.mark_gpui_drag_started();
+        assert!(!tracker.record_move(20.0, 23.0));
+        assert_eq!(tracker.active_drag_pref_key(), None);
+        assert!(tracker.record_move(20.0, 28.0));
+        assert_eq!(
+            tracker.active_drag_pref_key(),
+            Some(local_thread_pref_key("thr-c"))
+        );
+        tracker.mark_dropped();
+        assert_eq!(tracker.active_drag_pref_key(), None);
+        assert_eq!(tracker.finish_mouse_up_target(), None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_157_sidebar_pinned_drag_wiring_and_font_guard() {
+        let sidebar_src = include_str!("mod.rs").replace("\r\n", "\n");
+        let (sidebar_prod, _) = sidebar_src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        let nav_src = include_str!("../layout/navigation.rs");
+        let view_src = include_str!("../layout/view.rs");
+
+        assert!(sidebar_prod.contains("fn render_pinned_drop_indicator("));
+        assert!(sidebar_prod.contains("fn render_pinned_sortable_slot("));
+        assert!(sidebar_prod.contains("pub fn resolve_pinned_drag_target("));
+        assert!(sidebar_prod.contains("sidebar-pinned-slot-"));
+        assert!(sidebar_prod.contains("this.update_pinned_drag_hover("));
+        assert!(sidebar_prod.contains("this.drop_pinned_thread_on_target("));
+        assert!(!sidebar_prod.contains("sort_timestamp_ms"));
+        assert!(nav_src.contains("reorder_pinned_thread_preference("));
+        assert!(view_src.contains("pinned_order: &ui_prefs.pinned_order"));
+        assert!(view_src.contains("active_pinned_drag_key:"));
+        assert!(view_src.contains("pinned_drag_target,"));
+
+        // Verify WO-157 visual helpers add zero sub-15px typography.
+        let helper_start = sidebar_prod
+            .find("\nfn render_pinned_drop_indicator(")
+            .expect("render_pinned_drop_indicator must exist");
+        let helper_end = sidebar_prod[helper_start..]
+            .find("\n#[allow(clippy::too_many_arguments)]\nfn render_local_workspace_section(")
+            .map(|off| helper_start + off)
+            .expect("render_local_workspace_section follows pinned drag helpers");
+        let helper_src = &sidebar_prod[helper_start..helper_end];
+        for forbidden in [".text_xs(", ".text_sm(", ".text_size("] {
+            assert!(
+                !helper_src.contains(forbidden),
+                "WO-157 pinned drop indicator/slot must not introduce typography call `{forbidden}`"
             );
         }
     }
