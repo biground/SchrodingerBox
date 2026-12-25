@@ -95,7 +95,6 @@ struct TestHarness {
 
 impl Drop for TestHarness {
     fn drop(&mut self) {
-        self.cx.store.clear_runtime_handles();
         self.owner.dispose();
     }
 }
