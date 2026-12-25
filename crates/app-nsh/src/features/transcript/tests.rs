@@ -2994,10 +2994,10 @@ fn r2_2_3_4_appended_detached_count_stale_approval_guard_and_turn_metrics_isolat
 
     // 1. §2.2: Detached scroll counts only `UserMessage`/`AssistantMessage` on `TranscriptItemAppended`
     //    and `TranscriptItemUpserted`; tool calls set `tail_changed` without inflating `new_message_count`.
-    ctrl.pagination.borrow_mut().scroll_anchor = ScrollAnchorState::Detached {
-        anchor_item_id: "u-1".to_owned(),
-        offset_px: 120.0,
-    };
+    ctrl.pagination
+        .borrow_mut()
+        .update_scroll_metrics(120.0, 2000.0, 600.0, Some("u-1"));
+    assert!(ctrl.pagination.borrow().is_detached_from_bottom());
     ui.event_observers.notify(
         &ui,
         &CoreEvent::TranscriptItemAppended {
