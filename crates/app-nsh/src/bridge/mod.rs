@@ -16874,6 +16874,639 @@ mod tests {
             );
         }
 
+        // 4. R-205h P1 core counterexample:
+        //    U1 & U2 accepted -> Opened(U1) -> post-open Error("RemoteThreadStream(H/U)")
+        //    -> switch to NewThread(H, W) -> Opened(U2) -> submit Y(v2) -> late Opened(X) -> Y fails!
+        //    The post-open stream error MUST decrement `opened_unclosed_streams` ONLY and NEVER
+        //    consume U2's accepted token!
+        {
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui = Rc::new(make_test_ui_store(make_active_thread_store("thr-r7-p1")));
+            let creates = Rc::new(Cell::new(0usize));
+            let c_cnt = Rc::clone(&creates);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                if matches!(cmd, UiCommand::CreateRemoteThread { .. }) {
+                    c_cnt.set(c_cnt.get() + 1);
+                }
+                Ok(SendDisposition::Queued)
+            }));
+            let driver = Rc::new(RefCell::new(PumpDriver::new()));
+            super::pump::install_driver_recovery_hooks(&driver, &ui, None);
+
+            let mut seq = 0u64;
+            let mut next_seq = || {
+                seq += 1;
+                seq
+            };
+            let host = "peer-r7-p1";
+            let sw = "sw-r7-p1";
+            let rkey = WorkbenchStore::remote_new_thread_draft_key(host, sw);
+            let u_id = "rem-r7-p1-u";
+
+            let _ = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteHostThreadsLoaded(
+                        workbench_core::peer::RemoteHostThreadsPage {
+                            host_id: host.to_owned(),
+                            shared_workspace_id: Some(sw.to_owned()),
+                            search: String::new(),
+                            threads: vec![make_remote_summary(host, sw, "rem-p0")],
+                            next_cursor: Some("p2".to_owned()),
+                            has_more: true,
+                            is_append: false,
+                            shared_workspaces: None,
+                        },
+                    ),
+                })],
+                1,
+            );
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            let v1_0 = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v1_0),
+                    mutation: DraftMutation::SetText("p1-x-v1".to_owned()),
+                },
+            );
+            let v1 = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "p1-x-v1", v1)),
+            );
+            std::thread::sleep(Duration::from_millis(2));
+            let lag = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Lagged {
+                    missed_from_seq: next_seq(),
+                }],
+                2,
+            );
+            assert!(dispatch_recovery_command(&ui, lag.post_ack_commands[0].clone()).is_ok());
+            let _ = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
+                })],
+                3,
+            );
+            assert!(ui.finish_expired_pending_create_verification());
+            let _ = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteHostThreadsLoaded(
+                        workbench_core::peer::RemoteHostThreadsPage {
+                            host_id: host.to_owned(),
+                            shared_workspace_id: Some(sw.to_owned()),
+                            search: String::new(),
+                            threads: vec![make_remote_summary(host, sw, u_id)],
+                            next_cursor: None,
+                            has_more: false,
+                            is_append: true,
+                            shared_workspaces: None,
+                        },
+                    ),
+                })],
+                4,
+            );
+
+            // Accept U1 and U2 back-to-back.
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: u_id.to_owned(),
+                    target_seq: None,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: u_id.to_owned(),
+                    target_seq: None,
+                },
+            );
+            let pair = (host.to_owned(), u_id.to_owned());
+            assert_eq!(
+                ui.accepted_remote_opens.borrow().get(&pair).copied(),
+                Some(2)
+            );
+
+            // Opened(U1): accepted 2 -> 1, opened_unclosed_streams 0 -> 1.
+            let _ = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, u_id),
+                        snapshot: make_remote_snapshot(u_id, "m-p1-u1"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 801,
+                    },
+                })],
+                5,
+            );
+            assert_eq!(
+                ui.accepted_remote_opens.borrow().get(&pair).copied(),
+                Some(1)
+            );
+            assert_eq!(
+                ui.opened_unclosed_streams.borrow().get(&pair).copied(),
+                Some(1)
+            );
+
+            // Post-open Error("RemoteThreadStream(H/U)") on U1's stream: MUST consume
+            // opened_unclosed_streams 1 -> 0 and NEVER touch accepted_remote_opens (stays 1)!
+            let _ = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::Error {
+                        operation: format!("RemoteThreadStream({host}/{u_id})"),
+                        message: "stream reconnect exhausted after Opened(U1)".to_owned(),
+                    },
+                })],
+                6,
+            );
+            assert!(ui.opened_unclosed_streams.borrow().get(&pair).is_none());
+            assert_eq!(
+                ui.accepted_remote_opens.borrow().get(&pair).copied(),
+                Some(1),
+                "R-205h P1: post-open stream error on U1 must NEVER consume U2's accepted token"
+            );
+
+            // Switch back to NewThread(H, W), then deliver Opened(U2)!
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            let sel_nt = ui.latest_selection.borrow().clone();
+            let _ = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, u_id),
+                        snapshot: make_remote_snapshot(u_id, "m-p1-u2"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 802,
+                    },
+                })],
+                7,
+            );
+            assert!(ui.accepted_remote_opens.borrow().get(&pair).is_none());
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1),
+                "R-205h P1: Opened(U2) must remain from_known_open and preserve unresolved X"
+            );
+            assert!(!ui.is_reconciled_expired_remote_id(host, sw, u_id));
+            assert_eq!(*ui.latest_selection.borrow(), sel_nt);
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+
+            // Submit Y(v2) -> tainted_at_creation == true -> late Opened(X) -> Y fails -> v2 safe!
+            let v2_0 = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v2_0),
+                    mutation: DraftMutation::SetText("p1-y-v2-safe".to_owned()),
+                },
+            );
+            let v2 = ui.model.borrow().draft_version_for(Some(&rkey));
+            ui.mark_draft_dirty(rkey.clone(), v2);
+            ui.confirmed_draft_versions.borrow_mut().remove(&rkey);
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "p1-y-v2-safe", v2)),
+            );
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted() && p.tainted_at_creation)
+            );
+            let _ = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-p1-late-x"),
+                        snapshot: make_remote_snapshot("rem-p1-late-x", "m-late-x"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 803,
+                    },
+                })],
+                8,
+            );
+            let _ = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::Error {
+                        operation: format!("CreateRemoteThread({host}/{sw})"),
+                        message: "Y failed".to_owned(),
+                    },
+                })],
+                9,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "p1-y-v2-safe"
+            );
+            assert_eq!(ui.dirty_draft_owners.borrow().get(&rkey).copied(), Some(v2));
+            assert!(ui.confirmed_draft_versions.borrow().get(&rkey).is_none());
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+
+            // Explicit acknowledge -> new create Z claims cleanly!
+            assert_eq!(acknowledge_unresolved_remote_creates(&ui, host, sw), 1);
+            let vz_0 = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(vz_0),
+                    mutation: DraftMutation::SetText("p1-z-clean".to_owned()),
+                },
+            );
+            let vz = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "p1-z-clean", vz)),
+            );
+            let _ = driver.borrow_mut().process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-p1-z-ok"),
+                        snapshot: make_remote_snapshot("rem-p1-z-ok", "m-z"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 804,
+                    },
+                })],
+                10,
+            );
+            assert_eq!(
+                ui.model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .map(|v| v.summary.thread_id.as_str()),
+                Some("rem-p1-z-ok")
+            );
+        }
+
+        // 5. Existing active stream variant: U already has an opened stream U0 -> accept U1 & U2
+        //    -> U0 emits Error("RemoteThreadStream(H/U)") -> switch to NewThread -> both Opened(U1)
+        //    and Opened(U2) preserve `from_known_open` and never pop unresolved X!
+        {
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui = make_test_ui_store(make_active_thread_store("thr-r7-u0"));
+            *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            let mut drv = PumpDriver::new();
+            let host = "peer-r7-u0";
+            let sw = "sw-r7-u0";
+            let u_id = "rem-u0";
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
+                })],
+                1,
+            );
+            ui.unresolved_expired_remote_creates
+                .borrow_mut()
+                .entry((host.to_owned(), sw.to_owned()))
+                .or_default()
+                .push_back(crate::store::UnresolvedExpiredRemoteCreate {
+                    preexisting_remote_thread_ids: std::collections::HashSet::new(),
+                });
+
+            // Establish already-opened stream U0.
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: u_id.to_owned(),
+                    target_seq: None,
+                },
+            );
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, u_id),
+                        snapshot: make_remote_snapshot(u_id, "m-u0"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 810,
+                    },
+                })],
+                2,
+            );
+            let pair = (host.to_owned(), u_id.to_owned());
+            assert!(ui.accepted_remote_opens.borrow().get(&pair).is_none());
+            assert_eq!(
+                ui.opened_unclosed_streams.borrow().get(&pair).copied(),
+                Some(1)
+            );
+
+            // Accept U1 and U2 -> U0 emits RemoteThreadStream error -> switch to NewThread ->
+            // both Opened(U1) and Opened(U2) arrive with `from_known_open == true`!
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: u_id.to_owned(),
+                    target_seq: None,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: u_id.to_owned(),
+                    target_seq: None,
+                },
+            );
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::Error {
+                        operation: format!("RemoteThreadStream({host}/{u_id})"),
+                        message: "old U0 stream error".to_owned(),
+                    },
+                })],
+                3,
+            );
+            assert_eq!(
+                ui.accepted_remote_opens.borrow().get(&pair).copied(),
+                Some(2)
+            );
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            let _ = drv.process_frames(
+                &ui,
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 4,
+                        event: CoreEvent::RemoteThreadOpened {
+                            host_id: host.to_owned(),
+                            thread: make_remote_summary(host, sw, u_id),
+                            snapshot: make_remote_snapshot(u_id, "m-u1"),
+                            pending_interactions: Vec::new(),
+                            subscription_id: 811,
+                        },
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 5,
+                        event: CoreEvent::RemoteThreadOpened {
+                            host_id: host.to_owned(),
+                            thread: make_remote_summary(host, sw, u_id),
+                            snapshot: make_remote_snapshot(u_id, "m-u2"),
+                            pending_interactions: Vec::new(),
+                            subscription_id: 812,
+                        },
+                    }),
+                ],
+                4,
+            );
+            assert!(ui.accepted_remote_opens.borrow().get(&pair).is_none());
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1),
+                "existing-stream Error must preserve both U1 and U2 accepted tokens"
+            );
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+        }
+
+        // 6. Silent cancellation residue (U1 cancelled without terminal event, only Opened(U2)
+        //    arrives -> after ack, new thread Z still claims cleanly), plus
+        //    `prune_invalid_navigation_backpressure` release & global key cap!
+        {
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui = make_test_ui_store(make_active_thread_store("thr-r7-cancel"));
+            let full = Rc::new(Cell::new(false));
+            let f_c = Rc::clone(&full);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                if f_c.get() {
+                    Err(CommandSendError::Backpressure {
+                        command: Box::new(cmd),
+                        capacity: 1,
+                    })
+                } else {
+                    Ok(SendDisposition::Queued)
+                }
+            }));
+            let mut drv = PumpDriver::new();
+            let host = "peer-r7-cancel";
+            let sw = "sw-r7-cancel";
+            let rkey = WorkbenchStore::remote_new_thread_draft_key(host, sw);
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
+                })],
+                1,
+            );
+            ui.unresolved_expired_remote_creates
+                .borrow_mut()
+                .entry((host.to_owned(), sw.to_owned()))
+                .or_default()
+                .push_back(crate::store::UnresolvedExpiredRemoteCreate {
+                    preexisting_remote_thread_ids: std::collections::HashSet::new(),
+                });
+
+            // U1 + U2 accepted, U1 silently cancelled, switch to NewThread, only Opened(U2) arrives.
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: "rem-cancel-u".to_owned(),
+                    target_seq: None,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: "rem-cancel-u".to_owned(),
+                    target_seq: None,
+                },
+            );
+            // Also backpressure a 3rd open, then switch to NewThread -> prune releases bp ONLY!
+            full.set(true);
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: "rem-cancel-u".to_owned(),
+                    target_seq: None,
+                },
+            );
+            let pair = (host.to_owned(), "rem-cancel-u".to_owned());
+            assert_eq!(
+                ui.accepted_remote_opens.borrow().get(&pair).copied(),
+                Some(2)
+            );
+            assert_eq!(
+                ui.backpressured_remote_opens.borrow().get(&pair).copied(),
+                Some(1)
+            );
+            full.set(false);
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            assert!(
+                ui.backpressured_remote_opens.borrow().is_empty(),
+                "prune_invalid_navigation_backpressure must release backpressured_remote_opens"
+            );
+            assert_eq!(
+                ui.accepted_remote_opens.borrow().get(&pair).copied(),
+                Some(2),
+                "prune_invalid_navigation_backpressure must preserve accepted_remote_opens"
+            );
+
+            // Only Opened(U2) arrives (2 -> 1 residue): still from_known_open, unresolved stays 1.
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-cancel-u"),
+                        snapshot: make_remote_snapshot("rem-cancel-u", "m-u2"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 820,
+                    },
+                })],
+                2,
+            );
+            assert_eq!(
+                ui.accepted_remote_opens.borrow().get(&pair).copied(),
+                Some(1)
+            );
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
+            );
+
+            // After explicit acknowledge, creating a brand-new thread Z (id != rem-cancel-u)
+            // still claims cleanly even with U's residue!
+            assert_eq!(acknowledge_unresolved_remote_creates(&ui, host, sw), 1);
+            let vz_0 = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(vz_0),
+                    mutation: DraftMutation::SetText("z-after-cancel".to_owned()),
+                },
+            );
+            let vz = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "z-after-cancel", vz)),
+            );
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-cancel-z"),
+                        snapshot: make_remote_snapshot("rem-cancel-z", "m-z"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 821,
+                    },
+                })],
+                3,
+            );
+            assert_eq!(
+                ui.model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .map(|v| v.summary.thread_id.as_str()),
+                Some("rem-cancel-z")
+            );
+
+            // Global key cap guard (`MAX_ACCEPTED_REMOTE_OPEN_KEYS`) bounds long-session residue!
+            let active_pair = (host.to_owned(), "rem-cancel-z".to_owned());
+            ui.record_accepted_remote_open(active_pair.0.clone(), active_pair.1.clone());
+            for i in 0..(crate::store::MAX_ACCEPTED_REMOTE_OPEN_KEYS + 32) {
+                ui.record_accepted_remote_open(host.to_owned(), format!("rem-cap-{i}"));
+            }
+            assert!(
+                ui.accepted_remote_opens.borrow().len()
+                    <= crate::store::MAX_ACCEPTED_REMOTE_OPEN_KEYS
+            );
+            assert!(
+                ui.accepted_remote_opens.borrow().contains_key(&active_pair),
+                "global key cap eviction must protect the currently active remote thread key"
+            );
+        }
+
         owner.dispose();
     }
 
@@ -17152,6 +17785,197 @@ mod tests {
             );
             assert_eq!(extract_seqs(&ui), (42..=89).collect::<Vec<i64>>());
             assert!(ui.model.borrow().threads[0].has_older_history);
+        }
+
+        // 6. Pure-duplicate misplaced newer page (`81..=89` already present, `has_newer = false`)
+        //    MUST NOT overwrite `has_newer_history`!
+        {
+            let ui = make_window_ui("thr-r7-dup-new");
+            let mut drv = PumpDriver::new();
+            handle_intent(
+                &ui,
+                UiIntent::LoadNewerTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-r7-dup-new".to_owned(),
+                    after_seq: 80,
+                    limit: 10,
+                },
+            );
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
+                        thread_id: "thr-r7-dup-new".to_owned(),
+                        items: mk_seq_items(81..=89),
+                        total_items: 300,
+                        earliest_seq: Some(81),
+                        latest_seq: Some(89),
+                        has_more: true,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    }),
+                })],
+                1,
+            );
+            assert_eq!(extract_seqs(&ui), (42..=89).collect::<Vec<i64>>());
+            assert!(ui.model.borrow().threads[0].has_newer_history);
+        }
+
+        // 7. R-205h R2-04 P2-1: misaligned empty pages (`before=30` when `earliest=42`,
+        //    `after=100` when `latest=89`, and unsolicited empty pages) MUST be rejected without
+        //    clearing `has_older_history` / `has_newer_history`, while exact-boundary empty pages
+        //    (`before=42`, `after=89`) legitimately clear the history flags!
+        {
+            // (a) Unsolicited empty pages -> rejected!
+            let ui_unsol = make_window_ui("thr-r7-empty-unsol");
+            let mut drv_unsol = PumpDriver::new();
+            let _ = drv_unsol.process_frames(
+                &ui_unsol,
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 1,
+                        event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-r7-empty-unsol".to_owned(),
+                            items: Vec::new(),
+                            total_items: 300,
+                            earliest_seq: None,
+                            latest_seq: None,
+                            has_more: false,
+                            has_newer: true,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 2,
+                        event: CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-r7-empty-unsol".to_owned(),
+                            items: Vec::new(),
+                            total_items: 300,
+                            earliest_seq: None,
+                            latest_seq: None,
+                            has_more: true,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                ],
+                1,
+            );
+            assert!(ui_unsol.model.borrow().threads[0].has_older_history);
+            assert!(ui_unsol.model.borrow().threads[0].has_newer_history);
+
+            // (b) Misaligned cursor empty pages (`before=30` / `after=100`) -> rejected!
+            let ui_mis = make_window_ui("thr-r7-empty-mis");
+            let mut drv_mis = PumpDriver::new();
+            handle_intent(
+                &ui_mis,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-r7-empty-mis".to_owned(),
+                    before_seq: 30,
+                    limit: 10,
+                },
+            );
+            handle_intent(
+                &ui_mis,
+                UiIntent::LoadNewerTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-r7-empty-mis".to_owned(),
+                    after_seq: 100,
+                    limit: 10,
+                },
+            );
+            let _ = drv_mis.process_frames(
+                &ui_mis,
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 1,
+                        event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-r7-empty-mis".to_owned(),
+                            items: Vec::new(),
+                            total_items: 300,
+                            earliest_seq: None,
+                            latest_seq: None,
+                            has_more: false,
+                            has_newer: true,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 2,
+                        event: CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-r7-empty-mis".to_owned(),
+                            items: Vec::new(),
+                            total_items: 300,
+                            earliest_seq: None,
+                            latest_seq: None,
+                            has_more: true,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                ],
+                1,
+            );
+            assert!(ui_mis.model.borrow().threads[0].has_older_history);
+            assert!(ui_mis.model.borrow().threads[0].has_newer_history);
+            assert!(ui_mis.page_coordinator.borrow().older_in_flight.is_none());
+            assert!(ui_mis.page_coordinator.borrow().newer_in_flight.is_none());
+
+            // (c) Exact boundary empty pages (`before=42` / `after=89`) -> allowed & clear flags!
+            handle_intent(
+                &ui_mis,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-r7-empty-mis".to_owned(),
+                    before_seq: 42,
+                    limit: 10,
+                },
+            );
+            handle_intent(
+                &ui_mis,
+                UiIntent::LoadNewerTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-r7-empty-mis".to_owned(),
+                    after_seq: 89,
+                    limit: 10,
+                },
+            );
+            let _ = drv_mis.process_frames(
+                &ui_mis,
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 3,
+                        event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-r7-empty-mis".to_owned(),
+                            items: Vec::new(),
+                            total_items: 300,
+                            earliest_seq: None,
+                            latest_seq: None,
+                            has_more: false,
+                            has_newer: true,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 4,
+                        event: CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-r7-empty-mis".to_owned(),
+                            items: Vec::new(),
+                            total_items: 300,
+                            earliest_seq: None,
+                            latest_seq: None,
+                            has_more: true,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                ],
+                2,
+            );
+            assert!(!ui_mis.model.borrow().threads[0].has_older_history);
+            assert!(!ui_mis.model.borrow().threads[0].has_newer_history);
         }
 
         owner.dispose();
@@ -17752,13 +18576,19 @@ mod tests {
             );
 
             // Defense-in-depth: even if an invalid remote entry sits at the top of `closed_stack`,
-            // `ReopenClosedTab` MUST discard it without writing preferences, selecting, or sending!
+            // `ReopenClosedTab` MUST discard it without writing preferences, selecting, or sending,
+            // AND still bump `session_tabs_rev` (`R-205h P2-1`)!
             ui.session_tabs
                 .borrow_mut()
                 .closed_stack
                 .push("remote:peer-h:rem-u".to_owned());
+            let tabs_rev_before = ui.signals.session_tabs_rev.get_untracked();
             handle_intent(&ui, UiIntent::ReopenClosedTab);
             assert!(ui.session_tabs.borrow().closed_stack.is_empty());
+            assert!(
+                ui.signals.session_tabs_rev.get_untracked() > tabs_rev_before,
+                "R-205h P2-1: purging invalid closed_stack entries must still bump session_tabs_rev"
+            );
             assert!(
                 !current_ui_preferences()
                     .session_tabs
@@ -17777,10 +18607,11 @@ mod tests {
             );
         }
 
-        // Part B: First-send gate in Idle for removed/revoked hosts vs startup unknown compatibility!
+        // Part B: First-send gate in Idle + `handle_intent(SelectThread)` pre-selection guard
+        // (`R-205h P2-2`) for removed/revoked hosts vs startup unknown compatibility!
         {
             update_ui_preferences(|p| *p = UiPreferences::default());
-            let ui_gate = make_test_ui_store(WorkbenchStore::empty_state());
+            let ui_gate = make_test_ui_store(make_active_thread_store("thr-keep"));
             let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
             let s_c = Rc::clone(&sent);
             *ui_gate.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
@@ -17805,7 +18636,22 @@ mod tests {
             assert_eq!(sent.borrow().len(), 1);
             sent.borrow_mut().clear();
 
-            // Once authoritative without `peer-h` -> Idle first-send MUST be blocked (sent == 0)!
+            // Establish a valid local selection before authoritative rejection check.
+            handle_intent(
+                &ui_gate,
+                UiIntent::SelectThread {
+                    host_id: None,
+                    shared_workspace_id: None,
+                    thread_id: "thr-keep".to_owned(),
+                    target_seq: None,
+                },
+            );
+            sent.borrow_mut().clear();
+
+            // Once authoritative without `peer-h`:
+            // 1. Direct `dispatch_core_command(OpenRemoteThread)` is blocked (sent == 0).
+            // 2. `handle_intent(UiIntent::SelectThread(peer-h))` is blocked BEFORE mutating
+            //    `latest_selection` or recovery target (`R-205h P2-2`)!
             ui_gate.paired_peers_authoritative.set(true);
             assert!(
                 dispatch_core_command(
@@ -17819,6 +18665,23 @@ mod tests {
                     }
                 )
                 .is_err()
+            );
+            handle_intent(
+                &ui_gate,
+                UiIntent::SelectThread {
+                    host_id: Some("peer-h".to_owned()),
+                    shared_workspace_id: Some("sw-h".to_owned()),
+                    thread_id: "rem-u".to_owned(),
+                    target_seq: None,
+                },
+            );
+            assert!(
+                ui_gate
+                    .latest_selection
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.matches_local("thr-keep")),
+                "R-205h P2-2: invalid remote SelectThread must not overwrite latest_selection"
             );
             assert!(sent.borrow().is_empty());
             assert!(ui_gate.pending_backpressure.borrow().is_empty());
@@ -17953,6 +18816,14 @@ mod tests {
                 "R7 §2.4 (case={case_kind}): ClearRemoteStreamScope must be emitted"
             );
             assert!(
+                !effects.iter().any(|e| matches!(
+                    e,
+                    EffectRequest::DispatchCommand(cmd)
+                        if matches!(&**cmd, UiCommand::OpenRemoteThread { .. })
+                )),
+                "R-205h P2-4 (case={case_kind}): preserving in-flight B must never emit OpenRemoteThread"
+            );
+            assert!(
                 ui.latest_selection
                     .borrow()
                     .as_ref()
@@ -17982,6 +18853,129 @@ mod tests {
                     .is_some_and(|t| t.transcript.iter().any(|i| i.id() == "m-b-landed")),
                 "R7 §2.4 (case={case_kind}): ThreadSelected(B) must land with B's transcript"
             );
+        }
+
+        // Part D (`R-205h P2-3 & P2-4`):
+        //   1. Invalid remote entry on top of valid local + valid remote entries in `closed_stack`
+        //      is skipped so both valid entries reopen cleanly (including valid remote undo!).
+        //   2. At 64-tab cap (`MAX_SESSION_TABS`), `ReopenClosedTab` does NOT pop/lose the valid
+        //      candidate on `closed_stack`.
+        //   3. `PairedPeerRevocationUpdated { host_id, revoked: true, peers: [] }` (partial peers
+        //      list) still purges `host_id` from tabs, closed_stack, and open counters!
+        {
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let mut model = WorkbenchStore::empty_state();
+            model.set_paired_peers(vec![PairedPeerRecord {
+                host_id: "peer-ok".to_owned(),
+                display_name: "Peer OK".to_owned(),
+                cert_sha256: "fp-ok".to_owned(),
+                endpoints: Vec::new(),
+                relay_url: None,
+                paired_at_ms: 1,
+                revoked: false,
+                updated_at_ms: 1,
+            }]);
+            model
+                .threads
+                .push(make_active_thread_store("thr-l2").threads.remove(0));
+            let ui_d = make_test_ui_store(model);
+            ui_d.paired_peers_authoritative.set(true);
+            let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let s_c = Rc::clone(&sent);
+            *ui_d.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                s_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }));
+
+            ui_d.session_tabs.borrow_mut().closed_stack = vec![
+                "remote:peer-ok:rem-ok".to_owned(),
+                "local:thr-l2".to_owned(),
+                "remote:peer-dead:rem-bad".to_owned(),
+            ];
+            // 1st Ctrl+Shift+T skips `peer-dead/rem-bad` and restores `local:thr-l2`!
+            handle_intent(&ui_d, UiIntent::ReopenClosedTab);
+            assert_eq!(
+                ui_d.session_tabs.borrow().active_tab.as_deref(),
+                Some("local:thr-l2")
+            );
+            // 2nd Ctrl+Shift+T restores valid remote tab `remote:peer-ok:rem-ok`!
+            handle_intent(&ui_d, UiIntent::ReopenClosedTab);
+            assert_eq!(
+                ui_d.session_tabs.borrow().active_tab.as_deref(),
+                Some("remote:peer-ok:rem-ok")
+            );
+            assert_eq!(
+                sent.borrow()
+                    .iter()
+                    .filter(|c| matches!(
+                        c,
+                        UiCommand::OpenRemoteThread { host_id, thread_id, .. }
+                            if host_id == "peer-ok" && thread_id == "rem-ok"
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                sent.borrow()
+                    .iter()
+                    .filter(|c| matches!(
+                        c,
+                        UiCommand::OpenRemoteThread { host_id, .. } if host_id == "peer-dead"
+                    ))
+                    .count(),
+                0
+            );
+
+            // 64-tab cap: valid candidate on `closed_stack` must NOT be popped when full!
+            for idx in 0..crate::theme::MAX_SESSION_TABS {
+                let _ = ui_d.open_and_activate_session_tab(format!("local:thr-cap-{idx}"));
+            }
+            assert_eq!(
+                ui_d.session_tabs.borrow().tabs.len(),
+                crate::theme::MAX_SESSION_TABS
+            );
+            ui_d.session_tabs
+                .borrow_mut()
+                .closed_stack
+                .push("local:thr-cap-keep".to_owned());
+            handle_intent(&ui_d, UiIntent::ReopenClosedTab);
+            assert_eq!(
+                ui_d.session_tabs
+                    .borrow()
+                    .closed_stack
+                    .last()
+                    .map(String::as_str),
+                Some("local:thr-cap-keep"),
+                "64-tab cap rejection must preserve valid candidate on closed_stack"
+            );
+
+            // Partial `PairedPeerRevocationUpdated` (`revoked: true`, `peers: []`) still purges
+            // `host_id` from tabs, closed_stack, and tracked opens (`R-205h P2-3`)!
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui_part = make_test_ui_store(WorkbenchStore::empty_state());
+            assert!(ui_part.open_and_activate_session_tab("remote:peer-part:rem-1".to_owned()));
+            ui_part
+                .session_tabs
+                .borrow_mut()
+                .closed_stack
+                .push("remote:peer-part:rem-closed".to_owned());
+            ui_part.record_accepted_remote_open("peer-part".to_owned(), "rem-1".to_owned());
+            let mut dirty = crate::store::DirtyFlags::default();
+            let mut effects = Vec::new();
+            reduce(
+                &ui_part,
+                CoreEvent::PairedPeerRevocationUpdated {
+                    host_id: "peer-part".to_owned(),
+                    revoked: true,
+                    peers: Vec::new(),
+                },
+                &mut dirty,
+                &mut effects,
+            );
+            assert!(ui_part.session_tabs.borrow().tabs.is_empty());
+            assert!(ui_part.session_tabs.borrow().closed_stack.is_empty());
+            assert!(ui_part.accepted_remote_opens.borrow().is_empty());
+            assert!(ui_part.in_flight_remote_opens.borrow().is_empty());
         }
 
         owner.dispose();

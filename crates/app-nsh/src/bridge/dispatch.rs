@@ -2164,10 +2164,16 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             thread_id,
             target_seq,
         } => {
+            // R2-06 / R-205h P2-2: reject authoritative removed/revoked remote hosts BEFORE
+            // writing `latest_selection`, flushing drafts, or mutating recovery targets (startup
+            // unknown `!paired_peers_authoritative` stays permitted).
             // R2-P2-02: evaluate remote create single-flight guard BEFORE mutating
             // `latest_selection`, `page_coordinator`, or `recovery_target` so a blocked
             // open never corrupts the active creation selection or recovery state!
             if let Some(host_id) = host_id {
+                if !ui.is_remote_host_valid_for_open(host_id) {
+                    return;
+                }
                 let _ = check_pending_thread_create_timeout(ui, Instant::now());
                 if is_remote_open_blocked_by_pending_create(
                     ui,
@@ -2678,8 +2684,11 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             dirty.toast = true;
         }
         UiIntent::ReopenClosedTab => {
-            if let Some(restored) = ui.reopen_closed_session_tab_authoritative() {
+            let (restored, changed) = ui.reopen_closed_session_tab_authoritative_with_change();
+            if let Some(restored) = restored {
                 dispatch_select_for_tab_key(ui, &restored);
+            }
+            if changed {
                 dirty.session_tabs = true;
             }
         }
@@ -3954,6 +3963,9 @@ fn switch_to_session_tab_key(ui: &UiStore, tab_key: &str) -> bool {
     if let Some(rest) = tab_key.strip_prefix("remote:")
         && let Some((host_id, _)) = rest.split_once(':')
     {
+        if !ui.is_remote_host_valid_for_open(host_id) {
+            return false;
+        }
         let _ = check_pending_thread_create_timeout(ui, Instant::now());
         if is_remote_open_blocked_by_pending_create(ui, host_id, None) {
             let msg = "该远端主机正在创建新会话，请稍候完成后再切换其他远端标签页".to_owned();
@@ -3998,6 +4010,9 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
     } else if let Some(rest) = tab_key.strip_prefix("remote:")
         && let Some((host_id, thread_id)) = rest.split_once(':')
     {
+        if !ui.is_remote_host_valid_for_open(host_id) {
+            return;
+        }
         let _ = check_pending_thread_create_timeout(ui, Instant::now());
         if is_remote_open_blocked_by_pending_create(ui, host_id, None) {
             let msg = "该远端主机正在创建新会话，请稍候完成后再切换其他远端标签页".to_owned();

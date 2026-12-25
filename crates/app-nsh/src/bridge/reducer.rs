@@ -1659,13 +1659,20 @@ pub fn reduce(
             dirty.sidebar = true;
             dirty.settings = true;
         }
-        CoreEvent::PairedPeerRevocationUpdated { peers, .. } => {
+        CoreEvent::PairedPeerRevocationUpdated {
+            host_id,
+            revoked,
+            peers,
+        } => {
             ui.paired_peers_authoritative.set(true);
-            let revoked_hosts: Vec<String> = peers
+            let mut revoked_hosts: Vec<String> = peers
                 .iter()
                 .filter(|p| p.revoked)
                 .map(|p| p.host_id.clone())
                 .collect();
+            if revoked && !revoked_hosts.iter().any(|h| h == &host_id) {
+                revoked_hosts.push(host_id);
+            }
             let (prev_workspace, should_converge, revoked_active_remote, revoked_draft_remote) = {
                 let model = ui.model.borrow();
                 let is_revoked = |h: &str| revoked_hosts.iter().any(|rh| rh == h);
@@ -1967,8 +1974,11 @@ pub fn reduce(
 
             // R2-03 / R2-P2-01: consume strictly ONE accepted remote-open count for `(host, tid)`
             // so duplicate accepted opens `(U1, U2)` preserve origin marking for `U2` even after
-            // `U1` arrives and the user navigates back to `NewThread(H, W)`.
+            // `U1` arrives and the user navigates back to `NewThread(H, W)`. Also record this
+            // stream in `opened_unclosed_streams` so a post-open `RemoteThreadStream` error on
+            // `U1` never consumes `U2`'s accepted open token (`R-205h P1`).
             let was_accepted_open = ui.consume_accepted_remote_open(&host_id, &tid);
+            ui.record_opened_remote_stream(host_id.clone(), tid.clone());
             let explicitly_selected_remote = ui
                 .latest_selection
                 .borrow()
@@ -2460,6 +2470,7 @@ pub fn reduce(
             }
         }
         CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+            let _ = ui.consume_opened_remote_stream(&host_id, &thread_id);
             if ui
                 .model
                 .borrow_mut()
@@ -2901,11 +2912,22 @@ pub fn reduce(
             {
                 return;
             }
-            if matches!(base_op, "OpenRemoteThread" | "RemoteThreadStream")
+            if base_op == "OpenRemoteThread"
                 && let Some(arg) = target_arg
                 && let Some((h, t)) = arg.split_once('/')
             {
                 let _ = ui.consume_accepted_remote_open(h, t);
+            } else if base_op == "RemoteThreadStream"
+                && let Some(arg) = target_arg
+                && let Some((h, t)) = arg.split_once('/')
+            {
+                // R2-03 / R-205h P1: a `RemoteThreadStream` error emitted AFTER `RemoteThreadOpened`
+                // belongs to that already-opened stream and must NEVER consume a subsequent
+                // accepted `OpenRemoteThread` token (`U2`); only pre-open stream failures (when
+                // `opened_unclosed_streams` is 0) decrement `accepted_remote_opens`.
+                if !ui.consume_opened_remote_stream(h, t) {
+                    let _ = ui.consume_accepted_remote_open(h, t);
+                }
             }
             let mut cleared = false;
             {
@@ -3263,8 +3285,12 @@ fn is_older_page_monotonic_for_thread(
         return true;
     };
     if page.items.is_empty() {
-        return matched_req.is_none_or(|req| req.cursor_seq <= cur_earliest)
-            && page.earliest_seq.is_none_or(|e| e < cur_earliest);
+        return match matched_req {
+            Some(req) => {
+                req.cursor_seq == cur_earliest && page.earliest_seq.is_none_or(|e| e < cur_earliest)
+            }
+            None => page.earliest_seq.is_some_and(|e| e < cur_earliest),
+        };
     }
     let existing_ids: BTreeSet<&str> = thr.transcript.iter().map(|item| item.id()).collect();
     let mut saw_new_item = false;
@@ -3308,8 +3334,12 @@ fn is_newer_page_monotonic_for_thread(
         return true;
     };
     if page.items.is_empty() {
-        return matched_req.is_none_or(|req| req.cursor_seq >= cur_latest)
-            && page.latest_seq.is_none_or(|l| l > cur_latest);
+        return match matched_req {
+            Some(req) => {
+                req.cursor_seq == cur_latest && page.latest_seq.is_none_or(|l| l > cur_latest)
+            }
+            None => page.latest_seq.is_some_and(|l| l > cur_latest),
+        };
     }
     let existing_ids: BTreeSet<&str> = thr.transcript.iter().map(|item| item.id()).collect();
     let mut saw_new_item = false;
@@ -3644,6 +3674,11 @@ fn reconcile_authoritative_paired_peers(
             }
         }
         for (h, _) in ui.pending_effect_remote_opens.borrow().keys() {
+            if !is_valid_host(h) {
+                hosts.insert(h.clone());
+            }
+        }
+        for (h, _) in ui.opened_unclosed_streams.borrow().keys() {
             if !is_valid_host(h) {
                 hosts.insert(h.clone());
             }
