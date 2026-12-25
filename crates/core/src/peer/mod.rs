@@ -121,12 +121,12 @@ pub use runtime::{
     ActiveRemoteStreamHandle, ConnectedPeerClient, PeerDialTarget, PeerNetworkRuntime,
     PeerRuntimeShared, RemoteViewStreamSignal, classify_endpoint_transport,
     connect_peer_endpoints, connect_peer_with_fallback, connect_peer_with_fallback_with_token,
-    send_watch_terminal_callback, spawn_remote_thread_stream_task,
+    relay_token_for_target_url, send_watch_terminal_callback, spawn_remote_thread_stream_task,
 };
 pub use service::{
     PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics, accept_and_serve_stream,
     handle_pair_enrollment_stream, redeem_peer_invite_over_stream, redeem_peer_invite_over_tls,
-    serve_mtls_stream,
+    redeem_peer_invite_over_tls_with_relay_token, serve_mtls_stream,
 };
 pub use tailnet::{
     PeerBindError, bind_peer_tcp_listener, discover_local_interface_tailnet_ips,

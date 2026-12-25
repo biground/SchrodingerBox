@@ -61,66 +61,73 @@ impl Default for CliArgs {
 
 impl CliArgs {
     fn from_env() -> Result<Self, RelayError> {
+        Self::from_env_with(non_empty_env)
+    }
+
+    fn from_env_with<F>(env_lookup: F) -> Result<Self, RelayError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let mut args = Self::default();
-        if let Some(v) = non_empty_env("SB_RELAY_LISTEN") {
+        if let Some(v) = env_lookup("SB_RELAY_LISTEN") {
             args.listen = v
                 .parse()
                 .map_err(|err| RelayError::Config(format!("invalid SB_RELAY_LISTEN '{v}': {err}")))?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_HOST") {
+        if let Some(v) = env_lookup("SB_RELAY_HOST") {
             args.relay_host = Some(v);
         }
-        if let Some(v) = non_empty_env("SB_RELAY_TLS_CERT") {
+        if let Some(v) = env_lookup("SB_RELAY_TLS_CERT") {
             args.tls_cert = Some(PathBuf::from(v));
         }
-        if let Some(v) = non_empty_env("SB_RELAY_TLS_KEY") {
+        if let Some(v) = env_lookup("SB_RELAY_TLS_KEY") {
             args.tls_key = Some(PathBuf::from(v));
         }
-        if let Some(v) = non_empty_env("SB_RELAY_ALLOW_PLAINTEXT_WS") {
+        if let Some(v) = env_lookup("SB_RELAY_ALLOW_PLAINTEXT_WS") {
             args.allow_plaintext_ws_for_test = parse_bool_env("SB_RELAY_ALLOW_PLAINTEXT_WS", &v)?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_AUTH_TOKEN") {
+        if let Some(v) = env_lookup("SB_RELAY_AUTH_TOKEN") {
             args.auth_token = Some(v);
         }
-        if let Some(v) = non_empty_env("SB_RELAY_AUTH_TOKEN_FILE") {
+        if let Some(v) = env_lookup("SB_RELAY_AUTH_TOKEN_FILE") {
             args.auth_token_file = Some(PathBuf::from(v));
         }
-        if let Some(v) = non_empty_env("SB_RELAY_REQUIRE_DIAL_AUTH") {
+        if let Some(v) = env_lookup("SB_RELAY_REQUIRE_DIAL_AUTH") {
             args.require_dial_auth = parse_bool_env("SB_RELAY_REQUIRE_DIAL_AUTH", &v)?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_MAX_GLOBAL_CONNS") {
+        if let Some(v) = env_lookup("SB_RELAY_MAX_GLOBAL_CONNS") {
             args.max_global_conns = parse_env_num("SB_RELAY_MAX_GLOBAL_CONNS", &v)?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_MAX_TUNNELS_PER_SLOT") {
+        if let Some(v) = env_lookup("SB_RELAY_MAX_TUNNELS_PER_SLOT") {
             args.max_tunnels_per_slot = parse_env_num("SB_RELAY_MAX_TUNNELS_PER_SLOT", &v)?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_MAX_FRAME_BYTES") {
+        if let Some(v) = env_lookup("SB_RELAY_MAX_FRAME_BYTES") {
             args.max_frame_bytes = parse_env_num("SB_RELAY_MAX_FRAME_BYTES", &v)?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_BACKPRESSURE_QUEUE_DEPTH") {
+        if let Some(v) = env_lookup("SB_RELAY_BACKPRESSURE_QUEUE_DEPTH") {
             args.backpressure_queue_depth = parse_env_num("SB_RELAY_BACKPRESSURE_QUEUE_DEPTH", &v)?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_RATE_LIMIT_BYTES_PER_SEC") {
+        if let Some(v) = env_lookup("SB_RELAY_RATE_LIMIT_BYTES_PER_SEC") {
             args.rate_limit_bytes_per_sec = parse_env_num("SB_RELAY_RATE_LIMIT_BYTES_PER_SEC", &v)?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_RATE_LIMIT_BURST_BYTES") {
+        if let Some(v) = env_lookup("SB_RELAY_RATE_LIMIT_BURST_BYTES") {
             args.rate_limit_burst_bytes =
                 Some(parse_env_num("SB_RELAY_RATE_LIMIT_BURST_BYTES", &v)?);
         }
-        if let Some(v) = non_empty_env("SB_RELAY_IDLE_TIMEOUT_SECS") {
+        if let Some(v) = env_lookup("SB_RELAY_IDLE_TIMEOUT_SECS") {
             args.idle_timeout_secs = parse_env_num("SB_RELAY_IDLE_TIMEOUT_SECS", &v)?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_REGISTER_TIMEOUT_SECS") {
+        if let Some(v) = env_lookup("SB_RELAY_REGISTER_TIMEOUT_SECS") {
             args.register_timeout_secs = parse_env_num("SB_RELAY_REGISTER_TIMEOUT_SECS", &v)?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_TUNNEL_ATTACH_TIMEOUT_SECS") {
+        if let Some(v) = env_lookup("SB_RELAY_TUNNEL_ATTACH_TIMEOUT_SECS") {
             args.tunnel_attach_timeout_secs =
                 parse_env_num("SB_RELAY_TUNNEL_ATTACH_TIMEOUT_SECS", &v)?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_HEARTBEAT_INTERVAL_SECS") {
+        if let Some(v) = env_lookup("SB_RELAY_HEARTBEAT_INTERVAL_SECS") {
             args.heartbeat_interval_secs = parse_env_num("SB_RELAY_HEARTBEAT_INTERVAL_SECS", &v)?;
         }
-        if let Some(v) = non_empty_env("SB_RELAY_READY_FILE") {
+        if let Some(v) = env_lookup("SB_RELAY_READY_FILE") {
             args.ready_file = Some(PathBuf::from(v));
         }
         Ok(args)
@@ -506,8 +513,22 @@ where
         ));
     };
 
-    let raw_url = if let Some(url) = args.url.or_else(|| lookup("SB_RELAY_PUBLIC_URL")) {
+    let has_explicit_endpoint_parts = args.relay_host.is_some()
+        || args.port.is_some()
+        || args.path.is_some()
+        || args.plaintext_ws;
+    if args.url.is_some() && has_explicit_endpoint_parts {
+        return Err(RelayError::Config(
+            "cannot combine --url with --relay-host/--port/--path/--plaintext-ws".into(),
+        ));
+    }
+
+    let raw_url = if let Some(url) = args.url {
         url
+    } else if !has_explicit_endpoint_parts
+        && let Some(env_public_url) = lookup("SB_RELAY_PUBLIC_URL")
+    {
+        env_public_url
     } else {
         let host = args
             .relay_host
@@ -903,5 +924,63 @@ mod tests {
         assert!(!help);
         assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], 8443)));
         assert_eq!(timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn explicit_link_flags_override_env_public_url_and_reverse_proxy_env_builds_cleanly() {
+        // Explicit --relay-host/--port/--path must take precedence over SB_RELAY_PUBLIC_URL.
+        let override_args = parse_link_args(vec![
+            "--relay-host".into(),
+            "override.example.com".into(),
+            "--port".into(),
+            "9443".into(),
+            "--path".into(),
+            "/custom".into(),
+        ])
+        .unwrap();
+        let out = render_link_output(override_args, |key| match key {
+            "SB_RELAY_PUBLIC_URL" => Some("wss://stale.example.com".into()),
+            "SB_RELAY_AUTH_TOKEN" => Some("tok_override_1".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            out,
+            "sbrelay://override.example.com:9443/custom?token=tok_override_1"
+        );
+
+        // Combining --url with --relay-host/--port must fail clearly.
+        let conflicting = parse_link_args(vec![
+            "--url".into(),
+            "wss://a.example.com".into(),
+            "--relay-host".into(),
+            "b.example.com".into(),
+            "--token".into(),
+            "tok_conflict".into(),
+        ])
+        .unwrap();
+        assert!(render_link_output(conflicting, |_| None).is_err());
+
+        // Docker Compose Mode B (reverse proxy): empty SB_RELAY_TLS_CERT/KEY + ALLOW_PLAINTEXT_WS=1
+        // must build a valid config without hitting the TLS+plaintext conflict error.
+        let env_lookup = |key: &str| -> Option<String> {
+            let raw = match key {
+                "SB_RELAY_LISTEN" => "127.0.0.1:8443",
+                "SB_RELAY_HOST" => "relay.proxy.example",
+                "SB_RELAY_AUTH_TOKEN" => "tok_proxy_mode_b",
+                "SB_RELAY_TLS_CERT" => "",
+                "SB_RELAY_TLS_KEY" => "",
+                "SB_RELAY_ALLOW_PLAINTEXT_WS" => "1",
+                _ => return None,
+            };
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let args = CliArgs::from_env_with(env_lookup).unwrap();
+        let cfg = build_config(args).unwrap();
+        assert!(matches!(cfg.tls, RelayTlsMode::PlaintextForTest));
+        assert_eq!(cfg.listen_addr, SocketAddr::from(([127, 0, 0, 1], 8443)));
+        assert_eq!(cfg.relay_host, "relay.proxy.example");
+        assert_eq!(cfg.auth_token.as_deref(), Some("tok_proxy_mode_b"));
     }
 }

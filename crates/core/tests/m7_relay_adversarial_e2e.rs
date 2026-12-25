@@ -2018,6 +2018,7 @@ fn wo_156_relay_link_cross_crate_roundtrip_and_token_registration_e2e() {
     let token = workbench_relay::generate_random_relay_token().expect("generate random token");
     for (url, expected_canonical) in [
         ("wss://Relay.Example.COM:443/", "wss://relay.example.com"),
+        ("wss://Relay.Example.COM./", "wss://relay.example.com"),
         (
             "wss://relay.example.com:8443/edge/",
             "wss://relay.example.com:8443/edge",
@@ -2045,7 +2046,24 @@ fn wo_156_relay_link_cross_crate_roundtrip_and_token_registration_e2e() {
         assert_eq!(parsed_by_relay.token, token);
     }
 
-    // Verify end-to-end SetPeerRelayConfig with a token-protected loopback relay.
+    // Trailing-dot sbrelay:// URI must canonicalize identically across both crates.
+    let dot_uri = format!("sbrelay://Relay.Example.COM.?token={token}");
+    assert_eq!(
+        workbench_relay::parse_relay_link(&dot_uri)
+            .unwrap()
+            .relay_url,
+        workbench_core::peer::parse_relay_connection_link(&dot_uri)
+            .unwrap()
+            .relay_url
+    );
+
+    // Non-ASCII / Chinese input must return Err cleanly without panicking in either crate.
+    for non_ascii in ["中中中中", "中文错误提示信息", "🔐🔐🔐🔐"] {
+        assert!(workbench_relay::parse_relay_link(non_ascii).is_err());
+        assert!(workbench_core::peer::parse_relay_connection_link(non_ascii).is_err());
+    }
+
+    // Verify end-to-end SetPeerRelayConfig + require_dial_auth=true across two CoreRuntime hosts.
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let mut relay_cfg = RelayConfig::new(
         SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -2053,38 +2071,35 @@ fn wo_156_relay_link_cross_crate_roundtrip_and_token_registration_e2e() {
         RelayTlsMode::PlaintextForTest,
     );
     relay_cfg.auth_token = Some(token.clone());
+    relay_cfg.require_dial_auth = true;
     let relay = rt
         .block_on(RelayServer::spawn(relay_cfg))
         .expect("spawn token-protected relay");
     let relay_url = format!("ws://{}", relay.local_addr());
 
-    let dir = std::env::temp_dir().join(format!(
-        "gpui-wb-wo156-relay-token-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir_a = temp_test_dir("wo156-dial-a");
+    let dir_b = temp_test_dir("wo156-dial-b");
 
     let cfg = CoreRuntimeConfig {
         allow_loopback_peer_for_test: true,
+        peer_disable_direct_for_test: true,
         ..CoreRuntimeConfig::default().with_control_pipe(false)
     };
-    let handle = CoreRuntime::spawn_file(dir.join("host.db"), cfg);
+    let host_a = CoreRuntime::spawn_file(dir_a.join("host_a.db"), cfg.clone());
+    let host_b = CoreRuntime::spawn_file(dir_b.join("host_b.db"), cfg);
 
-    // 1) Wrong token fails authentication (HTTP 401 -> disconnected error message).
-    handle
+    // 1) Wrong token on Host A fails registration (HTTP 401 -> disconnected error message).
+    host_a
         .try_send(UiCommand::SetPeerRelayConfig {
             relay_url: Some(relay_url.clone()),
             relay_token: Some("wrong_token_abc".into()),
         })
         .unwrap();
-    let _ = recv_matching(&handle, Duration::from_secs(5), |ev| match ev {
+    let _ = recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
         CoreEvent::PeerRelayAuthUpdated { .. } => Some(()),
         _ => None,
     });
-    let err_msg = recv_matching(&handle, Duration::from_secs(5), |ev| match ev {
+    let err_msg = recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
         CoreEvent::PeerRelayStatusUpdated {
             connected: false,
             message,
@@ -2097,30 +2112,134 @@ fn wo_156_relay_link_cross_crate_roundtrip_and_token_registration_e2e() {
         "expected auth failure message, got: {err_msg}"
     );
 
-    // 2) Importing the real sbrelay:// link succeeds and registers online.
+    // 2) Importing the real sbrelay:// link registers BOTH Host A and Host B online.
     let link = workbench_relay::format_relay_link(&relay_url, &token).unwrap();
     let imported = workbench_core::peer::parse_relay_connection_link(&link).unwrap();
-    handle
-        .try_send(UiCommand::SetPeerRelayConfig {
-            relay_url: Some(imported.relay_url),
-            relay_token: Some(imported.token),
+    for handle in [&host_a, &host_b] {
+        handle
+            .try_send(UiCommand::SetPeerRelayConfig {
+                relay_url: Some(imported.relay_url.clone()),
+                relay_token: Some(imported.token.clone()),
+            })
+            .unwrap();
+        let _ = recv_matching(handle, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::PeerRelayAuthUpdated {
+                relay_url: Some(_),
+                relay_token: Some(saved_tok),
+            } if saved_tok == token => Some(()),
+            _ => None,
+        });
+        let _ = recv_matching(handle, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::PeerRelayStatusUpdated {
+                connected: true, ..
+            } => Some(()),
+            _ => None,
+        });
+    }
+
+    // 3) Open & share a workspace on Host A, mutually pair A <-> B (relay-only), and verify
+    //    Host B's outbound /dial carries peer_relay_token under require_dial_auth=true.
+    host_a
+        .try_send(UiCommand::OpenWorkspace {
+            path: dir_a.join("ws-a").to_string_lossy().into_owned(),
         })
         .unwrap();
-    let _ = recv_matching(&handle, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::PeerRelayAuthUpdated {
-            relay_url: Some(_),
-            relay_token: Some(saved_tok),
-        } if saved_tok == token => Some(()),
+    let proj_a = recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::WorkspaceOpened { project, .. } => Some(project),
         _ => None,
     });
-    let _ = recv_matching(&handle, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::PeerRelayStatusUpdated {
-            connected: true, ..
-        } => Some(()),
+    host_a
+        .try_send(UiCommand::SetSharedWorkspaceEnabled {
+            project_id: proj_a.id.clone(),
+            shared_workspace_id: Some("sws-wo156-a".into()),
+            enabled: true,
+        })
+        .unwrap();
+    let _ = recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::SharedWorkspaceUpdated { .. } => Some(()),
+        _ => None,
+    });
+    let _thr_a = create_local_thread(&host_a, &proj_a.id, "WO-156 Dial Auth Thread");
+
+    host_a
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "WO156-A".into(),
+            endpoints: Vec::new(),
+            relay_url: None,
+            ttl_ms: Some(120_000),
+        })
+        .unwrap();
+    let code_a = recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PairingCodeGenerated(i) => Some(i.code),
+        _ => None,
+    });
+    host_b
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "WO156-B".into(),
+            endpoints: Vec::new(),
+            relay_url: None,
+            ttl_ms: Some(120_000),
+        })
+        .unwrap();
+    let code_b = recv_matching(&host_b, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PairingCodeGenerated(i) => Some(i.code),
         _ => None,
     });
 
-    handle.shutdown();
+    let host_a_id = host_a.host_identity_summary().unwrap().host_id;
+    let host_b_id = host_b.host_identity_summary().unwrap().host_id;
+
+    host_a
+        .try_send(UiCommand::ConsumePairingCode { code: code_b })
+        .unwrap();
+    let _ = recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerPaired { peer, .. } if peer.host_id == host_b_id => Some(()),
+        _ => None,
+    });
+    host_b
+        .try_send(UiCommand::ConsumePairingCode { code: code_a })
+        .unwrap();
+    let _ = recv_matching(&host_b, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerPaired { peer, .. } if peer.host_id == host_a_id => Some(()),
+        _ => None,
+    });
+    grant_full_relay_test_access(&host_a, &host_b_id, &["sws-wo156-a"]);
+
+    // Unauthenticated /dial without token MUST fail with 401 when require_dial_auth=true.
+    let no_tok_dial = rt.block_on(open_relay_dial_stream(
+        &relay_url,
+        &host_a_id,
+        &RelayTlsConfig::SystemRoots,
+    ));
+    assert!(
+        matches!(no_tok_dial, Err(PeerError::TrustRejected(_))),
+        "unauthenticated /dial must be rejected with HTTP 401 TrustRejected under require_dial_auth=true"
+    );
+
+    // Host B dials Host A through CoreRuntime (PeerDialTarget automatically carries peer_relay_token).
+    host_b
+        .try_send(UiCommand::LoadRemoteHostThreads {
+            host_id: host_a_id.clone(),
+            shared_workspace_id: Some("sws-wo156-a".into()),
+            search: None,
+            cursor: None,
+            limit: 20,
+        })
+        .unwrap();
+    let page = recv_matching(&host_b, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::RemoteHostThreadsLoaded(p) if p.host_id == host_a_id => Some(p),
+        _ => None,
+    });
+    assert!(
+        page.threads
+            .iter()
+            .any(|t| t.title == "WO-156 Dial Auth Thread"),
+        "authenticated /dial via PeerDialTarget must fetch Host A's shared thread"
+    );
+
+    host_a.shutdown();
+    host_b.shutdown();
     rt.block_on(relay.shutdown());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
 }

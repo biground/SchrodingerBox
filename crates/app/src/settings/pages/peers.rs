@@ -7934,5 +7934,12 @@ mod tests {
         assert!(workbench_core::peer::parse_relay_connection_link("https://relay.example.com?token=x").is_err());
         assert!(workbench_core::peer::parse_relay_connection_link("sbrelay://relay.example.com").is_err());
         assert!(workbench_core::peer::parse_relay_connection_link("sbrelay://?token=x").is_err());
+        // Non-ASCII / Chinese clipboard text must never panic during one-click import.
+        for non_ascii in ["中中中中", "中文错误提示：连接失败", "🔐🔐🔐🔐"] {
+            assert!(
+                workbench_core::peer::parse_relay_connection_link(non_ascii).is_err(),
+                "non-ASCII input `{non_ascii}` must fail gracefully without panicking"
+            );
+        }
     }
 }

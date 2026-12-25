@@ -93,8 +93,9 @@ sudo sb-relay link --env-file /etc/sb-relay/relay.env
 # 查看服务状态与本地 healthcheck
 sudo bash scripts/install-relay.sh status
 
-# 升级二进制（保留现有 Token 与配置，如要轮换 Token 可加 --rotate-token）
+# 升级二进制（保留现有 Token 与配置；可用 --token 指定新值或 --rotate-token 轮换）
 sudo bash scripts/install-relay.sh upgrade
+sudo bash scripts/install-relay.sh upgrade --rotate-token
 
 # 卸载服务（默认保留 /etc/sb-relay 配置；追加 --purge 将连同配置与用户彻底删除）
 sudo bash scripts/install-relay.sh uninstall
@@ -113,29 +114,72 @@ sudo ufw allow 443/tcp
 
 `crates/relay/Dockerfile` 采用多阶段构建（仅编译 `crates/relay`，无需拉取桌面端 GPUI 依赖）、非 root 用户 `sbrelay`（UID/GID `10001`）运行，并内置零外部依赖的 `HEALTHCHECK`（`/usr/local/bin/sb-relay healthcheck`）。
 
-### 3.1 生成随机 Token 并配置 `.env`
+### 3.1 方案 A（推荐 · 容器直接终止 TLS）：准备真实证书副本并配置 `.env`
 
-在仓库根目录执行：
+> **重要提示**：Certbot 的 `/etc/letsencrypt/live/<域名>/fullchain.pem` 与 `privkey.pem` 是指向 `../../archive/<域名>/...` 的相对符号链接，且私钥默认权限为 `0600 root:root`。**切勿**只将 `/etc/letsencrypt/live/<域名>` 单独挂载到 `/certs`，否则容器内（以非 root `sbrelay` UID/GID `10001` 运行）会因符号链接目标缺失或权限不足导致 TLS 读取失败。
+
+推荐先通过 `cp -L`（解引用符号链接）将真实证书复制到 `crates/relay/certs` 并授权给 UID/GID `10001`（该目录已在 `.dockerignore` 中排除，不会进入 Docker 构建上下文）：
 
 ```bash
-# 生成 256-bit URL-safe 随机鉴权 Token
+# 1. 生成 256-bit URL-safe 随机鉴权 Token
+TOKEN="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
+
+# 2. 复制真实证书副本并赋予容器用户 sbrelay (10001:10001) 最小读权限
+mkdir -p crates/relay/certs
+sudo cp -L /etc/letsencrypt/live/relay.example.com/fullchain.pem crates/relay/certs/fullchain.pem
+sudo cp -L /etc/letsencrypt/live/relay.example.com/privkey.pem crates/relay/certs/privkey.pem
+sudo chown 10001:10001 crates/relay/certs/fullchain.pem crates/relay/certs/privkey.pem
+sudo chmod 0644 crates/relay/certs/fullchain.pem
+sudo chmod 0600 crates/relay/certs/privkey.pem
+
+# 3. 写入 crates/relay/.env（已在 .dockerignore 中排除）
+cat > crates/relay/.env <<EOF
+SB_RELAY_HOST=relay.example.com
+SB_RELAY_AUTH_TOKEN=${TOKEN}
+SB_RELAY_CERT_DIR=./certs
+SB_RELAY_PORT_BINDING=443:8443
+EOF
+chmod 600 crates/relay/.env
+```
+
+配合 Certbot 自动续期，可添加 deploy-hook（`/etc/letsencrypt/renewal-hooks/deploy/sb-relay-docker.sh`，`chmod +x`）：
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+REPO_DIR="/opt/gpui-harness-workbench"
+DOMAIN="relay.example.com"
+cp -L "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" "${REPO_DIR}/crates/relay/certs/fullchain.pem"
+cp -L "/etc/letsencrypt/live/${DOMAIN}/privkey.pem" "${REPO_DIR}/crates/relay/certs/privkey.pem"
+chown 10001:10001 "${REPO_DIR}/crates/relay/certs/fullchain.pem" "${REPO_DIR}/crates/relay/certs/privkey.pem"
+chmod 0644 "${REPO_DIR}/crates/relay/certs/fullchain.pem"
+chmod 0600 "${REPO_DIR}/crates/relay/certs/privkey.pem"
+docker compose -f "${REPO_DIR}/crates/relay/docker-compose.yml" restart sb-relay
+```
+
+### 3.2 方案 B（前方由 Caddy / Nginx 终止 TLS）
+
+`crates/relay/docker-compose.yml` 对 TLS 路径使用 `${VAR-default}` 语法：在 `.env` 中显式将 `SB_RELAY_TLS_CERT=` 与 `SB_RELAY_TLS_KEY=` 置空即可干净关闭容器内 TLS，同时仅将端口绑定到宿主机回环 `127.0.0.1:8443`：
+
+```bash
+mkdir -p crates/relay/certs
 TOKEN="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
 
 cat > crates/relay/.env <<EOF
 SB_RELAY_HOST=relay.example.com
 SB_RELAY_AUTH_TOKEN=${TOKEN}
-SB_RELAY_CERT_DIR=/etc/letsencrypt/live/relay.example.com
-SB_RELAY_HOST_PORT=443
+SB_RELAY_PORT_BINDING=127.0.0.1:8443:8443
+SB_RELAY_TLS_CERT=
+SB_RELAY_TLS_KEY=
+SB_RELAY_ALLOW_PLAINTEXT_WS=1
 EOF
 chmod 600 crates/relay/.env
 ```
 
-> 若采用 Caddy/Nginx 反代而非容器直接终止 TLS，请在 `crates/relay/docker-compose.yml` 中将端口改为 `"127.0.0.1:8443:8443"`，并在 `.env` 设置 `SB_RELAY_TLS_CERT=`、`SB_RELAY_TLS_KEY=`、`SB_RELAY_ALLOW_PLAINTEXT_WS=1`。
-
-### 3.2 启动并获取接入链接
+### 3.3 启动并获取接入链接
 
 ```bash
-# 构建并后台启动
+# 构建并后台启动（如需严格供应链 digest 锁定，可配合 docker build --build-arg RUST_IMAGE=...@sha256:...）
 docker compose -f crates/relay/docker-compose.yml up -d --build
 
 # 检查健康状态（应显示 healthy）
@@ -207,4 +251,4 @@ sb-relay healthcheck --addr 127.0.0.1:8443 --timeout-secs 3
 | 桌面端提示 `relay_host mismatch` | 服务端 `--relay-host`（`SB_RELAY_HOST`）与客户端连接的域名不一致。请确保两者完全相同（不含协议与端口）。 |
 | TLS 握手失败 / 证书不受信任 | 证书链不完整（应使用 `fullchain.pem` 而非单张 `cert.pem`）、证书过期，或域名与证书 SAN 不匹配。 |
 | `systemd` 启动报权限错误 | 非 root 用户 `sbrelay` 无法读取私钥文件或缺少低端口绑定能力。检查私钥路径权限与单元文件中的 `AmbientCapabilities=CAP_NET_BIND_SERVICE`。 |
-| 移动端 `sbpair2:` 扫码无法通过中继连入 | 确认服务端未误开启 `--require-dial-auth`（`SB_RELAY_REQUIRE_DIAL_AUTH=0` 为默认值，允许已持有配对码的客户端拨入已认证主机槽位，同时内层 mTLS 仍强制校验双向证书指纹）。 |
+| 移动端 `sbpair2:` 扫码无法通过中继连入 | 确认服务端未误开启 `--require-dial-auth`（`SB_RELAY_REQUIRE_DIAL_AUTH=0` 为默认值，允许已持有配对码的客户端拨入已认证主机槽位，同时内层 mTLS 仍强制校验双向证书指纹）。若仅用于桌面端互连并开启了 `SB_RELAY_REQUIRE_DIAL_AUTH=1`，两端桌面导入同一 `sbrelay://` 链接后，`/dial` 会自动携带已保存的 Token。 |

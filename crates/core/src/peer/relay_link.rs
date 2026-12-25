@@ -99,41 +99,84 @@ pub fn validate_relay_token(raw: &str) -> Result<String, RelayLinkParseError> {
     Ok(trimmed.to_string())
 }
 
-/// Formats a canonical `sbrelay://` connection link from a relay URL (`wss://...`) and access token.
-pub fn format_relay_connection_link(
-    relay_url: &str,
-    token: &str,
-) -> Result<String, RelayLinkParseError> {
-    let trimmed_url = relay_url.trim();
-    if trimmed_url.is_empty() {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NormalizedLinkEndpoint {
+    use_tls: bool,
+    host: String,
+    port: u16,
+    base_path: String,
+    canonical_url: String,
+}
+
+fn normalize_and_validate_relay_url(raw: &str) -> Result<NormalizedLinkEndpoint, RelayLinkParseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(RelayLinkParseError::MissingAddress);
     }
-    if trimmed_url.contains('?') || trimmed_url.contains('#') {
+    if trimmed.contains('?') || trimmed.contains('#') {
         return Err(RelayLinkParseError::InvalidAddress(
             "中继 URL 不应包含查询参数或 # 片段".into(),
         ));
     }
-    let parsed = ParsedRelayUrl::parse(trimmed_url)
-        .map_err(|err| RelayLinkParseError::InvalidAddress(err.to_string()))?;
-    let valid_token = validate_relay_token(token)?;
-    let encoded_token = percent_encode_query_value(&valid_token);
-
-    let host_disp = if parsed.host.contains(':') {
-        format!("[{}]", parsed.host)
+    let canonical_scheme_url = if let Some(rest) = strip_prefix_ascii_ci(trimmed, "wss://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = strip_prefix_ascii_ci(trimmed, "https://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = strip_prefix_ascii_ci(trimmed, "ws://") {
+        format!("ws://{rest}")
     } else {
-        parsed.host
+        trimmed.to_string()
     };
+    let parsed = ParsedRelayUrl::parse(&canonical_scheme_url)
+        .map_err(|err| RelayLinkParseError::InvalidAddress(err.to_string()))?;
+    let host = validate_normalized_host(&parsed.host)?;
     let default_port = if parsed.use_tls { 443 } else { 80 };
+    let scheme = if parsed.use_tls { "wss" } else { "ws" };
+    let host_disp = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
     let port_disp = if parsed.port == default_port {
         String::new()
     } else {
         format!(":{}", parsed.port)
     };
-    let tls_suffix = if parsed.use_tls { "" } else { "&tls=0" };
+    let canonical_url = format!("{scheme}://{host_disp}{port_disp}{}", parsed.base_path);
+    Ok(NormalizedLinkEndpoint {
+        use_tls: parsed.use_tls,
+        host,
+        port: parsed.port,
+        base_path: parsed.base_path,
+        canonical_url,
+    })
+}
+
+/// Formats a canonical `sbrelay://` connection link from a relay URL (`wss://...`) and access token.
+pub fn format_relay_connection_link(
+    relay_url: &str,
+    token: &str,
+) -> Result<String, RelayLinkParseError> {
+    let endpoint = normalize_and_validate_relay_url(relay_url)?;
+    let valid_token = validate_relay_token(token)?;
+    let encoded_token = percent_encode_query_value(&valid_token);
+
+    let host_disp = if endpoint.host.contains(':') {
+        format!("[{}]", endpoint.host)
+    } else {
+        endpoint.host
+    };
+    let default_port = if endpoint.use_tls { 443 } else { 80 };
+    let port_disp = if endpoint.port == default_port {
+        String::new()
+    } else {
+        format!(":{}", endpoint.port)
+    };
+    let tls_suffix = if endpoint.use_tls { "" } else { "&tls=0" };
 
     Ok(format!(
         "{RELAY_LINK_PREFIX}{host_disp}{port_disp}{}?token={encoded_token}{tls_suffix}",
-        parsed.base_path
+        endpoint.base_path
     ))
 }
 
@@ -256,9 +299,7 @@ pub fn parse_relay_connection_link(raw: &str) -> Result<RelayConnectionLink, Rel
                 "url 参数中不应包含额外查询串或片段".into(),
             ));
         }
-        ParsedRelayUrl::parse(trimmed_explicit)
-            .map_err(|err| RelayLinkParseError::InvalidAddress(err.to_string()))?
-            .canonical_url
+        normalize_and_validate_relay_url(trimmed_explicit)?.canonical_url
     } else {
         let (authority, _path) = match authority_and_path.find('/') {
             Some(idx) => (&authority_and_path[..idx], &authority_and_path[idx..]),
@@ -274,9 +315,7 @@ pub fn parse_relay_connection_link(raw: &str) -> Result<RelayConnectionLink, Rel
             "ws://"
         };
         let reconstructed = format!("{scheme}{authority_and_path}");
-        ParsedRelayUrl::parse(&reconstructed)
-            .map_err(|err| RelayLinkParseError::InvalidAddress(err.to_string()))?
-            .canonical_url
+        normalize_and_validate_relay_url(&reconstructed)?.canonical_url
     };
 
     Ok(RelayConnectionLink {
@@ -285,37 +324,16 @@ pub fn parse_relay_connection_link(raw: &str) -> Result<RelayConnectionLink, Rel
     })
 }
 
-fn validate_authority_host_chars(authority: &str) -> Result<(), RelayLinkParseError> {
-    if authority.contains('@') {
-        return Err(RelayLinkParseError::InvalidAddress(
-            "地址中不能包含用户信息（@）".into(),
-        ));
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some(close_idx) = rest.find(']') else {
-            return Err(RelayLinkParseError::InvalidAddress(
-                "IPv6 地址缺少右括号 ']'".into(),
-            ));
-        };
-        let ipv6 = &rest[..close_idx];
+fn validate_normalized_host(host_raw: &str) -> Result<String, RelayLinkParseError> {
+    if host_raw.contains(':') {
+        let ipv6 = host_raw.to_ascii_lowercase();
         if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(RelayLinkParseError::InvalidAddress(format!(
-                "无效的 IPv6 地址 '{ipv6}'"
+                "无效的 IPv6 地址 '{host_raw}'"
             )));
         }
-        return Ok(());
+        return Ok(ipv6);
     }
-    let host_raw = match authority.rsplit_once(':') {
-        Some((h, _)) => {
-            if h.contains(':') {
-                return Err(RelayLinkParseError::InvalidAddress(
-                    "IPv6 地址请使用方括号包裹，例如 [::1]:8443".into(),
-                ));
-            }
-            h
-        }
-        None => authority,
-    };
     let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
         return Err(RelayLinkParseError::MissingAddress);
@@ -334,15 +352,53 @@ fn validate_authority_host_chars(authority: &str) -> Result<(), RelayLinkParseEr
             "主机名 '{host}' 格式无效"
         )));
     }
+    Ok(host)
+}
+
+fn validate_authority_host_chars(authority: &str) -> Result<(), RelayLinkParseError> {
+    if authority.contains('@') {
+        return Err(RelayLinkParseError::InvalidAddress(
+            "地址中不能包含用户信息（@）".into(),
+        ));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(close_idx) = rest.find(']') else {
+            return Err(RelayLinkParseError::InvalidAddress(
+                "IPv6 地址缺少右括号 ']'".into(),
+            ));
+        };
+        let ipv6 = &rest[..close_idx];
+        let _ = validate_normalized_host(ipv6)?;
+        return Ok(());
+    }
+    let host_raw = match authority.rsplit_once(':') {
+        Some((h, _)) => {
+            if h.contains(':') {
+                return Err(RelayLinkParseError::InvalidAddress(
+                    "IPv6 地址请使用方括号包裹，例如 [::1]:8443".into(),
+                ));
+            }
+            h
+        }
+        None => authority,
+    };
+    let _ = validate_normalized_host(host_raw)?;
     Ok(())
 }
 
 fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    if input.len() < prefix.len() {
+    let bytes = input.as_bytes();
+    let prefix_bytes = prefix.as_bytes();
+    if bytes.len() < prefix_bytes.len() {
         return None;
     }
-    let (head, tail) = input.split_at(prefix.len());
-    head.eq_ignore_ascii_case(prefix).then_some(tail)
+    // `prefix` is strictly ASCII; once the leading bytes match ASCII case-insensitively,
+    // `prefix_bytes.len()` is guaranteed to be a valid UTF-8 char boundary in `input`.
+    if bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes) {
+        Some(&input[prefix_bytes.len()..])
+    } else {
+        None
+    }
 }
 
 fn percent_encode_query_value(input: &str) -> String {
@@ -531,5 +587,61 @@ mod tests {
         let dbg = format!("{trimmed:?}");
         assert!(!dbg.contains("tok_ok"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn wo_156_rejects_non_ascii_and_chinese_inputs_without_panicking() {
+        for raw in [
+            "中中中中",
+            "中文错误提示信息长度超过十字节",
+            "中文:测试",
+            "中文://relay.example.com?token=abc",
+            "🔐🔐🔐🔐",
+            "  中中中中  ",
+            "sbrelay://中文.example.com?token=abc",
+            "sbrelay://relay.example.com?token=中文",
+            "sbrelay://v1?url=中中中中&token=abc",
+        ] {
+            assert!(
+                parse_relay_connection_link(raw).is_err(),
+                "non-ASCII input '{raw}' must return Err without panicking"
+            );
+        }
+        assert!(format_relay_connection_link("中中中中", "tok_ok").is_err());
+        assert!(format_relay_connection_link("wss://中文.example.com", "tok_ok").is_err());
+        assert!(format_relay_connection_link("wss://relay.example.com", "中文令牌").is_err());
+    }
+
+    #[test]
+    fn wo_156_consistent_host_validation_and_trailing_dot_canonicalization() {
+        // Invalid hostname chars (`_`) must be rejected consistently across format & url= & authority paths.
+        assert!(format_relay_connection_link("wss://bad_host", "tok_1").is_err());
+        assert!(
+            parse_relay_connection_link("sbrelay://v1?url=wss%3A%2F%2Fbad_host&token=tok_1")
+                .is_err()
+        );
+        assert!(parse_relay_connection_link("sbrelay://bad_host?token=tok_1").is_err());
+
+        // Trailing FQDN dot canonicalizes identically to `workbench-relay` (`wss://relay.example.com`).
+        let parsed = parse_relay_connection_link("sbrelay://Relay.Example.COM.?token=tok_dot")
+            .expect("trailing dot FQDN should normalize cleanly");
+        assert_eq!(parsed.relay_url, "wss://relay.example.com");
+        assert_eq!(parsed.token, "tok_dot");
+
+        let parsed_q = parse_relay_connection_link(
+            "sbrelay://v1?url=wss%3A%2F%2Frelay.example.com.%2Fedge%2F&token=tok_dot",
+        )
+        .unwrap();
+        assert_eq!(parsed_q.relay_url, "wss://relay.example.com/edge");
+
+        let formatted =
+            format_relay_connection_link("WSS://Relay.Example.COM./", "tok_dot").unwrap();
+        assert_eq!(formatted, "sbrelay://relay.example.com?token=tok_dot");
+
+        let parsed_upper_q = parse_relay_connection_link(
+            "sbrelay://v1?url=HTTPS%3A%2F%2FRelay.Example.COM.%2Fedge&token=tok_dot",
+        )
+        .unwrap();
+        assert_eq!(parsed_upper_q.relay_url, "wss://relay.example.com/edge");
     }
 }

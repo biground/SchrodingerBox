@@ -187,10 +187,16 @@ impl CoreWorker {
                 "remote host '{trimmed}' has no reachable endpoints or configured relay_url"
             )));
         }
+        let relay_auth_token = crate::peer::relay_token_for_target_url(
+            self.peer_relay_url.as_deref(),
+            self.peer_relay_token.as_deref(),
+            relay_url.as_deref(),
+        );
         Ok(PeerDialTarget {
             host_id: peer.host_id,
             endpoints: peer.endpoints,
             relay_url,
+            relay_auth_token,
             relay_tls: self.peer_relay_tls.clone(),
             disable_direct: self.peer_disable_direct_for_test,
         })

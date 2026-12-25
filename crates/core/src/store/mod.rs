@@ -5464,6 +5464,70 @@ impl WorkbenchDb {
         }
     }
 
+    /// Atomically persists or clears both `peer_relay_url` and `peer_relay_token` inside a single
+    /// SQLite transaction so a failure on either key never leaves half-persisted state (`WO-156`).
+    pub fn set_peer_relay_config(
+        &mut self,
+        relay_url: Option<&str>,
+        relay_token: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(Option<String>, Option<String>), StoreError> {
+        let normalized_url = match relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => Some(
+                crate::peer::validate_relay_url(url)
+                    .map_err(|err| StoreError::InvalidInput(err.to_string()))?,
+            ),
+            None => None,
+        };
+        let normalized_token = match relay_token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => Some(
+                crate::peer::validate_relay_token(tok)
+                    .map_err(|err| StoreError::InvalidInput(err.to_string()))?,
+            ),
+            None => None,
+        };
+
+        let tx = self.conn.transaction()?;
+        match normalized_url.as_deref() {
+            Some(url) => {
+                tx.execute(
+                    "INSERT INTO app_preferences (key, value, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![PREF_PEER_RELAY_URL, url, now_ms],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM app_preferences WHERE key = ?1",
+                    params![PREF_PEER_RELAY_URL],
+                )?;
+            }
+        }
+        match normalized_token.as_deref() {
+            Some(tok) => {
+                tx.execute(
+                    "INSERT INTO app_preferences (key, value, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![PREF_PEER_RELAY_TOKEN, tok, now_ms],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM app_preferences WHERE key = ?1",
+                    params![PREF_PEER_RELAY_TOKEN],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok((normalized_url, normalized_token))
+    }
+
     fn agy_workspace_commands_pref_key(workspace_id: &str) -> Result<String, StoreError> {
         let ws = workspace_id.trim();
         if ws.is_empty() {
@@ -9010,6 +9074,29 @@ mod tests {
         );
         assert_eq!(db.set_peer_relay_token(None, t0 + 7).unwrap(), None);
         assert_eq!(db.get_peer_relay_token().unwrap(), None);
+
+        // Atomic set_peer_relay_config commits both or leaves previous values intact on invalid input.
+        let (u, t) = db
+            .set_peer_relay_config(Some("wss://relay.atomic.test/"), Some("tok_atomic_1"), t0 + 8)
+            .unwrap();
+        assert_eq!(u.as_deref(), Some("wss://relay.atomic.test"));
+        assert_eq!(t.as_deref(), Some("tok_atomic_1"));
+        assert!(
+            db.set_peer_relay_config(
+                Some("wss://relay.changed.test"),
+                Some("bad token with space"),
+                t0 + 9
+            )
+            .is_err()
+        );
+        assert_eq!(
+            db.get_peer_relay_url().unwrap().as_deref(),
+            Some("wss://relay.atomic.test")
+        );
+        assert_eq!(
+            db.get_peer_relay_token().unwrap().as_deref(),
+            Some("tok_atomic_1")
+        );
     }
 
     #[test]

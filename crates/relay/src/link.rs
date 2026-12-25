@@ -427,11 +427,18 @@ pub fn parse_relay_link(raw: &str) -> Result<RelayLink, RelayLinkError> {
 }
 
 fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    if input.len() < prefix.len() {
+    let bytes = input.as_bytes();
+    let prefix_bytes = prefix.as_bytes();
+    if bytes.len() < prefix_bytes.len() {
         return None;
     }
-    let (head, tail) = input.split_at(prefix.len());
-    head.eq_ignore_ascii_case(prefix).then_some(tail)
+    // `prefix` is strictly ASCII; once the leading bytes match ASCII case-insensitively,
+    // `prefix_bytes.len()` is guaranteed to be a valid UTF-8 char boundary in `input`.
+    if bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes) {
+        Some(&input[prefix_bytes.len()..])
+    } else {
+        None
+    }
 }
 
 fn percent_encode_query_value(input: &str) -> String {
@@ -625,5 +632,33 @@ mod tests {
         let dbg = format!("{link:?}");
         assert!(!dbg.contains(&t1), "Debug must redact token");
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn rejects_non_ascii_and_chinese_inputs_without_panicking() {
+        for raw in [
+            "中中中中",
+            "中文错误提示信息长度超过十字节",
+            "中文:测试",
+            "中文://relay.example.com?token=abc",
+            "🔐🔐🔐🔐",
+            "  中中中中  ",
+            "sbrelay://中文.example.com?token=abc",
+            "sbrelay://relay.example.com?token=中文",
+            "sbrelay://v1?url=中中中中&token=abc",
+        ] {
+            assert!(
+                parse_relay_link(raw).is_err(),
+                "non-ASCII input '{raw}' must return Err without panicking"
+            );
+        }
+        assert!(format_relay_link("中中中中", "tok_ok").is_err());
+        assert!(format_relay_link("wss://中文.example.com", "tok_ok").is_err());
+        assert!(format_relay_link("wss://relay.example.com", "中文令牌").is_err());
+
+        // Trailing dot in FQDN canonicalizes cleanly without trailing dot.
+        let dot = parse_relay_link("sbrelay://relay.example.com.?token=tok_dot").unwrap();
+        assert_eq!(dot.relay_url, "wss://relay.example.com");
+        assert_eq!(dot.token, "tok_dot");
     }
 }

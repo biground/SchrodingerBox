@@ -12,8 +12,8 @@
 #   安装（前方由 Caddy / Nginx 终止 TLS，本机回环 127.0.0.1:8443）：
 #     sudo bash scripts/install-relay.sh install --domain relay.example.com --reverse-proxy
 #
-#   升级（保留现有 Token 与配置，仅更新二进制并重启）：
-#     sudo bash scripts/install-relay.sh upgrade
+#   升级（默认保留现有 Token 与配置；可用 --token 指定或 --rotate-token 轮换）：
+#     sudo bash scripts/install-relay.sh upgrade [--token <TOKEN> | --rotate-token]
 #
 #   打印当前接入链接：
 #     sudo bash scripts/install-relay.sh link
@@ -51,6 +51,26 @@ GITHUB_REPO="${SB_RELAY_REPO:-${DEFAULT_REPO}}"
 NO_START=0
 PURGE=0
 ASSUME_YES=0
+
+# Global EXIT cleanup registry (avoids Bash RETURN trap clobbering across nested functions).
+CLEANUP_PATHS=()
+
+register_cleanup() {
+    CLEANUP_PATHS+=("$1")
+}
+
+cleanup_temp_paths() {
+    if (( ${#CLEANUP_PATHS[@]} > 0 )); then
+        local path
+        for path in "${CLEANUP_PATHS[@]}"; do
+            if [[ -n "${path}" && -e "${path}" ]]; then
+                rm -rf -- "${path}"
+            fi
+        done
+    fi
+}
+
+trap cleanup_temp_paths EXIT
 
 log_info() {
     printf '[sb-relay] %s\n' "$*"
@@ -90,8 +110,8 @@ SchrodingerBox sb-relay Linux systemd 一键安装/升级/卸载脚本
   --tls-cert <PEM_PATH>    TLS 证书链路径（未指定时自动探测 /etc/letsencrypt/live/<DOMAIN>/fullchain.pem）
   --tls-key <PEM_PATH>     TLS 私钥路径（未指定时自动探测 /etc/letsencrypt/live/<DOMAIN>/privkey.pem）
   --reverse-proxy          前方使用 Caddy/Nginx 终止 TLS，本机仅绑定回环明文 WS（严禁暴露 0.0.0.0）
-  --token <TOKEN>          指定鉴权 Token（省略时自动生成 256-bit 随机 Token；升级时默认保留旧值）
-  --rotate-token           强制重新生成新的随机鉴权 Token
+  --token <TOKEN>          指定鉴权 Token（安装省略时自动生成 256-bit 随机值；升级传入时替换为指定值）
+  --rotate-token           强制重新生成新的随机鉴权 Token（不可与 --token 同时使用）
   --require-dial-auth      同时要求 /dial 请求携带 Token（默认关闭以兼容移动端 sbpair2 扫码）
   --binary <PATH>          使用本地已编译的 sb-relay 二进制，不从 GitHub 下载
   --from-source            在当前仓库目录通过 cargo 编译 sb-relay
@@ -244,8 +264,89 @@ read_env_value() {
     ' "$file"
 }
 
+validate_no_newlines_or_ctrl() {
+    local label="$1"
+    local val="$2"
+    if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+        die "${label} 不能包含换行符"
+    fi
+    if [[ "$val" =~ [[:cntrl:]] ]]; then
+        die "${label} 不能包含控制字符"
+    fi
+}
+
+validate_env_safe_value() {
+    local label="$1"
+    local val="$2"
+    validate_no_newlines_or_ctrl "$label" "$val"
+    if [[ "$val" =~ [[:space:]] ]] || [[ "$val" == *'#'* || "$val" == *'"'* || "$val" == *"'"* || "$val" == *'\'* || "$val" == *'$'* ]]; then
+        die "${label} 包含不安全字符（禁止空白、#、引号、反斜杠或 \$）"
+    fi
+}
+
+validate_path_value() {
+    local label="$1"
+    local val="$2"
+    validate_no_newlines_or_ctrl "$label" "$val"
+    if [[ "$val" == *'#'* || "$val" == *'"'* || "$val" == *"'"* || "$val" == *'$'* || "$val" == *'`'* ]]; then
+        die "${label} 路径包含不安全字符（禁止 #、引号、\$ 或反引号）"
+    fi
+}
+
+validate_repo() {
+    local repo="$1"
+    validate_no_newlines_or_ctrl "--repo" "$repo"
+    if [[ ! "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+        die "无效的 GitHub 仓库格式 '${repo}'（应为 owner/repo）"
+    fi
+}
+
+validate_release_version() {
+    local ver="$1"
+    validate_no_newlines_or_ctrl "--version" "$ver"
+    if [[ "$ver" != "latest" ]] && [[ ! "$ver" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$ver" == *".."* ]]; then
+        die "无效的版本标签 '${ver}'"
+    fi
+}
+
+validate_domain() {
+    local d="$1"
+    validate_no_newlines_or_ctrl "--domain" "$d"
+    d="${d%.}"
+    if [[ -z "$d" || ${#d} -gt 253 ]]; then
+        die "域名不能为空且长度不能超过 253 字符，请通过 --domain <你的域名> 指定"
+    fi
+    if [[ "$d" == *".."* || ! "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+        die "无效域名 '${d}'：仅允许 ASCII 字母、数字、连字符和点（例如 relay.example.com），不要包含协议、端口或路径"
+    fi
+}
+
+validate_token_value() {
+    local tok="$1"
+    validate_env_safe_value "--token" "$tok"
+    if [[ -z "$tok" || ${#tok} -gt 512 ]]; then
+        die "--token 长度必须在 1..512 字节之间"
+    fi
+    if [[ ! "$tok" =~ ^[!-~]+$ ]]; then
+        die "--token 只能包含不含空白与控制字符的可打印 ASCII 字符"
+    fi
+}
+
+validate_listen_addr() {
+    local addr="$1"
+    validate_env_safe_value "--listen" "$addr"
+    if [[ ! "$addr" =~ ^([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]+\]):[0-9]{1,5}$ ]]; then
+        die "无效的监听地址 '${addr}'（例如 0.0.0.0:443 或 127.0.0.1:8443）"
+    fi
+    local port="${addr##*:}"
+    if (( port < 1 || port > 65535 )); then
+        die "无效的监听端口 '${port}'（范围 1..65535）"
+    fi
+}
+
 validate_loopback_listen() {
     local addr="$1"
+    validate_listen_addr "$addr"
     case "$addr" in
         127.*:*|\[::1\]:*)
             return 0
@@ -256,13 +357,11 @@ validate_loopback_listen() {
     esac
 }
 
-validate_domain() {
-    local d="$1"
-    if [[ -z "$d" ]]; then
-        die "域名不能为空，请通过 --domain <你的域名> 指定"
-    fi
-    if [[ "$d" =~ [[:space:]] ]] || [[ "$d" == *"://"* ]] || [[ "$d" == *"/"* ]]; then
-        die "无效域名 '${d}'：请填写纯主机名（例如 relay.example.com），不要包含协议或路径"
+validate_public_url() {
+    local url="$1"
+    validate_env_safe_value "--public-url" "$url"
+    if [[ ! "$url" =~ ^wss://[A-Za-z0-9._:\[\]-]+(/[A-Za-z0-9._~/-]*)?$ ]]; then
+        die "无效的 --public-url '${url}'（应为 wss://<主机>[:端口][/路径]，不含查询参数）"
     fi
 }
 
@@ -307,26 +406,39 @@ resolve_release_tag() {
     local api_url="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
     local tmp_json
     tmp_json="$(mktemp)"
-    trap 'rm -f "${tmp_json:-}"' RETURN
+    register_cleanup "${tmp_json}"
     download_file "$api_url" "$tmp_json"
     local tag
     tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp_json" | head -n 1)"
+    rm -f -- "${tmp_json}"
     if [[ -z "$tag" ]]; then
         die "无法从 GitHub API 解析最新 Release 标签，请使用 --version <TAG> 或 --binary <PATH> 指定"
     fi
     printf '%s\n' "$tag"
 }
 
+# Atomically swaps BIN_PATH on the same filesystem so upgrading a running service
+# never triggers ETXTBSY or leaves a half-written binary.
+install_binary_atomic() {
+    local src_bin="$1"
+    local bin_dir
+    bin_dir="$(dirname -- "${BIN_PATH}")"
+    mkdir -p -- "${bin_dir}"
+    local staged_bin
+    staged_bin="$(mktemp "${bin_dir}/.sb-relay.new.XXXXXX")"
+    register_cleanup "${staged_bin}"
+    install -m 0755 -- "${src_bin}" "${staged_bin}"
+    mv -f -- "${staged_bin}" "${BIN_PATH}"
+}
+
 install_binary() {
-    local tmp_dir
-    tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "${tmp_dir:-}"' RETURN
+    validate_repo "${GITHUB_REPO}"
+    validate_release_version "${RELEASE_VERSION}"
 
     if [[ -n "${LOCAL_BINARY}" ]]; then
         [[ -f "${LOCAL_BINARY}" ]] || die "指定的本地二进制不存在：${LOCAL_BINARY}"
-        log_info "安装本地二进制：${LOCAL_BINARY} -> ${BIN_PATH}"
-        install -m 0755 "${LOCAL_BINARY}" "${tmp_dir}/sb-relay"
-        mv -f "${tmp_dir}/sb-relay" "${BIN_PATH}"
+        log_info "原子安装本地二进制：${LOCAL_BINARY} -> ${BIN_PATH}"
+        install_binary_atomic "${LOCAL_BINARY}"
         return 0
     fi
 
@@ -337,8 +449,7 @@ install_binary() {
         [[ -f "${repo_root}/crates/relay/Cargo.toml" ]] || die "未在 ${repo_root} 找到 crates/relay/Cargo.toml"
         log_info "从源码编译 sb-relay（release）..."
         (cd "${repo_root}" && cargo build --release -p workbench-relay --bin sb-relay)
-        install -m 0755 "${repo_root}/target/release/sb-relay" "${tmp_dir}/sb-relay"
-        mv -f "${tmp_dir}/sb-relay" "${BIN_PATH}"
+        install_binary_atomic "${repo_root}/target/release/sb-relay"
         return 0
     fi
 
@@ -351,6 +462,10 @@ install_binary() {
             die "当前官方 Linux Release 预编译包仅提供 x86_64（当前架构：${arch}）；请先在本地编译或使用 --from-source / --binary / Docker 部署"
             ;;
     esac
+
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+    register_cleanup "${tmp_dir}"
 
     local tag
     tag="$(resolve_release_tag)"
@@ -382,9 +497,9 @@ install_binary() {
     extracted="$(find "${tmp_dir}" -maxdepth 3 -type f -name sb-relay | head -n 1)"
     [[ -n "$extracted" ]] || die "压缩包 ${asset} 中未找到 sb-relay 二进制"
 
-    install -m 0755 "${extracted}" "${tmp_dir}/sb-relay.new"
-    mv -f "${tmp_dir}/sb-relay.new" "${BIN_PATH}"
-    log_info "已安装 ${BIN_PATH}"
+    install_binary_atomic "${extracted}"
+    rm -rf -- "${tmp_dir}"
+    log_info "已原子安装 ${BIN_PATH}"
 }
 
 ensure_system_user_and_dirs() {
@@ -410,7 +525,8 @@ write_env_file() {
     local req_dial_auth="$8"
 
     local tmp_env
-    tmp_env="$(mktemp)"
+    tmp_env="$(mktemp "${CONFIG_DIR}/.relay.env.XXXXXX")"
+    register_cleanup "${tmp_env}"
     chmod 0640 "${tmp_env}"
     cat > "${tmp_env}" <<EOF
 # SchrodingerBox sb-relay runtime configuration
@@ -430,8 +546,25 @@ SB_RELAY_IDLE_TIMEOUT_SECS=120
 SB_RELAY_HEARTBEAT_INTERVAL_SECS=25
 EOF
     chown "root:${SERVICE_GROUP}" "${tmp_env}"
-    mv -f "${tmp_env}" "${ENV_FILE}"
+    mv -f -- "${tmp_env}" "${ENV_FILE}"
     log_info "已写入配置文件 ${ENV_FILE}（权限 0640 root:${SERVICE_GROUP}）"
+}
+
+update_env_token_atomic() {
+    local new_token="$1"
+    local tmp_env
+    tmp_env="$(mktemp "${CONFIG_DIR}/.relay.env.XXXXXX")"
+    register_cleanup "${tmp_env}"
+    awk -v tok="${new_token}" '
+        BEGIN { replaced = 0 }
+        /^SB_RELAY_AUTH_TOKEN=/ { print "SB_RELAY_AUTH_TOKEN=" tok; replaced = 1; next }
+        { print }
+        END { if (!replaced) print "SB_RELAY_AUTH_TOKEN=" tok }
+    ' "${ENV_FILE}" > "${tmp_env}"
+    chmod 0640 "${tmp_env}"
+    chown "root:${SERVICE_GROUP}" "${tmp_env}"
+    mv -f -- "${tmp_env}" "${ENV_FILE}"
+    log_info "已更新 ${ENV_FILE} 中的鉴权 Token"
 }
 
 write_systemd_unit() {
@@ -514,9 +647,30 @@ wait_for_service_ready() {
     log_warn "服务已启动但尚未通过本地 healthcheck，请检查日志：journalctl -u ${SERVICE_NAME} -n 30 --no-pager"
 }
 
+check_tls_files_readable_by_service_user() {
+    local cert="$1"
+    local key="$2"
+    local readable=0
+    if command -v runuser >/dev/null 2>&1; then
+        if runuser -u "${SERVICE_USER}" -- test -r "${cert}" 2>/dev/null \
+            && runuser -u "${SERVICE_USER}" -- test -r "${key}" 2>/dev/null; then
+            readable=1
+        fi
+    elif su -s /bin/sh -c 'test -r "$1" && test -r "$2"' -- "${SERVICE_USER}" _ "${cert}" "${key}" 2>/dev/null; then
+        readable=1
+    fi
+    if [[ "${readable}" -eq 0 ]]; then
+        log_warn "系统用户 ${SERVICE_USER} 当前无法读取证书/私钥（${cert}, ${key}），请通过 certbot deploy-hook 复制证书到 ${CONFIG_DIR}/certs 并赋权 root:${SERVICE_GROUP} 0640 后重启服务"
+    fi
+}
+
 cmd_install() {
     require_root "$@"
     require_linux_systemd
+    validate_repo "${GITHUB_REPO}"
+    if [[ -n "${AUTH_TOKEN}" && "${ROTATE_TOKEN}" -eq 1 ]]; then
+        die "不能同时指定 --token 与 --rotate-token"
+    fi
 
     # 若已有配置则读取旧值作为默认，避免重复安装误丢配置
     local existing_domain existing_token existing_public_url
@@ -532,6 +686,7 @@ cmd_install() {
         fi
     fi
     validate_domain "${DOMAIN}"
+    DOMAIN="${DOMAIN%.}"
 
     if [[ "${REVERSE_PROXY}" -eq 1 ]]; then
         LISTEN_ADDR="${LISTEN_ADDR:-127.0.0.1:8443}"
@@ -540,6 +695,7 @@ cmd_install() {
         TLS_KEY=""
     else
         LISTEN_ADDR="${LISTEN_ADDR:-0.0.0.0:443}"
+        validate_listen_addr "${LISTEN_ADDR}"
         if [[ -z "${TLS_CERT}" && -z "${TLS_KEY}" ]]; then
             local le_dir="/etc/letsencrypt/live/${DOMAIN}"
             if [[ -f "${le_dir}/fullchain.pem" && -f "${le_dir}/privkey.pem" ]]; then
@@ -551,6 +707,8 @@ cmd_install() {
             fi
         fi
         [[ -n "${TLS_CERT}" && -n "${TLS_KEY}" ]] || die "--tls-cert 与 --tls-key 必须同时提供"
+        validate_path_value "--tls-cert" "${TLS_CERT}"
+        validate_path_value "--tls-key" "${TLS_KEY}"
         [[ -f "${TLS_CERT}" ]] || die "TLS 证书文件不存在：${TLS_CERT}"
         [[ -f "${TLS_KEY}" ]] || die "TLS 私钥文件不存在：${TLS_KEY}"
     fi
@@ -567,6 +725,11 @@ cmd_install() {
             fi
         fi
     fi
+    validate_public_url "${PUBLIC_URL}"
+
+    if [[ -n "${AUTH_TOKEN}" ]]; then
+        validate_token_value "${AUTH_TOKEN}"
+    fi
 
     install_binary
     ensure_system_user_and_dirs
@@ -580,6 +743,7 @@ cmd_install() {
         AUTH_TOKEN="$(generate_token)"
         log_info "已自动生成 256-bit 随机鉴权 Token"
     fi
+    validate_token_value "${AUTH_TOKEN}"
 
     local allow_plain=0
     if [[ "${REVERSE_PROXY}" -eq 1 ]]; then
@@ -604,9 +768,7 @@ cmd_install() {
     write_systemd_unit "${bind_low_port}"
 
     if [[ "${REVERSE_PROXY}" -eq 0 && -n "${TLS_KEY}" ]]; then
-        if ! su -s /bin/sh "${SERVICE_USER}" -c "test -r '${TLS_CERT}' && test -r '${TLS_KEY}'" 2>/dev/null; then
-            log_warn "系统用户 ${SERVICE_USER} 当前无法读取证书/私钥（${TLS_CERT}, ${TLS_KEY}），请放宽证书组读权限或通过 certbot deploy-hook 复制证书到 ${CONFIG_DIR}/certs 后重启服务"
-        fi
+        check_tls_files_readable_by_service_user "${TLS_CERT}" "${TLS_KEY}"
     fi
 
     systemctl daemon-reload
@@ -634,27 +796,23 @@ cmd_upgrade() {
     require_linux_systemd
     [[ -f "${ENV_FILE}" ]] || die "未检测到现有配置 ${ENV_FILE}，请先运行 install 子命令"
 
-    if [[ "${ROTATE_TOKEN}" -eq 1 ]]; then
-        log_info "轮换鉴权 Token..."
+    if [[ -n "${AUTH_TOKEN}" && "${ROTATE_TOKEN}" -eq 1 ]]; then
+        die "不能同时指定 --token 与 --rotate-token"
+    fi
+    if [[ -n "${AUTH_TOKEN}" ]]; then
+        validate_token_value "${AUTH_TOKEN}"
     fi
 
     install_binary
 
-    if [[ "${ROTATE_TOKEN}" -eq 1 ]]; then
+    if [[ -n "${AUTH_TOKEN}" ]]; then
+        update_env_token_atomic "${AUTH_TOKEN}"
+    elif [[ "${ROTATE_TOKEN}" -eq 1 ]]; then
+        log_info "轮换鉴权 Token..."
         local new_token
         new_token="$(generate_token)"
-        local tmp_env
-        tmp_env="$(mktemp)"
-        awk -v tok="${new_token}" '
-            BEGIN { replaced = 0 }
-            /^SB_RELAY_AUTH_TOKEN=/ { print "SB_RELAY_AUTH_TOKEN=" tok; replaced = 1; next }
-            { print }
-            END { if (!replaced) print "SB_RELAY_AUTH_TOKEN=" tok }
-        ' "${ENV_FILE}" > "${tmp_env}"
-        chmod 0640 "${tmp_env}"
-        chown "root:${SERVICE_GROUP}" "${tmp_env}"
-        mv -f "${tmp_env}" "${ENV_FILE}"
-        log_info "已更新 ${ENV_FILE} 中的鉴权 Token"
+        validate_token_value "${new_token}"
+        update_env_token_atomic "${new_token}"
     fi
 
     systemctl daemon-reload
@@ -677,18 +835,18 @@ cmd_uninstall() {
         systemctl disable --now "${SERVICE_NAME}.service" 2>/dev/null || true
     fi
     if [[ -f "${UNIT_FILE}" ]]; then
-        rm -f "${UNIT_FILE}"
+        rm -f -- "${UNIT_FILE}"
         log_info "已删除 ${UNIT_FILE}"
     fi
     systemctl daemon-reload
 
     if [[ -f "${BIN_PATH}" ]]; then
-        rm -f "${BIN_PATH}"
+        rm -f -- "${BIN_PATH}"
         log_info "已删除 ${BIN_PATH}"
     fi
 
     if [[ "${PURGE}" -eq 1 ]]; then
-        rm -rf "${CONFIG_DIR}" "${DATA_DIR}"
+        rm -rf -- "${CONFIG_DIR}" "${DATA_DIR}"
         if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
             userdel "${SERVICE_USER}" 2>/dev/null || true
         fi

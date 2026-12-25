@@ -15,8 +15,8 @@ use tokio::sync::{Semaphore, oneshot};
 use super::identity::{HostIdentity, HostIdentitySummary};
 use super::mtls::{LivePeerTrustStore, PeerMtlsAcceptor, PeerMtlsConnector};
 use super::relay_client::{
-    RelayRegistrationHandle, RelayRegistrationState, RelayTlsConfig, dial_peer_via_relay_with_token,
-    spawn_relay_registration_daemon_with_token,
+    ParsedRelayUrl, RelayRegistrationHandle, RelayRegistrationState, RelayTlsConfig,
+    dial_peer_via_relay_with_token, spawn_relay_registration_daemon_with_token,
 };
 use super::remote_view::RemoteResyncReason;
 use super::rpc::{
@@ -84,15 +84,34 @@ pub fn prepend_older_page_into_snapshot(
 
 /// Connection target describing both direct TCP endpoints (Tailscale / LAN) and optional
 /// outbound WSS Relay fallback for a paired remote peer (`M7-03`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PeerDialTarget {
     pub host_id: String,
     pub endpoints: Vec<String>,
     pub relay_url: Option<String>,
+    /// Optional pre-shared access token for self-hosted `sb-relay` (`WO-156`), attached ONLY
+    /// when dialing the user's matching configured relay. Redacted in `Debug` output.
+    pub relay_auth_token: Option<String>,
     pub relay_tls: RelayTlsConfig,
     /// When `true`, skips all direct TCP endpoints and connects exclusively via `relay_url`
     /// (used for symmetric-NAT / Relay-only testing).
     pub disable_direct: bool,
+}
+
+impl std::fmt::Debug for PeerDialTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerDialTarget")
+            .field("host_id", &self.host_id)
+            .field("endpoints", &self.endpoints)
+            .field("relay_url", &self.relay_url)
+            .field(
+                "relay_auth_token",
+                &self.relay_auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("relay_tls", &self.relay_tls)
+            .field("disable_direct", &self.disable_direct)
+            .finish()
+    }
 }
 
 impl PeerDialTarget {
@@ -101,6 +120,7 @@ impl PeerDialTarget {
             host_id: host_id.into(),
             endpoints,
             relay_url: None,
+            relay_auth_token: None,
             relay_tls: RelayTlsConfig::SystemRoots,
             disable_direct: false,
         }
@@ -115,10 +135,43 @@ impl PeerDialTarget {
             host_id: host_id.into(),
             endpoints: Vec::new(),
             relay_url: Some(relay_url.into()),
+            relay_auth_token: None,
             relay_tls,
             disable_direct: true,
         }
     }
+
+    pub fn with_relay_auth_token(mut self, relay_auth_token: Option<String>) -> Self {
+        self.relay_auth_token = relay_auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self
+    }
+}
+
+/// Returns `configured_relay_token` ONLY when `target_relay_url` targets the same relay server
+/// (`use_tls`, normalized host, port) as `configured_relay_url`, preventing accidental token
+/// leakage to unrelated third-party relays (`WO-156`).
+pub fn relay_token_for_target_url(
+    configured_relay_url: Option<&str>,
+    configured_relay_token: Option<&str>,
+    target_relay_url: Option<&str>,
+) -> Option<String> {
+    let token = configured_relay_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let cfg_url = configured_relay_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let tgt_url = target_relay_url.map(str::trim).filter(|s| !s.is_empty())?;
+    let parsed_cfg = ParsedRelayUrl::parse(cfg_url).ok()?;
+    let parsed_tgt = ParsedRelayUrl::parse(tgt_url).ok()?;
+    let same_origin = parsed_cfg.use_tls == parsed_tgt.use_tls
+        && parsed_cfg.normalized_relay_host() == parsed_tgt.normalized_relay_host()
+        && parsed_cfg.port == parsed_tgt.port;
+    same_origin.then(|| token.to_string())
 }
 
 /// Authenticated [`PeerRpcClient`] paired with the actual transport path that succeeded.
@@ -490,7 +543,8 @@ pub async fn connect_peer_with_fallback(
     connector: &PeerMtlsConnector,
     target: &PeerDialTarget,
 ) -> Result<ConnectedPeerClient, PeerRpcError> {
-    connect_peer_with_fallback_with_token(connector, target, None).await
+    connect_peer_with_fallback_with_token(connector, target, target.relay_auth_token.as_deref())
+        .await
 }
 
 /// Connects to a paired remote host using direct-first with automatic Relay fallback,
@@ -500,6 +554,7 @@ pub async fn connect_peer_with_fallback_with_token(
     target: &PeerDialTarget,
     relay_auth_token: Option<&str>,
 ) -> Result<ConnectedPeerClient, PeerRpcError> {
+    let effective_relay_token = relay_auth_token.or(target.relay_auth_token.as_deref());
     let mut last_direct_err: Option<PeerError> = None;
 
     if !target.disable_direct {
@@ -556,7 +611,7 @@ pub async fn connect_peer_with_fallback_with_token(
             relay_url,
             &target.host_id,
             &target.relay_tls,
-            relay_auth_token,
+            effective_relay_token,
         )
         .await?;
         return Ok(ConnectedPeerClient {
@@ -1036,5 +1091,55 @@ mod tests {
             .items
             .iter()
             .any(|e| is_user_or_parent_prompt_item(&e.item)));
+    }
+
+    #[test]
+    fn wo_156_relay_token_for_target_url_matches_origin_only_and_redacts_debug() {
+        // Matching canonical host/port/TLS returns the configured token.
+        assert_eq!(
+            relay_token_for_target_url(
+                Some("wss://Relay.Example.COM:443/"),
+                Some("  tok_origin_secret  "),
+                Some("wss://relay.example.com/edge"),
+            )
+            .as_deref(),
+            Some("tok_origin_secret")
+        );
+
+        // Different host, different port, or different TLS mode must NOT leak token.
+        assert_eq!(
+            relay_token_for_target_url(
+                Some("wss://relay-a.example.com"),
+                Some("tok_origin_secret"),
+                Some("wss://relay-b.example.com"),
+            ),
+            None
+        );
+        assert_eq!(
+            relay_token_for_target_url(
+                Some("wss://relay.example.com"),
+                Some("tok_origin_secret"),
+                Some("wss://relay.example.com:8443"),
+            ),
+            None
+        );
+        assert_eq!(
+            relay_token_for_target_url(
+                None,
+                Some("tok_origin_secret"),
+                Some("wss://relay.example.com"),
+            ),
+            None
+        );
+
+        let target = PeerDialTarget::relay_only(
+            "wb-0123456789abcdef",
+            "wss://relay.example.com",
+            RelayTlsConfig::SystemRoots,
+        )
+        .with_relay_auth_token(Some("tok_origin_secret".into()));
+        let dbg = format!("{target:?}");
+        assert!(!dbg.contains("tok_origin_secret"));
+        assert!(dbg.contains("<redacted>"));
     }
 }

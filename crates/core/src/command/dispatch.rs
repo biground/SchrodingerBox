@@ -2376,34 +2376,9 @@ impl CoreWorker {
                 relay_url,
                 relay_token,
             } => (|| -> Result<Option<CoreEvent>, String> {
-                // Validate both fields upfront so invalid input never leaves half-persisted state.
-                let normalized_url = match relay_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => Some(
-                        crate::peer::validate_relay_url(raw).map_err(|e| e.to_string())?,
-                    ),
-                    None => None,
-                };
-                let normalized_token = match relay_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => Some(
-                        crate::peer::validate_relay_token(raw).map_err(|e| e.to_string())?,
-                    ),
-                    None => None,
-                };
-                let saved_url = self
+                let (saved_url, saved_token) = self
                     .db
-                    .set_peer_relay_url(normalized_url.as_deref(), now)
-                    .map_err(|e| e.to_string())?;
-                let saved_token = self
-                    .db
-                    .set_peer_relay_token(normalized_token.as_deref(), now)
+                    .set_peer_relay_config(relay_url.as_deref(), relay_token.as_deref(), now)
                     .map_err(|e| e.to_string())?;
                 self.peer_relay_url = saved_url.clone();
                 self.peer_relay_token = saved_token.clone();

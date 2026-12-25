@@ -2,8 +2,11 @@
 # Multi-stage Dockerfile for SchrodingerBox self-hosted opaque WSS relay (`sb-relay`).
 # Build from repository root:
 #   docker build -f crates/relay/Dockerfile -t sb-relay:latest .
+# For strict supply-chain pinning in CI, override with immutable image digests:
+#   --build-arg RUST_IMAGE=rust:1.88-slim-bookworm@sha256:<digest>
+#   --build-arg RUNTIME_IMAGE=debian:bookworm-slim@sha256:<digest>
 
-ARG RUST_IMAGE=rust:1-slim-bookworm
+ARG RUST_IMAGE=rust:1.88-slim-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 
 FROM ${RUST_IMAGE} AS builder
@@ -16,6 +19,7 @@ COPY crates/relay/Cargo.toml ./crates/relay/Cargo.toml
 
 # Restrict workspace manifest to crates/relay and remove desktop-only [patch.crates-io]
 # so Docker builds do not require third_party/gpui-pre or desktop crates.
+# Cargo still resolves crates/relay dependency versions from the copied Cargo.lock.
 RUN awk ' \
         BEGIN { skip_members = 0; skip_patch = 0 } \
         /^members = \[/ { print "members = [\"crates/relay\"]"; skip_members = 1; next } \

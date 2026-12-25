@@ -1,6 +1,13 @@
 .git
 .github
 .workorders
+.env
+.env.*
+**/.env
+**/.env.*
+crates/relay/certs
+**/*.pem
+**/*.key
 target
 dist
 mobile
