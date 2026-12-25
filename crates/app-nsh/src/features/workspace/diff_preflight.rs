@@ -21,7 +21,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
-use workbench_core::model::{DraftAnnotation, UnifiedDiffFile};
+use workbench_core::model::{DraftAnnotation, UnifiedDiffFile, WorkbenchStore};
 
 use crate::contracts::{
     DIFF_ANNOTATION_TARGET_PREFIX, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PreflightRevalidateNotice,
@@ -38,6 +38,12 @@ pub const DEFAULT_DIFF_MAX_RENDER_LINES: usize = 400;
 /// re-submit after `PreflightRevalidateNotice` succeeds without re-blocking, while later edits
 /// on disk (outside `app-nsh`) are always re-checked rather than bypassed forever.
 pub const READY_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Bounded capacity for per-track `(draft_version, request_id)` watermarks (`N01`).
+const MAX_PREFLIGHT_WATERMARKS: usize = 256;
+
+/// Bounded capacity for verified preflight cache entries (`N01`).
+const MAX_PREFLIGHT_CACHE_ENTRIES: usize = 256;
 
 /// Worktree Git change classification matching `crates/app/src/right_panel/files.rs`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
@@ -652,13 +658,16 @@ fn normalized_path_is_strict_child_of(child: &str, parent: &str) -> bool {
     }
 }
 
-/// Resolves the single authoritative trusted local root for `thread_id` (`P2-1`):
+/// Resolves the single authoritative trusted local root for `thread_id` directly from `model`
+/// (`P2-1`, `N07`):
 /// - When the thread is bound to a worktree (`thread_worktree_for`), that worktree root is the
 ///   SOLE authoritative root (the pre-migration workspace root is NEVER accepted alongside it).
 /// - Otherwise falls back to the thread's bound `WorkspaceProject.path`.
 /// - Returns `None` when neither exists or the path is blank (handled fail-closed!).
-fn resolve_authoritative_worktree_root(ui: &UiStore, thread_id: &str) -> Option<String> {
-    let model = ui.model.borrow();
+pub(crate) fn resolve_authoritative_worktree_root_from_model(
+    model: &WorkbenchStore,
+    thread_id: &str,
+) -> Option<String> {
     if let Some(wt) = model.thread_worktree_for(thread_id) {
         let trimmed = wt.path.trim();
         return (!trimmed.is_empty()).then(|| trimmed.to_owned());
@@ -681,11 +690,17 @@ fn resolve_authoritative_worktree_root(ui: &UiStore, thread_id: &str) -> Option<
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Pure lexical root containment check (`P2-1` & `P2-2`):
+/// Resolves the single authoritative trusted local root for `thread_id` (`P2-1`, `N07`).
+pub(crate) fn resolve_authoritative_worktree_root(ui: &UiStore, thread_id: &str) -> Option<String> {
+    let model = ui.model.borrow();
+    resolve_authoritative_worktree_root_from_model(&model, thread_id)
+}
+
+/// Pure lexical root containment check (`P2-1`, `P2-2`, `N07`):
 /// - Fail-closed when `authoritative_root` is `None`;
 /// - Allows ONLY `anchor_root == authoritative_root` OR `anchor_root` strictly inside
 ///   `authoritative_root` (NEVER allows ancestor roots like `D:/` or parent directories!).
-fn anchor_root_matches_authoritative_root(
+pub(crate) fn anchor_root_matches_authoritative_root(
     anchor_root: &str,
     authoritative_root: Option<&str>,
 ) -> bool {
@@ -701,25 +716,31 @@ fn anchor_root_matches_authoritative_root(
     norm_anchor == norm_auth || normalized_path_is_strict_child_of(&norm_anchor, &norm_auth)
 }
 
-/// Background-only disk canonicalization check (`P2-2`): call exclusively inside `blocking`
+/// Background-only disk canonicalization check (`P2-2`, `N07`): call exclusively inside `blocking`
 /// tasks to catch symlink escapes on disk without ever touching the filesystem on the UI thread.
-fn verify_anchor_root_disk_canonical_blocking(anchor_root: &str, authoritative_root: &str) -> bool {
+///
+/// Strictly fail-closed (`N07`): returns `false` whenever either path cannot be canonicalized on
+/// disk (never falls back to lexical approval on `std::fs::canonicalize` errors!).
+pub(crate) fn verify_anchor_root_disk_canonical_blocking(
+    anchor_root: &str,
+    authoritative_root: &str,
+) -> bool {
     if !anchor_root_matches_authoritative_root(anchor_root, Some(authoritative_root)) {
         return false;
     }
-    if let (Ok(canon_anchor), Ok(canon_auth)) = (
+    let (Ok(canon_anchor), Ok(canon_auth)) = (
         std::fs::canonicalize(anchor_root),
         std::fs::canonicalize(authoritative_root),
-    ) {
-        let anchor_str = strip_windows_verbatim_prefix(canon_anchor)
-            .to_string_lossy()
-            .into_owned();
-        let auth_str = strip_windows_verbatim_prefix(canon_auth)
-            .to_string_lossy()
-            .into_owned();
-        return anchor_root_matches_authoritative_root(&anchor_str, Some(&auth_str));
-    }
-    true
+    ) else {
+        return false;
+    };
+    let anchor_str = strip_windows_verbatim_prefix(canon_anchor)
+        .to_string_lossy()
+        .into_owned();
+    let auth_str = strip_windows_verbatim_prefix(canon_auth)
+        .to_string_lossy()
+        .into_owned();
+    anchor_root_matches_authoritative_root(&anchor_str, Some(&auth_str))
 }
 
 /// Execution mode for [`DiffPreflightReviewer`].
@@ -1319,6 +1340,7 @@ impl DiffPreflightCoordinator {
                 result: batch_result,
             },
         );
+        let _ = self.prune_bounded_state(ui);
         self.notify_ui_updated();
 
         // 4. Emit `PreflightRevalidateNotice` to `208` so pending send re-evaluates cleanly.
@@ -1465,6 +1487,118 @@ impl DiffPreflightCoordinator {
     pub fn has_in_flight_for(&self, draft_key: &str, queue_item_id: Option<&str>) -> bool {
         let key = PreflightTrackKey::for_request(draft_key, queue_item_id.map(str::to_owned));
         self.in_flight.borrow().contains_key(&key)
+    }
+
+    /// Reclaims in-flight tracking, per-track watermarks, and expired cache entries whenever
+    /// `UiStore::preflight_cancelled` broadcasts a cancelled or evicted `request_id` (`N01`).
+    pub fn on_preflight_cancelled(&self, ui: &UiStore, request_id: u64) -> bool {
+        let mut changed = false;
+        {
+            let mut in_flight = self.in_flight.borrow_mut();
+            let before = in_flight.len();
+            in_flight.retain(|_, entry| entry.request_id != request_id);
+            if in_flight.len() != before {
+                changed = true;
+            }
+        }
+        {
+            let mut latest = self.latest_version_by_draft.borrow_mut();
+            let before = latest.len();
+            latest.retain(|_, &mut (_, latest_req)| latest_req != request_id);
+            if latest.len() != before {
+                changed = true;
+            }
+        }
+        if self.prune_bounded_state(ui) {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Enforces bounded capacity on `latest_version_by_draft` and `cached`, pruning expired/stale
+    /// entries first and preferentially evicting inactive queue-item watermarks whose
+    /// `preflight_context` no longer exists in `UiStore` (`N01`).
+    fn prune_bounded_state(&self, ui: &UiStore) -> bool {
+        let cur_epoch = self.git_epoch.get();
+        let mut changed = false;
+
+        // 1. Prune expired / old-epoch cache entries, then enforce bounded cache capacity.
+        {
+            let mut cached = self.cached.borrow_mut();
+            let before = cached.len();
+            cached.retain(|_, entry| {
+                entry.git_epoch == cur_epoch && entry.verified_at.elapsed() <= READY_CACHE_TTL
+            });
+            if cached.len() > MAX_PREFLIGHT_CACHE_ENTRIES {
+                let overflow = cached.len().saturating_sub(MAX_PREFLIGHT_CACHE_ENTRIES);
+                let mut by_age: Vec<(CachedPreflightKey, Instant)> = cached
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.verified_at))
+                    .collect();
+                by_age.sort_by_key(|(_, ts)| *ts);
+                for (k, _) in by_age.into_iter().take(overflow) {
+                    cached.remove(&k);
+                }
+            }
+            if cached.len() != before {
+                changed = true;
+            }
+        }
+
+        // 2. Enforce bounded watermark capacity without holding any borrow across `ui` queries.
+        let watermark_snapshot: Option<Vec<(PreflightTrackKey, u64)>> = {
+            let latest = self.latest_version_by_draft.borrow();
+            if latest.len() > MAX_PREFLIGHT_WATERMARKS {
+                Some(
+                    latest
+                        .iter()
+                        .map(|(k, &(_, req_id))| (k.clone(), req_id))
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(entries) = watermark_snapshot {
+            let overflow = entries.len().saturating_sub(MAX_PREFLIGHT_WATERMARKS);
+            let mut ranked: Vec<(bool, u64, PreflightTrackKey)> = entries
+                .into_iter()
+                .map(|(k, req_id)| {
+                    let still_active = ui.preflight_context(req_id).is_some();
+                    (still_active, req_id, k)
+                })
+                .collect();
+            // Evict inactive (no `preflight_context`) and oldest `request_id` entries first.
+            ranked.sort_by_key(|(active, req_id, _)| (*active, *req_id));
+            let mut latest = self.latest_version_by_draft.borrow_mut();
+            for (_, req_id, key) in ranked.into_iter().take(overflow) {
+                if latest.get(&key).is_some_and(|&(_, cur)| cur == req_id) {
+                    latest.remove(&key);
+                    changed = true;
+                }
+            }
+        }
+
+        changed
+    }
+
+    /// Returns whether a `(draft_key, queue_item_id)` track currently holds a watermark (`N01`).
+    #[cfg(test)]
+    pub(crate) fn has_watermark_for(&self, draft_key: &str, queue_item_id: Option<&str>) -> bool {
+        let key = PreflightTrackKey::for_request(draft_key, queue_item_id.map(str::to_owned));
+        self.latest_version_by_draft.borrow().contains_key(&key)
+    }
+
+    /// Returns current watermark count (`N01`).
+    #[cfg(test)]
+    pub(crate) fn watermark_count(&self) -> usize {
+        self.latest_version_by_draft.borrow().len()
+    }
+
+    /// Returns current verified cache entry count (`N01`).
+    #[cfg(test)]
+    pub(crate) fn cached_count(&self) -> usize {
+        self.cached.borrow().len()
     }
 
     /// Updates execution mode (`Async` vs `Sync`).
@@ -1621,6 +1755,7 @@ impl PreflightReviewPort for DiffPreflightReviewer {
                 *entry = (request.draft_version, request.request_id);
             }
         }
+        let _ = self.coordinator.prune_bounded_state(ui);
 
         // Sync mode executes verifier immediately.
         if *self.coordinator.mode.borrow() == DiffPreflightExecutionMode::Sync {
@@ -1641,6 +1776,7 @@ impl PreflightReviewPort for DiffPreflightReviewer {
                     result: batch_res,
                 },
             );
+            let _ = self.coordinator.prune_bounded_state(ui);
             self.coordinator.notify_ui_updated();
             return outcome;
         }

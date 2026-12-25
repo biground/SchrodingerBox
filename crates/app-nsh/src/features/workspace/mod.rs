@@ -30,7 +30,7 @@ pub mod shell;
 mod tests;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -44,7 +44,7 @@ use workbench_core::model::{
 };
 
 use crate::contracts::ports::{
-    ACTION_DOMAIN_WORKSPACE, ACTION_INSPECT_APPROVAL, InspectApprovalPayload,
+    ACTION_DOMAIN_WORKSPACE, ACTION_INSPECT_APPROVAL, InspectApprovalPayload, PageOutcomeKind,
 };
 use crate::contracts::{
     DraftMutation, FeatureCtx, FilesSubTab, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PageConsumer,
@@ -52,12 +52,14 @@ use crate::contracts::{
     UiIntent,
 };
 use crate::shell::shortcuts::ShellFocusRegion;
-use crate::store::UiStore;
+use crate::store::{SharedInteractionKey, SharedSubmissionState, UiStore};
 use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
 
 use self::diff_preflight::{
     DiffAnchor, DiffAnchorCheckResult, DiffAnchorVerifier, DiffPreflightCoordinator,
-    DiffPreflightReviewer, GitRow, GitSnapshot, git_snapshot,
+    DiffPreflightReviewer, GitRow, GitSnapshot, anchor_root_matches_authoritative_root,
+    git_snapshot, resolve_authoritative_worktree_root_from_model,
+    verify_anchor_root_disk_canonical_blocking,
 };
 use self::files_library::{
     HtmlDetailState, LibraryFilter, LibraryTargetKey, active_library_target_key,
@@ -307,6 +309,11 @@ pub struct WorkspaceController {
     pub pending_compare: RefCell<PendingCompareState>,
     pub pending_expanded_reason: RefCell<Option<PendingTarget>>,
     pub pending_reason_drafts: RefCell<BTreeMap<PendingTarget, String>>,
+    /// Backups of submitted rejection reason notes keyed by [`SharedInteractionKey`] so async
+    /// backpressure exhaustion, disconnect, withdrawal, or `CoreEvent::Error` restores the note
+    /// whenever the user has not typed a newer edit, cleared on `InteractionResolved` (`N05`).
+    pub submitted_pending_reason_backups:
+        RefCell<HashMap<SharedInteractionKey, (PendingTarget, Option<u64>, String)>>,
 
     /// Confirmed diff collapse/full-expand keys, focus path, read-mark tracking & Worktree Git
     /// state strictly isolated per `(thread_id, dir)` with monotonic request generation (`P1-5`).
@@ -379,6 +386,7 @@ impl WorkspaceController {
             pending_compare: RefCell::new(PendingCompareState::default()),
             pending_expanded_reason: RefCell::new(None),
             pending_reason_drafts: RefCell::new(BTreeMap::new()),
+            submitted_pending_reason_backups: RefCell::new(HashMap::new()),
             collapsed_diff_keys: RefCell::new(BTreeSet::new()),
             focus_change_path: RefCell::new(None),
             marked_changes_read_threads: RefCell::new(BTreeSet::new()),
@@ -586,6 +594,11 @@ impl WorkspaceController {
         if text.is_empty() {
             self.pending_reason_drafts.borrow_mut().remove(&key);
         } else {
+            // N05: once the user actively types a newer rejection note, discard any older
+            // submitted backup for this interaction so auto-restore never overwrites new edits.
+            self.submitted_pending_reason_backups
+                .borrow_mut()
+                .remove(&key.to_shared_interaction_key());
             self.pending_reason_drafts.borrow_mut().insert(key, text);
         }
     }
@@ -600,11 +613,111 @@ impl WorkspaceController {
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
-    /// Consumes a Watch / cross-domain 4-tuple approval target (`P1-06`):
+    /// Saves a submitted rejection reason backup until confirmed resolution or failure recovery (`N05`).
+    pub fn backup_submitted_pending_reason(
+        &self,
+        key: &PendingTarget,
+        attempt_token: Option<u64>,
+        trimmed_note: String,
+    ) {
+        if trimmed_note.trim().is_empty() {
+            return;
+        }
+        self.submitted_pending_reason_backups.borrow_mut().insert(
+            key.to_shared_interaction_key(),
+            (key.clone(), attempt_token, trimmed_note),
+        );
+    }
+
+    /// Restores backed-up rejection notes for any interaction whose shared submission state has
+    /// transitioned to `SharedSubmissionState::Failed(_)` while the current draft is empty (`N05`).
+    /// Never overwrites newer non-empty user edits.
+    pub fn restore_failed_pending_reason_backups(&self, ui: &UiStore) -> usize {
+        self.restore_failed_pending_reason_backups_inner(ui, true)
+    }
+
+    /// Non-signaling variant used inside render/pre-submit paths so restoring a failed note never
+    /// writes reactive signals during a view render pass (`N05`).
+    pub fn restore_failed_pending_reason_backups_silent(&self, ui: &UiStore) -> usize {
+        self.restore_failed_pending_reason_backups_inner(ui, false)
+    }
+
+    fn restore_failed_pending_reason_backups_inner(&self, ui: &UiStore, bump: bool) -> usize {
+        let failed_keys: Vec<SharedInteractionKey> = {
+            let backups = self.submitted_pending_reason_backups.borrow();
+            if backups.is_empty() {
+                return 0;
+            }
+            backups
+                .keys()
+                .filter(|k| {
+                    matches!(
+                        ui.interaction_submission_state(k),
+                        Some(SharedSubmissionState::Failed(_))
+                    )
+                })
+                .cloned()
+                .collect()
+        };
+        if failed_keys.is_empty() {
+            return 0;
+        }
+        let mut restored = 0usize;
+        for shared_key in failed_keys {
+            let Some((target, _token, note)) = self
+                .submitted_pending_reason_backups
+                .borrow_mut()
+                .remove(&shared_key)
+            else {
+                continue;
+            };
+            let mut drafts = self.pending_reason_drafts.borrow_mut();
+            let user_has_newer_edit = drafts
+                .get(&target)
+                .is_some_and(|existing| !existing.trim().is_empty());
+            if !user_has_newer_edit && !note.trim().is_empty() {
+                drafts.insert(target, note);
+                restored += 1;
+            }
+        }
+        if bump && restored > 0 {
+            self.bump_local();
+        }
+        restored
+    }
+
+    /// Permanently clears both rejection reason drafts and submitted backups once Core confirms
+    /// `InteractionResolved` or `RemoteInteractionResolved` (`N05`).
+    pub fn clear_pending_reason_and_backup_for(
+        &self,
+        remote: bool,
+        host: &str,
+        thread: &str,
+        interaction: &str,
+    ) {
+        self.pending_reason_drafts.borrow_mut().retain(|k, _| {
+            !(k.remote == remote
+                && k.thread == thread
+                && k.interaction == interaction
+                && (!remote || k.host == host))
+        });
+        self.submitted_pending_reason_backups
+            .borrow_mut()
+            .retain(|k, _| {
+                !(k.host_id.is_some() == remote
+                    && k.thread_id == thread
+                    && k.interaction_id == interaction
+                    && (!remote || k.host_id.as_deref() == Some(host)))
+            });
+    }
+
+    /// Consumes a Watch / cross-domain 4-tuple approval target (`P1-06`, `N04`):
     /// - If found in live pending requests, forces `pending_compare.primary` to that exact target
     ///   (never shadowed by a previously selected primary!) and opens `Review(Pending)`.
-    /// - If already resolved or missing, clears any stale `pending_compare.primary`, shows an
-    ///   explicit warning Toast, and opens `Review(Pending)`.
+    /// - If already resolved or missing, clears any stale `pending_compare.primary` (never
+    ///   auto-falling back to another item `X` while preserving `X`'s rejection draft!), removes
+    ///   any matching expired `pinned_compare`, shows an explicit warning Toast, and opens
+    ///   `Review(Pending)`.
     pub fn inspect_approval_by_quad(
         &self,
         cx: &FeatureCtx,
@@ -625,7 +738,22 @@ impl WorkspaceController {
             }
             true
         } else {
-            self.clear_selected_pending();
+            {
+                let mut cmp = self.pending_compare.borrow_mut();
+                cmp.primary = None;
+                let pin_matches_expired = cmp.pinned_compare.as_ref().is_some_and(|p| {
+                    p.key.thread == payload.thread_id
+                        && p.key.interaction == payload.interaction_id
+                        && payload.host_id.as_deref().is_none_or(|h| {
+                            (p.key.remote && p.key.host == h) || (!p.key.remote && h == "local")
+                        })
+                });
+                if pin_matches_expired {
+                    cmp.pinned_compare = None;
+                }
+            }
+            *self.pending_expanded_reason.borrow_mut() = None;
+            self.bump_local();
             show_workspace_toast(&cx.store, ToastTone::Warning, "该审批已处理或已失效");
             if need_open_route {
                 cx.dispatch(UiIntent::OpenRightRoute(target_route));
@@ -674,8 +802,24 @@ impl WorkspaceController {
             tid
         };
         cx.dispatch(UiIntent::DispatchCore(Box::new(
-            UiCommand::MarkChangesRead { thread_id: tid },
+            UiCommand::MarkChangesRead {
+                thread_id: tid.clone(),
+            },
         )));
+        // N10: if `bridge/dispatch.rs` immediately rolled `has_unread_changes` back to `true` on
+        // synchronous disconnect, drop the local dedup marker so reconnecting and re-entering the
+        // same Diff view submits `MarkChangesRead` without waiting for a new `TurnChangesUpdated`.
+        let still_unread = cx
+            .store
+            .model
+            .borrow()
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .is_some_and(|t| t.has_unread_changes);
+        if still_unread {
+            self.marked_changes_read_threads.borrow_mut().remove(&tid);
+        }
         true
     }
 
@@ -846,9 +990,10 @@ impl WorkspaceController {
             return;
         };
         let (tid, dir) = scope.clone();
-        let (started_draft_version, check_inputs) = {
+        let (started_draft_version, authoritative_root, check_inputs) = {
             let model = cx.store.model.borrow();
             let draft = model.draft_payload_for(Some(&tid));
+            let auth_root = resolve_authoritative_worktree_root_from_model(&model, &tid);
             let inputs: Vec<DiffAnnotationCheckInput> = draft
                 .annotations
                 .iter()
@@ -860,7 +1005,7 @@ impl WorkspaceController {
                     Some(DiffAnnotationCheckInput::from_annotation(ann, anchor))
                 })
                 .collect();
-            (draft.version, inputs)
+            (draft.version, auth_root, inputs)
         };
         *self.git_refreshing_scope.borrow_mut() = Some(scope.clone());
 
@@ -878,7 +1023,11 @@ impl WorkspaceController {
                         check_inputs
                             .into_iter()
                             .map(|input| {
-                                let check = verifier.verify_anchor(&input.anchor);
+                                let check = verify_anchor_for_git_refresh_blocking(
+                                    verifier.as_ref(),
+                                    &input.anchor,
+                                    authoritative_root.as_deref(),
+                                );
                                 (input, check)
                             })
                             .collect();
@@ -933,7 +1082,19 @@ impl WorkspaceController {
             *self.git_snapshot_scope.borrow_mut() = Some(scope);
             *self.git_snapshot.borrow_mut() = Some(snap_res);
             self.preflight.bump_git_epoch();
-            let _ = self.recheck_active_diff_annotations(cx);
+            let verifier = self.preflight.verifier();
+            let checks: Vec<(DiffAnnotationCheckInput, DiffAnchorCheckResult)> = check_inputs
+                .into_iter()
+                .map(|input| {
+                    let check = verify_anchor_for_git_refresh_blocking(
+                        verifier.as_ref(),
+                        &input.anchor,
+                        authoritative_root.as_deref(),
+                    );
+                    (input, check)
+                })
+                .collect();
+            let _ = self.apply_diff_annotation_checks(cx, &tid, started_draft_version, checks);
             self.bump_local();
         }
     }
@@ -1009,13 +1170,16 @@ impl WorkspaceController {
 
     /// Re-verifies active local thread Diff annotations with a supplied verifier, latching
     /// `anchor.mark_stale` via `UiIntent::MutateDraft` and populating per-`(thread_id, ann_id)`
-    /// rebind candidates (`P1-3`, `P1-09`, `P2-4`).
+    /// rebind candidates (`P1-3`, `P1-09`, `P2-4`, `N07`).
+    ///
+    /// Strictly enforces authoritative root containment before invoking `verifier` so anchors
+    /// pointing at a pre-migration directory NEVER run Git commands against the old repo (`N07`).
     pub fn recheck_diff_annotations_with(
         &self,
         cx: &FeatureCtx,
         verifier: &dyn DiffAnchorVerifier,
     ) -> usize {
-        let (tid, started_draft_version, inputs) = {
+        let (tid, started_draft_version, authoritative_root, inputs) = {
             let model = cx.store.model.borrow();
             if model.is_remote_composer_target() || is_archived_view_active(&model) {
                 return 0;
@@ -1023,6 +1187,7 @@ impl WorkspaceController {
             let Some(tid) = model.active_thread_id.clone() else {
                 return 0;
             };
+            let auth_root = resolve_authoritative_worktree_root_from_model(&model, &tid);
             let draft = model.draft_payload_for(Some(&tid));
             let inputs: Vec<DiffAnnotationCheckInput> = draft
                 .annotations
@@ -1035,12 +1200,16 @@ impl WorkspaceController {
                     Some(DiffAnnotationCheckInput::from_annotation(ann, anchor))
                 })
                 .collect();
-            (tid, draft.version, inputs)
+            (tid, draft.version, auth_root, inputs)
         };
         let checks: Vec<_> = inputs
             .into_iter()
             .map(|input| {
-                let check = verifier.verify_anchor(&input.anchor);
+                let check = verify_anchor_for_git_refresh_lexical(
+                    verifier,
+                    &input.anchor,
+                    authoritative_root.as_deref(),
+                );
                 (input, check)
             })
             .collect();
@@ -1188,10 +1357,7 @@ impl WorkspaceController {
         }
         {
             let mut loading = self.library_history_loading.borrow_mut();
-            if loading
-                .as_ref()
-                .is_some_and(|st| st.target == target || st.target.thread_id == page.thread_id)
-            {
+            if loading.as_ref().is_some_and(|st| st.target == target) {
                 *loading = None;
             }
         }
@@ -1208,6 +1374,44 @@ impl WorkspaceController {
         }
         drop(map);
         self.bump_local();
+    }
+
+    /// Consumes a routed `PageConsumer::LibraryInspector` page strictly when the matching
+    /// `library_history_loading` state is still active, matches `page.thread_id` (and optional
+    /// `landed_generation`), AND its dispatched `LibraryTargetKey` still equals the thread's
+    /// current authoritative workspace root (`N08`). Late pages arriving after a target switch or
+    /// local worktree/root migration are strictly dropped and NEVER cached under the new root!
+    pub(crate) fn consume_pending_library_inspector_page(
+        &self,
+        ui: &UiStore,
+        landed_generation: Option<u64>,
+    ) -> bool {
+        let Some(page) = ui.transient.borrow_mut().library_inspector_page.take() else {
+            return false;
+        };
+        let Some(st) = self.library_history_loading.borrow().clone() else {
+            // Loading was cleared on target switch / root migration / cancellation -> drop late page.
+            return false;
+        };
+        if st.target.is_remote || st.target.thread_id != page.thread_id {
+            return false;
+        }
+        if let Some(gen_id) = landed_generation
+            && st.generation > 0
+            && st.generation != gen_id
+        {
+            return false;
+        }
+        let authoritative_target =
+            local_library_target_key_for_thread(&ui.model.borrow(), &page.thread_id);
+        if st.target != authoritative_target {
+            // Same local thread migrated to a different workspace/worktree root while page was
+            // in flight -> clear obsolete loading and drop late page strictly!
+            self.clear_library_history_loading();
+            return false;
+        }
+        self.ingest_inspector_page_for(st.target, page);
+        true
     }
 
     pub fn inspector_pages_for(&self, target: &LibraryTargetKey) -> Vec<TranscriptPage> {
@@ -1892,8 +2096,52 @@ pub fn execute_workspace_command(
             ctl.refresh_git(cx, None);
             true
         }
+        "clear_selected_pending" => {
+            ctl.clear_selected_pending();
+            true
+        }
         _ => false,
     }
+}
+
+/// Verifies a Diff anchor during synchronous Git recheck strictly enforcing lexical authoritative
+/// root containment before calling `verifier` (`N07`: never reads an old pre-migration repo).
+pub(crate) fn verify_anchor_for_git_refresh_lexical(
+    verifier: &dyn DiffAnchorVerifier,
+    anchor: &DiffAnchor,
+    authoritative_root: Option<&str>,
+) -> DiffAnchorCheckResult {
+    let Some(auth_root) = authoritative_root else {
+        return DiffAnchorCheckResult::Blocked {
+            reason: "当前会话未绑定有效的工作区根，已跳过旧目录 Git 读取".to_owned(),
+        };
+    };
+    if !anchor_root_matches_authoritative_root(&anchor.root, Some(auth_root)) {
+        return DiffAnchorCheckResult::Stale { current: None };
+    }
+    verifier.verify_anchor(anchor)
+}
+
+/// Verifies a Diff anchor during background/disk Git refresh enforcing BOTH lexical authoritative
+/// root containment AND fail-closed disk `canonicalize` root validation (`N07`). Never invokes
+/// `verifier` on an unverified or migrated old root directory!
+pub(crate) fn verify_anchor_for_git_refresh_blocking(
+    verifier: &dyn DiffAnchorVerifier,
+    anchor: &DiffAnchor,
+    authoritative_root: Option<&str>,
+) -> DiffAnchorCheckResult {
+    let Some(auth_root) = authoritative_root else {
+        return DiffAnchorCheckResult::Blocked {
+            reason: "当前会话未绑定有效的工作区根，已跳过旧目录 Git 读取".to_owned(),
+        };
+    };
+    if !anchor_root_matches_authoritative_root(&anchor.root, Some(auth_root)) {
+        return DiffAnchorCheckResult::Stale { current: None };
+    }
+    if !verify_anchor_root_disk_canonical_blocking(&anchor.root, auth_root) {
+        return DiffAnchorCheckResult::Stale { current: None };
+    }
+    verifier.verify_anchor(anchor)
 }
 
 /// One-time root installation hook for WO-211 (`install_all` in `features/mod.rs`).
@@ -1926,6 +2174,86 @@ pub fn install(cx: &FeatureCtx) {
             Some(&cx.store),
         ));
         cx.register_preflight_reviewer(PREFLIGHT_SLOT_DIFF_ANNOTATIONS, reviewer);
+    }
+
+    // 2a. B02 & N08: subscribe to `UiStore::page_outcomes` so undelivered/exhausted/disconnected
+    //     `LibraryInspector` pages reliably clear loading and landed pages validate root + gen.
+    {
+        let ctl_page = Rc::clone(&ctl);
+        cx.store.page_outcomes.subscribe(move |ui, notice| {
+            if notice.consumer != PageConsumer::LibraryInspector {
+                return;
+            }
+            match &notice.outcome {
+                PageOutcomeKind::Failed { .. } => {
+                    let should_clear = {
+                        let loading = ctl_page.library_history_loading.borrow();
+                        if let Some(st) = loading.as_ref() {
+                            let matches_this = !st.target.is_remote
+                                && st.target.thread_id == notice.thread_id
+                                && (st.generation == notice.generation
+                                    || st.before_seq == notice.cursor_seq);
+                            let coord_has_inspector =
+                                {
+                                    let coord = ui.page_coordinator.borrow();
+                                    coord.older_in_flight.as_ref().is_some_and(|r| {
+                                        r.consumer == PageConsumer::LibraryInspector
+                                    }) || coord.older_pending_dispatch.as_ref().is_some_and(|r| {
+                                        r.consumer == PageConsumer::LibraryInspector
+                                    }) || coord.queued_older_inspector.is_some()
+                                        || !coord.extra_queued_older_inspector.is_empty()
+                                        || coord.newer_in_flight.as_ref().is_some_and(|r| {
+                                            r.consumer == PageConsumer::LibraryInspector
+                                        })
+                                        || coord.newer_pending_dispatch.as_ref().is_some_and(|r| {
+                                            r.consumer == PageConsumer::LibraryInspector
+                                        })
+                                        || coord.queued_newer_inspector.is_some()
+                                        || !coord.extra_queued_newer_inspector.is_empty()
+                                };
+                            matches_this || !coord_has_inspector
+                        } else {
+                            false
+                        }
+                    };
+                    if should_clear {
+                        ctl_page.clear_library_history_loading();
+                    }
+                }
+                PageOutcomeKind::Landed { .. } => {
+                    let _ = ctl_page
+                        .consume_pending_library_inspector_page(ui, Some(notice.generation));
+                }
+            }
+        });
+    }
+
+    // 2b. N01: subscribe to `UiStore::preflight_cancelled` so cancelled/evicted preflight requests
+    //     immediately reclaim in-flight tracking, per-queue-item watermarks, and stale cache entries.
+    {
+        let ctl_cancel = Rc::clone(&ctl);
+        cx.store
+            .preflight_cancelled
+            .subscribe(move |ui, request_id| {
+                if ctl_cancel.preflight.on_preflight_cancelled(ui, request_id) {
+                    ctl_cancel.bump_local();
+                }
+            });
+    }
+
+    // 2c. N05: reactively restore backed-up rejection reason drafts whenever an async approval
+    //     attempt fails (backpressure exhaustion, disconnect, withdrawal, or `CoreEvent::Error`)
+    //     and signals commit, without clobbering newer user edits.
+    {
+        let ctl_restore = Rc::clone(&ctl);
+        let ui_restore = Rc::clone(&cx.store);
+        cx.store.app_owner.run(move || {
+            effect(move || {
+                let _ = ui_restore.signals.transient_rev.get();
+                let _ = ui_restore.signals.workspace_rev.get();
+                let _ = ctl_restore.restore_failed_pending_reason_backups(&ui_restore);
+            });
+        });
     }
 
     // 3. Register workspace intent handler (`"workspace-211"`).
@@ -2099,6 +2427,12 @@ pub fn install(cx: &FeatureCtx) {
                 interaction_id,
                 ..
             } => {
+                ctl_obs.clear_pending_reason_and_backup_for(
+                    false,
+                    "",
+                    &updated_thread.id,
+                    interaction_id,
+                );
                 let mut cmp = ctl_obs.pending_compare.borrow_mut();
                 let cleared_primary = cmp.primary.as_ref().is_some_and(|r| {
                     !r.key.remote
@@ -2119,6 +2453,12 @@ pub fn install(cx: &FeatureCtx) {
                 interaction_id,
                 ..
             } => {
+                ctl_obs.clear_pending_reason_and_backup_for(
+                    true,
+                    host_id,
+                    thread_id,
+                    interaction_id,
+                );
                 let mut cmp = ctl_obs.pending_compare.borrow_mut();
                 let cleared_primary = cmp.primary.as_ref().is_some_and(|r| {
                     r.key.remote
@@ -2164,6 +2504,9 @@ pub fn install(cx: &FeatureCtx) {
                 }
             }
             CoreEvent::Error { operation, message } => {
+                // N05: restore backed-up rejection note if this error transitioned a pending
+                // approval into `SharedSubmissionState::Failed(_)`.
+                let _ = ctl_obs.restore_failed_pending_reason_backups(ui);
                 // P1-4 & P2-3: parse exact `(host, target)` from `operation` independently of
                 // `remote_files.scope` so errors never misattribute across hosts or get dropped
                 // when `WorkspaceTree` has never been opened.
@@ -2217,6 +2560,7 @@ pub fn install(cx: &FeatureCtx) {
                                 .as_ref()
                                 .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
                             || coord.queued_older_inspector.is_some()
+                            || !coord.extra_queued_older_inspector.is_empty()
                             || coord
                                 .newer_in_flight
                                 .as_ref()
@@ -2226,6 +2570,7 @@ pub fn install(cx: &FeatureCtx) {
                                 .as_ref()
                                 .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
                             || coord.queued_newer_inspector.is_some()
+                            || !coord.extra_queued_newer_inspector.is_empty()
                     };
                     if !inspector_still_pending {
                         ctl_obs.clear_library_history_loading();
@@ -2233,24 +2578,12 @@ pub fn install(cx: &FeatureCtx) {
                 }
             }
             CoreEvent::OlderTranscriptPageLoaded(_) | CoreEvent::NewerTranscriptPageLoaded(_) => {
-                // P2-03 & P1-10: Consume ONLY pages explicitly routed to
-                // `PageConsumer::LibraryInspector` by `205`'s reducer (which stores them in
-                // `ui.transient.library_inspector_page`). Main-stream `PageConsumer::Transcript`
-                // events have `library_inspector_page == None` and MUST NEVER clear Library's
-                // loading state!
-                let inspector_page = ui.transient.borrow_mut().library_inspector_page.take();
-                if let Some(page) = inspector_page {
-                    let target = ctl_obs
-                        .library_history_loading
-                        .borrow()
-                        .as_ref()
-                        .filter(|st| !st.target.is_remote && st.target.thread_id == page.thread_id)
-                        .map(|st| st.target.clone())
-                        .unwrap_or_else(|| {
-                            local_library_target_key_for_thread(&ui.model.borrow(), &page.thread_id)
-                        });
-                    ctl_obs.ingest_inspector_page_for(target, page);
-                }
+                // P2-03, P1-10, N08: Consume ONLY pages explicitly routed to
+                // `PageConsumer::LibraryInspector` by `205`'s reducer, and strictly validate the
+                // active `library_history_loading` target against the thread's current
+                // authoritative workspace root (late pages after target switch or root migration
+                // are strictly dropped and never indexed under the new root!).
+                let _ = ctl_obs.consume_pending_library_inspector_page(ui, None);
             }
             CoreEvent::TurnChangesUpdated { thread_id, .. } => {
                 // P1-2 & P1-5: bump preflight git epoch and refresh WorktreeGit snapshot if active.
