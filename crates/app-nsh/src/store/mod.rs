@@ -374,6 +374,11 @@ pub struct PageCoordinatorState {
     /// contaminating `WorkbenchStore`'s contiguous cursor bounds until pagination reaches their
     /// adjacent boundary (`I01`).
     pub isolated_remote_history_seqs: HashMap<(String, String), BTreeSet<i64>>,
+    /// Bounded per-active-remote-slot `(host_id, thread_id, direction, cursor_seq, generation)`
+    /// set of transcript item sequences newly landed into `ui.model` by a non-paginated
+    /// `RemoteThreadResynced` snapshot (`Reconnected` / `Lagged`) while that slot was in flight
+    /// (`M01`: prevents the slot's genuine page reply from being misclassified as `duplicate_noop`).
+    remote_slot_prefilled_seqs: HashMap<(String, String, PageDirection, i64, u64), BTreeSet<i64>>,
     /// Set to `true` when `bridge::reducer::reduce` isolated/suppressed the current frame's page
     /// reply or pagination error without emitting a terminal `PageOutcomeNotice` (`E03`).
     pub last_page_event_isolated: bool,
@@ -813,6 +818,166 @@ impl PageCoordinatorState {
                 }
             }
         }
+        if self.remote_slot_prefilled_seqs.len() > MAX_REMOTE_AUX_TARGET_KEYS {
+            let mut inactive: Vec<(String, String, PageDirection, i64, u64)> = self
+                .remote_slot_prefilled_seqs
+                .keys()
+                .filter(|(h, t, dir, cursor, generation)| {
+                    !self.remote_in_flight_pages.iter().any(|(r, _)| {
+                        r.host_id.as_deref() == Some(h.as_str())
+                            && r.thread_id == *t
+                            && r.direction == *dir
+                            && r.cursor_seq == *cursor
+                            && r.generation == *generation
+                    }) && !self.remote_pending_dispatch_pages.iter().any(|(r, _)| {
+                        r.host_id.as_deref() == Some(h.as_str())
+                            && r.thread_id == *t
+                            && r.direction == *dir
+                            && r.cursor_seq == *cursor
+                            && r.generation == *generation
+                    })
+                })
+                .cloned()
+                .collect();
+            inactive.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.4.cmp(&b.4))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            let excess = self
+                .remote_slot_prefilled_seqs
+                .len()
+                .saturating_sub(MAX_REMOTE_AUX_TARGET_KEYS);
+            for key in inactive.into_iter().take(excess) {
+                self.remote_slot_prefilled_seqs.remove(&key);
+            }
+            if self.remote_slot_prefilled_seqs.len() > MAX_REMOTE_AUX_TARGET_KEYS {
+                let mut all_keys: Vec<(String, String, PageDirection, i64, u64)> =
+                    self.remote_slot_prefilled_seqs.keys().cloned().collect();
+                all_keys.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.4.cmp(&b.4))
+                        .then_with(|| a.3.cmp(&b.3))
+                });
+                let rem_excess = self
+                    .remote_slot_prefilled_seqs
+                    .len()
+                    .saturating_sub(MAX_REMOTE_AUX_TARGET_KEYS);
+                for key in all_keys.into_iter().take(rem_excess) {
+                    self.remote_slot_prefilled_seqs.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn remote_slot_prefill_key(
+        host_id: &str,
+        thread_id: &str,
+        req: &ActivePageRequest,
+    ) -> (String, String, PageDirection, i64, u64) {
+        (
+            host_id.to_owned(),
+            thread_id.to_owned(),
+            req.direction,
+            req.cursor_seq,
+            req.generation,
+        )
+    }
+
+    /// Records transcript item sequences newly landed into `ui.model` by a non-paginated
+    /// `RemoteThreadResynced` snapshot (`Reconnected` / `Lagged`) on the target direction side of
+    /// any active remote page slot for `(host_id, thread_id)` (`M01`, bounded to 4096 seqs/slot
+    /// and 32 slots total).
+    pub fn record_remote_slot_prefilled_seqs(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        newly_landed_seqs: &BTreeSet<i64>,
+    ) {
+        if newly_landed_seqs.is_empty() {
+            return;
+        }
+        const MAX_PREFILLED_SEQS_PER_SLOT: usize = 4096;
+        let mut active_reqs: Vec<ActivePageRequest> = Vec::new();
+        if let Some((req, _)) = self.peek_remote_in_flight(host_id, thread_id) {
+            active_reqs.push(req.clone());
+        }
+        if let Some((req, _)) = self.peek_remote_disambiguating_pending(host_id, thread_id)
+            && !active_reqs.iter().any(|existing| {
+                existing.direction == req.direction
+                    && existing.cursor_seq == req.cursor_seq
+                    && existing.generation == req.generation
+            })
+        {
+            active_reqs.push(req.clone());
+        }
+        if active_reqs.is_empty() {
+            return;
+        }
+        let mut recorded_any = false;
+        for req in active_reqs {
+            let mut directional = Vec::new();
+            for &seq in newly_landed_seqs {
+                let on_target_side = match req.direction {
+                    PageDirection::Older => seq < req.cursor_seq,
+                    PageDirection::Newer => seq > req.cursor_seq,
+                };
+                if on_target_side {
+                    directional.push(seq);
+                }
+            }
+            if directional.is_empty() {
+                continue;
+            }
+            let key = Self::remote_slot_prefill_key(host_id, thread_id, &req);
+            let set = self.remote_slot_prefilled_seqs.entry(key).or_default();
+            for seq in directional {
+                set.insert(seq);
+            }
+            while set.len() > MAX_PREFILLED_SEQS_PER_SLOT {
+                match req.direction {
+                    PageDirection::Older => {
+                        let _ = set.pop_first();
+                    }
+                    PageDirection::Newer => {
+                        let _ = set.pop_last();
+                    }
+                }
+            }
+            recorded_any = true;
+        }
+        if recorded_any {
+            self.prune_remote_aux_maps();
+        }
+    }
+
+    /// Returns a snapshot of non-paginated prefilled sequences recorded while `req` was active (`M01`).
+    pub fn remote_slot_prefilled_seqs_for(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        req: &ActivePageRequest,
+    ) -> BTreeSet<i64> {
+        let key = Self::remote_slot_prefill_key(host_id, thread_id, req);
+        self.remote_slot_prefilled_seqs
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Removes recorded prefilled sequences for one settled/drained remote page slot (`M01`).
+    pub fn clear_remote_slot_prefilled_seqs_for_req(&mut self, req: &ActivePageRequest) {
+        if let Some(ref h) = req.host_id {
+            let key = Self::remote_slot_prefill_key(h, &req.thread_id, req);
+            self.remote_slot_prefilled_seqs.remove(&key);
+        }
+    }
+
+    /// Clears all recorded remote slot prefilled sequences (e.g. on `Lagged` reset, `M01`).
+    pub fn clear_all_remote_slot_prefilled_seqs(&mut self) {
+        self.remote_slot_prefilled_seqs.clear();
     }
 
     /// Records out-of-window remote history item sequences from an isolated non-adjacent page
@@ -937,6 +1102,7 @@ impl PageCoordinatorState {
             );
             self.remote_disambiguation_keys.remove(&key);
             self.remote_disambiguating_pending_gens.remove(&key);
+            self.clear_remote_slot_prefilled_seqs_for_req(req);
         }
     }
 
@@ -1145,6 +1311,10 @@ impl PageCoordinatorState {
             .retain(|(h, t), _| keep.is_some_and(|(kh, kt)| h.as_str() == kh && t.as_str() == kt));
         self.isolated_remote_history_seqs
             .retain(|(h, t), _| keep.is_some_and(|(kh, kt)| h.as_str() == kh && t.as_str() == kt));
+        self.remote_slot_prefilled_seqs
+            .retain(|(h, t, _, _, _), _| {
+                keep.is_some_and(|(kh, kt)| h.as_str() == kh && t.as_str() == kt)
+            });
 
         drained
     }
@@ -1216,6 +1386,8 @@ impl PageCoordinatorState {
             .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
         self.isolated_remote_history_seqs
             .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+        self.remote_slot_prefilled_seqs
+            .retain(|(h, _, _, _, _), _| !hosts.iter().any(|target| target == h));
 
         drained
     }
@@ -1277,6 +1449,8 @@ impl PageCoordinatorState {
         self.remote_queued_pages = kept_queued;
         self.clear_remote_duplicate_twins(host_id, thread_id);
         self.clear_isolated_remote_history_seqs(host_id, thread_id);
+        self.remote_slot_prefilled_seqs
+            .retain(|(h, t, _, _, _), _| !(h == host_id && t == thread_id));
 
         drained
     }
@@ -1344,6 +1518,7 @@ impl PageCoordinatorState {
         self.remote_disambiguating_pending_gens.clear();
         self.remote_duplicate_twin_counts.clear();
         self.isolated_remote_history_seqs.clear();
+        self.remote_slot_prefilled_seqs.clear();
         self.last_page_event_isolated = false;
         self.request_workspace_scopes.clear();
         self.invalidated_generations.clear();
@@ -1704,7 +1879,9 @@ impl PageCoordinatorState {
                 && req.thread_id == thread_id
                 && req.direction == direction
         })?;
-        self.remote_in_flight_pages.remove(pos)
+        let (req, sw) = self.remote_in_flight_pages.remove(pos)?;
+        self.clear_remote_slot_prefilled_seqs_for_req(&req);
+        Some((req, sw))
     }
 
     /// Pops the oldest matching in-flight remote page request for `(host_id, thread_id)` regardless
@@ -1717,7 +1894,9 @@ impl PageCoordinatorState {
         let pos = self.remote_in_flight_pages.iter().position(|(req, _)| {
             req.host_id.as_deref() == Some(host_id) && req.thread_id == thread_id
         })?;
-        self.remote_in_flight_pages.remove(pos)
+        let (req, sw) = self.remote_in_flight_pages.remove(pos)?;
+        self.clear_remote_slot_prefilled_seqs_for_req(&req);
+        Some((req, sw))
     }
 
     /// Enqueues `req` into the head slot or FIFO overflow queue without overwriting other threads'
@@ -2749,6 +2928,21 @@ pub struct TransientPayloads {
     /// Matched `(ticket, covered_thread_ids)` handed from `PumpDriver::recovery` to `reduce()`
     /// for the current `PinnedThreadsHydrated` frame (`E04`).
     pub current_frame_matched_hydrate_permit: Option<(u64, BTreeSet<String>)>,
+    /// True when `PumpDriver` already classified the current `PinnedThreadsHydrated` frame via
+    /// `RecoveryCoordinator`, preventing `reducer` from falling back to `UiStore`'s bare
+    /// `consume_matching_solicited_hydrate_permit` (`M02`).
+    pub current_frame_hydrate_classified_by_pump: bool,
+    /// Queried local thread IDs confirmed absent/archived by the current solicited
+    /// `PinnedThreadsHydrated` frame (empty reply or `threads.len() >= 2` partial reply, `M04`).
+    pub current_frame_hydrate_confirmed_absent_ids: Vec<String>,
+    /// Bounded follow-up query `(ticket, unseen_ids)` emitted when a multi-root solicited
+    /// `HydratePinnedThreads` receives an ambiguous single-item reply (`threads.len() == 1`, `M04`).
+    pub current_frame_hydrate_followup_ids: Option<(u64, Vec<String>)>,
+    /// Pump-classified ownership for the current `Error("HydratePinnedThreads")` frame (`N11`):
+    /// - `Some(Some(ticket))`: FIFO front was `Solicited(ticket)` — reclaim strictly `ticket`.
+    /// - `Some(None)`: FIFO front was `Recovery` (or empty) — NEVER touch `UiStore` solicited tickets.
+    /// - `None`: direct `reduce()` unit test without `PumpDriver` — retain legacy front-reclaim fallback.
+    pub current_frame_hydrate_error_classified_by_pump: Option<Option<u64>>,
     /// True when the current `AwaitingPinnedHydration` frame only partially covered the expected
     /// recovery hydration set so `reducer` preserves `pending_initial_hydration` and borrows
     /// (without consuming) `pending_lag_hydrate_reconcile_ticket` (`G03`).
@@ -2768,10 +2962,12 @@ pub struct TransientPayloads {
     pub protected_remote_writes: HashMap<SharedInteractionKey, ProtectedRemoteWriteOrigin>,
     /// Explicit reconcile tickets initiated by user-triggered manual card refresh (`G04`).
     pub manual_reconcile_tickets: HashSet<u64>,
-    /// Per-`(host_id, thread_id)` FIFO queue of exact `interaction_id`s whose remote write was
-    /// removed via snapshot reconciliation (`to_clear` or `to_fail`) before its local RPC task
-    /// emitted a terminal event (`K03`, `K04`, bounded to 16 deduplicated IDs per target).
-    pub unobserved_remote_rpc_ids: HashMap<(String, String), VecDeque<String>>,
+    /// Per-`(host_id, thread_id)` FIFO queue of `(interaction_id, attempt_token)` pairs whose
+    /// Core-accepted remote write was removed via snapshot reconciliation (`to_clear` or `to_fail`)
+    /// before its local RPC task emitted a terminal event (`K03`, `K04`, `M05`, `M06`, bounded to
+    /// 16 attempts per target; deduplicated strictly on identical `(id, non-zero token)` so same-ID
+    /// retries keep independent network-responsibility entries).
+    pub unobserved_remote_rpc_attempts: HashMap<(String, String), VecDeque<(String, u64)>>,
     /// Preserves active-view ownership across Core's `RemoteThreadClosed -> RemoteThreadOpened`
     /// reopen sequence when `latest_selection` is `None` and an accepted open is in flight (`J12`).
     pub reopening_active_remote_without_selection: Option<(String, String)>,
@@ -2885,26 +3081,34 @@ pub struct TransientPayloads {
 }
 
 impl TransientPayloads {
-    /// Records one exact `interaction_id` whose remote write was removed via snapshot
-    /// reconciliation before its local RPC terminal event was observed (`K03`, `K04`).
-    pub(crate) fn record_unobserved_remote_rpc_id(
+    /// Records one `(interaction_id, attempt_token)` whose Core-accepted remote write was removed
+    /// via snapshot reconciliation before its local RPC terminal event was observed (`K03`, `K04`,
+    /// `M05`, `M06`). Deduplicates strictly when `attempt_token != 0` and the exact
+    /// `(interaction_id, attempt_token)` is already queued; distinct retries of the same
+    /// `interaction_id` always enqueue independent entries.
+    pub(crate) fn record_unobserved_remote_rpc_attempt(
         &mut self,
         host_id: String,
         thread_id: String,
         interaction_id: String,
+        attempt_token: u64,
     ) {
-        const MAX_UNOBSERVED_REMOTE_RPC_IDS: usize = 16;
+        const MAX_UNOBSERVED_REMOTE_RPC_ATTEMPTS: usize = 16;
         let queue = self
-            .unobserved_remote_rpc_ids
+            .unobserved_remote_rpc_attempts
             .entry((host_id, thread_id))
             .or_default();
-        if queue.iter().any(|existing| existing == &interaction_id) {
+        if attempt_token != 0
+            && queue.iter().any(|(existing_id, existing_tok)| {
+                existing_id == &interaction_id && *existing_tok == attempt_token
+            })
+        {
             return;
         }
-        while queue.len() >= MAX_UNOBSERVED_REMOTE_RPC_IDS {
+        while queue.len() >= MAX_UNOBSERVED_REMOTE_RPC_ATTEMPTS {
             let _ = queue.pop_front();
         }
-        queue.push_back(interaction_id);
+        queue.push_back((interaction_id, attempt_token));
     }
 
     /// Enforces exact per-`(host_id, thread_id)` remote write counter conservation (`E06`):
@@ -3019,17 +3223,35 @@ impl TransientPayloads {
             .collect();
         let mut unlocked = 0usize;
         for rem_key in to_fail {
-            self.shared_interaction_attempt_tokens.remove(&rem_key);
-            self.accepted_interaction_attempts.remove(&rem_key);
+            let remote_target = rem_key
+                .host_id
+                .clone()
+                .map(|h| (h, rem_key.thread_id.clone()));
+            let protected_origin = self.protected_remote_writes.remove(&rem_key);
+            let was_accepted_remote = self
+                .accepted_interaction_attempts
+                .remove(&rem_key)
+                .is_some()
+                && rem_key.host_id.is_some();
+            let attempt_token = self
+                .shared_interaction_attempt_tokens
+                .remove(&rem_key)
+                .unwrap_or(0);
             self.uncertain_accepted_interactions.remove(&rem_key);
-            self.protected_remote_writes.remove(&rem_key);
             self.shared_interaction_kinds.remove(&rem_key);
             if matches!(
                 self.shared_interaction_submissions.get(&rem_key),
                 Some(SharedSubmissionState::InFlight)
             ) {
+                let key_id = rem_key.interaction_id.clone();
                 self.shared_interaction_submissions
                     .insert(rem_key, SharedSubmissionState::Failed(reason.to_owned()));
+                if was_accepted_remote
+                    && protected_origin.is_some()
+                    && let Some((h, t)) = remote_target
+                {
+                    self.record_unobserved_remote_rpc_attempt(h, t, key_id, attempt_token);
+                }
                 unlocked += 1;
             }
         }
@@ -4027,6 +4249,17 @@ impl UiStore {
         }
     }
 
+    /// Completely removes a finished or errored solicited hydration permit `ticket` from BOTH
+    /// `accepted_solicited_hydrate_permits` and `accepted_solicited_hydrate_tickets` (`M02`,
+    /// `M04`, `N11`: never leaves un-dispatched remnants in `UiStore`).
+    pub fn remove_solicited_hydrate_permit_completely(&self, ticket: u64) {
+        let mut tr = self.transient.borrow_mut();
+        tr.accepted_solicited_hydrate_permits
+            .retain(|p| p.ticket != ticket);
+        tr.accepted_solicited_hydrate_tickets
+            .retain(|&t| t != ticket);
+    }
+
     /// Fallback target-scoped permit matcher used when `reduce()` is called directly without
     /// `PumpDriver` (`E04`): matches ONLY permits whose `remaining_thread_ids` intersect
     /// `hydrated_ids` (or consumes the front permit on an empty hydration response).
@@ -4155,6 +4388,10 @@ impl UiStore {
         tr.accepted_solicited_hydrate_permits.clear();
         tr.queued_solicited_hydrate_permits.clear();
         tr.current_frame_matched_hydrate_permit = None;
+        tr.current_frame_hydrate_classified_by_pump = false;
+        tr.current_frame_hydrate_confirmed_absent_ids.clear();
+        tr.current_frame_hydrate_followup_ids = None;
+        tr.current_frame_hydrate_error_classified_by_pump = None;
         tr.current_frame_partial_recovery_hydrate = false;
         tr.current_frame_recovery_absent_ids.clear();
         tr.current_frame_recovery_unconfirmed_exit = false;
@@ -5003,13 +5240,17 @@ impl UiStore {
         tr.accepted_solicited_hydrate_permits.clear();
         tr.queued_solicited_hydrate_permits.clear();
         tr.current_frame_matched_hydrate_permit = None;
+        tr.current_frame_hydrate_classified_by_pump = false;
+        tr.current_frame_hydrate_confirmed_absent_ids.clear();
+        tr.current_frame_hydrate_followup_ids = None;
+        tr.current_frame_hydrate_error_classified_by_pump = None;
         tr.current_frame_partial_recovery_hydrate = false;
         tr.current_frame_recovery_absent_ids.clear();
         tr.current_frame_recovery_unconfirmed_exit = false;
         tr.last_initial_state_page0_local_ids.clear();
         tr.protected_remote_writes.clear();
         tr.manual_reconcile_tickets.clear();
-        tr.unobserved_remote_rpc_ids.clear();
+        tr.unobserved_remote_rpc_attempts.clear();
         tr.reopening_active_remote_without_selection = None;
         tr.accepted_remote_reconcile_opens.clear();
         tr.queued_remote_reconcile_opens.clear();
@@ -5339,20 +5580,28 @@ impl UiStore {
             if let Some(ref rt) = remote_target {
                 touched_remotes.insert(rt.clone());
             }
-            let protected_origin = tr.protected_remote_writes.remove(&key);
-            tr.accepted_interaction_attempts.remove(&key);
+            let _protected_origin = tr.protected_remote_writes.remove(&key);
+            let was_accepted_remote =
+                tr.accepted_interaction_attempts.remove(&key).is_some() && key.host_id.is_some();
+            let attempt_token = tr
+                .shared_interaction_attempt_tokens
+                .remove(&key)
+                .unwrap_or(0);
             tr.uncertain_accepted_interactions.remove(&key);
-            tr.shared_interaction_attempt_tokens.remove(&key);
             tr.shared_interaction_kinds.remove(&key);
             if tr.shared_interaction_submissions.remove(&key).is_some() {
-                // I04 + K03 + K04: when any protected remote write (`PreLagUnobservedRpc` OR
-                // `AbsorbedAmbiguousError`) is cleared via snapshot before its own local RPC
-                // worker emits a terminal event, record its exact `interaction_id` so a late
-                // ID-less error shields successors while unrelated successes never consume it!
-                if let Some((h, t)) = remote_target
-                    && protected_origin.is_some()
-                {
-                    tr.record_unobserved_remote_rpc_id(h, t, key.interaction_id);
+                // M05 + K03 + K04: ANY Core-accepted remote write cleared via snapshot
+                // reconciliation (`Reconnected`, `RemoteThreadOpened`, etc.) before its own local
+                // RPC worker emits a terminal event may still deliver 1 late terminal event —
+                // record `(interaction_id, attempt_token)` unconditionally regardless of
+                // `protected_origin` so successors (`Q`) are shielded!
+                if was_accepted_remote && let Some((h, t)) = remote_target {
+                    tr.record_unobserved_remote_rpc_attempt(
+                        h,
+                        t,
+                        key.interaction_id,
+                        attempt_token,
+                    );
                 }
                 changed += 1;
             }
@@ -5363,9 +5612,13 @@ impl UiStore {
                 touched_remotes.insert(rt.clone());
             }
             let protected_origin = tr.protected_remote_writes.remove(&key);
-            tr.accepted_interaction_attempts.remove(&key);
+            let was_accepted_remote =
+                tr.accepted_interaction_attempts.remove(&key).is_some() && key.host_id.is_some();
+            let attempt_token = tr
+                .shared_interaction_attempt_tokens
+                .remove(&key)
+                .unwrap_or(0);
             tr.uncertain_accepted_interactions.remove(&key);
-            tr.shared_interaction_attempt_tokens.remove(&key);
             tr.shared_interaction_kinds.remove(&key);
             if matches!(
                 tr.shared_interaction_submissions.get(&key),
@@ -5382,11 +5635,12 @@ impl UiStore {
                     *failed_remote_counts
                         .entry((h.clone(), t.clone()))
                         .or_insert(0) += 1;
-                    // I04 + K03 + K04: BOTH `PreLagUnobservedRpc` (e.g. A) AND
+                    // I04 + K03 + K04 + M06: BOTH `PreLagUnobservedRpc` (e.g. A) AND
                     // `AbsorbedAmbiguousError` (e.g. Q manually released before its own RPC
-                    // terminal event returned) may still emit 1 late ID-less error — record exact ID!
-                    if protected_origin.is_some() {
-                        tr.record_unobserved_remote_rpc_id(h, t, key_id);
+                    // terminal event returned) may still emit 1 late ID-less error — record exact
+                    // `(interaction_id, attempt_token)`!
+                    if was_accepted_remote && protected_origin.is_some() {
+                        tr.record_unobserved_remote_rpc_attempt(h, t, key_id, attempt_token);
                     }
                 }
                 changed += 1;
@@ -5467,6 +5721,22 @@ impl UiStore {
         thread_id: &str,
         interaction_id: &str,
     ) -> usize {
+        self.clear_interaction_submissions_matching_detailed(
+            host_id,
+            shared_workspace_id,
+            thread_id,
+            interaction_id,
+        )
+        .0
+    }
+
+    fn clear_interaction_submissions_matching_detailed(
+        &self,
+        host_id: Option<&str>,
+        shared_workspace_id: Option<&str>,
+        thread_id: &str,
+        interaction_id: &str,
+    ) -> (usize, usize) {
         let mut tr = self.transient.borrow_mut();
         let base_matches: Vec<SharedInteractionKey> = tr
             .shared_interaction_submissions
@@ -5536,12 +5806,42 @@ impl UiStore {
                 "同会话其余远端交互已结算，权威快照确认该交互仍待处理，请重试",
             );
         }
-        removed
+        (removed, removed_accepted_remote)
     }
 
-    /// Single-writer RPC terminal acknowledgment called exclusively by `bridge::reducer` on
-    /// `CoreEvent::RemoteInteractionResolved` (`K03`): retires `interaction_id` from
-    /// `unobserved_remote_rpc_ids[(host_id, thread_id)]` strictly on exact `interaction_id` match
+    /// Single-writer remote resolution settlement called exclusively by `bridge::reducer` on
+    /// `CoreEvent::RemoteInteractionResolved` (`K03`, `M06`): enforces strict 1:1 network
+    /// responsibility conservation (`Delta(U + I) = -1`):
+    /// - Clears matching business locks and counts `removed_accepted_remote`.
+    /// - STRICTLY when `removed_accepted_remote == 0`, pops the earliest single matching
+    ///   `(id == interaction_id, _)` entry from `unobserved_remote_rpc_attempts[(H, T)]`.
+    /// - When `removed_accepted_remote > 0` (e.g. retry `A2` is active while `A1` sits in
+    ///   `unobserved_remote_rpc_attempts`), retiring `A2` already satisfies this event's 1 unit
+    ///   of network responsibility — `A1`'s protection stays intact!
+    pub fn settle_remote_interaction_resolved(
+        &self,
+        host_id: &str,
+        shared_workspace_id: Option<&str>,
+        thread_id: &str,
+        interaction_id: &str,
+    ) -> bool {
+        let (removed_locks, removed_accepted_remote) = self
+            .clear_interaction_submissions_matching_detailed(
+                Some(host_id),
+                shared_workspace_id,
+                thread_id,
+                interaction_id,
+            );
+        let retired_unobserved = if removed_accepted_remote == 0 {
+            self.acknowledge_remote_interaction_rpc_resolved(host_id, thread_id, interaction_id)
+        } else {
+            false
+        };
+        removed_locks > 0 || retired_unobserved
+    }
+
+    /// Single-writer RPC terminal acknowledgment (`K03`, `M06`): retires the earliest matching
+    /// `(id == interaction_id, _)` entry from `unobserved_remote_rpc_attempts[(host_id, thread_id)]`
     /// so an unrelated success (or repeated observer cleanup) NEVER consumes another RPC's protection.
     pub fn acknowledge_remote_interaction_rpc_resolved(
         &self,
@@ -5553,15 +5853,15 @@ impl UiStore {
         let mut tr = self.transient.borrow_mut();
         let mut removed = false;
         let mut empty_after = false;
-        if let Some(queue) = tr.unobserved_remote_rpc_ids.get_mut(&rt_key)
-            && let Some(pos) = queue.iter().position(|id| id == interaction_id)
+        if let Some(queue) = tr.unobserved_remote_rpc_attempts.get_mut(&rt_key)
+            && let Some(pos) = queue.iter().position(|(id, _)| id == interaction_id)
         {
             queue.remove(pos);
             removed = true;
             empty_after = queue.is_empty();
         }
         if empty_after {
-            tr.unobserved_remote_rpc_ids.remove(&rt_key);
+            tr.unobserved_remote_rpc_attempts.remove(&rt_key);
         }
         removed
     }
@@ -5644,24 +5944,24 @@ impl UiStore {
         } else {
             None
         };
-        // G04 + I03 + I04 + K03 + K04: if any previously protected remote write was removed via
-        // snapshot reconciliation (`to_clear` or `to_fail`) before its local RPC terminal event
-        // arrived, pop 1 exact entry from `unobserved_remote_rpc_ids[(H, T)]` to absorb this late
-        // ID-less `ResolveRemoteInteraction` error so it NEVER blindly kills a newly promoted
-        // successor (`Q` or `R`), while ALSO decrementing `remote_unsettled_write_counts` so
-        // explicit manual card refresh cleanly unlocks the candidate if the error was actually its
-        // own (zero deadlock!).
+        // G04 + I03 + I04 + K03 + K04 + M05 + M06: if any previously accepted remote write was
+        // removed via snapshot reconciliation (`to_clear` or `to_fail`) before its local RPC
+        // terminal event arrived, pop 1 exact entry from `unobserved_remote_rpc_attempts[(H, T)]`
+        // to absorb this late ID-less `ResolveRemoteInteraction` error so it NEVER blindly kills a
+        // newly promoted successor (`Q` or `R`), while ALSO decrementing
+        // `remote_unsettled_write_counts` so explicit manual card refresh cleanly unlocks the
+        // candidate if the error was actually its own (zero deadlock!).
         let popped_unobserved = if let Some(ref rt_key) = remote_err_key {
             let mut popped = false;
             let mut empty_after = false;
-            if let Some(queue) = tr.unobserved_remote_rpc_ids.get_mut(rt_key)
+            if let Some(queue) = tr.unobserved_remote_rpc_attempts.get_mut(rt_key)
                 && queue.pop_front().is_some()
             {
                 popped = true;
                 empty_after = queue.is_empty();
             }
             if empty_after {
-                tr.unobserved_remote_rpc_ids.remove(rt_key);
+                tr.unobserved_remote_rpc_attempts.remove(rt_key);
             }
             popped
         } else {
@@ -6855,7 +7155,7 @@ impl UiStore {
                     .as_deref()
                     .is_none_or(|h| !hosts.iter().any(|target| target == h))
             });
-            tr.unobserved_remote_rpc_ids
+            tr.unobserved_remote_rpc_attempts
                 .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
             if tr
                 .reopening_active_remote_without_selection

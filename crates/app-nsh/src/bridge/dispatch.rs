@@ -439,24 +439,51 @@ pub(crate) fn dispatch_solicited_interaction_reconcile(
     remote_targets: Vec<(String, Option<String>, String)>,
 ) {
     if !local_thread_ids.is_empty() {
-        let cmd = UiCommand::HydratePinnedThreads {
-            thread_ids: local_thread_ids.clone(),
-        };
-        match dispatch_core_command(ui, cmd) {
-            Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
-                ui.record_accepted_solicited_hydrate_permit(ticket, local_thread_ids);
+        let mut deduped = Vec::with_capacity(local_thread_ids.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for tid in local_thread_ids {
+            if !tid.trim().is_empty() && seen.insert(tid.clone()) {
+                deduped.push(tid);
             }
-            Err(CommandSendError::Backpressure { .. }) => {
-                let mut tr = ui.transient.borrow_mut();
-                tr.queued_solicited_hydrate_tickets.push_back(ticket);
-                tr.queued_solicited_hydrate_permits.push_back(
-                    crate::store::SolicitedHydratePermit {
-                        ticket,
-                        remaining_thread_ids: local_thread_ids.into_iter().collect(),
-                    },
-                );
+        }
+        let is_manual = ui
+            .transient
+            .borrow()
+            .manual_reconcile_tickets
+            .contains(&ticket);
+        for (chunk_idx, chunk) in deduped
+            .chunks(super::recovery::MAX_CORE_HYDRATE_ROOT_BATCH)
+            .enumerate()
+        {
+            let chunk_ticket = if chunk_idx == 0 {
+                ticket
+            } else {
+                let next_t = ui.next_reconcile_ticket();
+                if is_manual {
+                    ui.record_manual_reconcile_ticket(next_t);
+                }
+                next_t
+            };
+            let chunk_vec = chunk.to_vec();
+            let cmd = UiCommand::HydratePinnedThreads {
+                thread_ids: chunk_vec.clone(),
+            };
+            match dispatch_core_command(ui, cmd) {
+                Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+                    ui.record_accepted_solicited_hydrate_permit(chunk_ticket, chunk_vec);
+                }
+                Err(CommandSendError::Backpressure { .. }) => {
+                    let mut tr = ui.transient.borrow_mut();
+                    tr.queued_solicited_hydrate_tickets.push_back(chunk_ticket);
+                    tr.queued_solicited_hydrate_permits.push_back(
+                        crate::store::SolicitedHydratePermit {
+                            ticket: chunk_ticket,
+                            remaining_thread_ids: chunk_vec.into_iter().collect(),
+                        },
+                    );
+                }
+                Err(CommandSendError::Disconnected) => {}
             }
-            Err(CommandSendError::Disconnected) => {}
         }
     }
     for (host_id, shared_workspace_id, thread_id) in remote_targets {
