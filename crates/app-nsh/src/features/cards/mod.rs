@@ -689,6 +689,10 @@ impl CardDomainStore {
     /// - Remote (`host_id.is_some()`): matches keys with `k.shared_workspace_id.is_none()`, or
     ///   uniquely settles the single matching `(host_id, thread_id, interaction_id)` entry
     ///   without cross-settling distinct workspaces.
+    ///
+    /// `#[cfg(test)]` only (`P2-6`): production `CoreEvent` settlement flows exclusively through
+    /// parent `bridge::reducer` + `settle_card_local_only` to guarantee single-writer RPC accounting.
+    #[cfg(test)]
     pub fn settle_interaction(
         &self,
         host_id: Option<&str>,

@@ -6550,8 +6550,40 @@ fn k01_remote_non_paginated_reconnected_and_lagged_resync_preserve_isolated_gap_
         "K01: 208 must dispatch SendRemoteAnnotatedPrompt EXACTLY once"
     );
 
-    // 8. Non-paginated `Reconnected` when gap IS contiguously bridged (`min_non_iso == 41`,
-    //    `40..=1` directly adjacent!) unblocks `1..=40` cleanly!
+    // 8. P2-4: Directly verify a non-paginated `Reconnected` bridging an UNFILLED gap (`41..=120`)
+    //    on a fresh isolated window (`earliest_loaded_seq == Some(121)`, `1..=40` still isolated):
+    //    receiving `1..=162` contiguously unblocks `1..=40`, jumps `earliest_loaded_seq` from
+    //    `Some(121)` -> `Some(1)`, reaches `items_by_seq.len() == 162`, and empties the shield!
+    ui.model.borrow_mut().active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-k01".to_owned(),
+        "Peer K01".to_owned(),
+        remote_summary.clone(),
+        make_remote_tail(),
+        3,
+    ));
+    ui.page_coordinator
+        .borrow_mut()
+        .record_isolated_remote_history_seqs(
+            "peer-k01",
+            "thr-k01",
+            &(1..=40).collect::<Vec<i64>>(),
+        );
+    {
+        let model = ui.model.borrow();
+        let active = model
+            .active_remote_thread
+            .as_ref()
+            .expect("active remote thread present");
+        assert_eq!(active.thread.earliest_loaded_seq, Some(121));
+        assert_eq!(active.items_by_seq.len(), 40);
+    }
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .isolated_remote_history_seqs_for("peer-k01", "thr-k01")
+            .len(),
+        40
+    );
     let _ = drv.process_frames(
         &ui,
         vec![SubscriberFrame::Event(SequencedEvent {
@@ -6576,12 +6608,18 @@ fn k01_remote_non_paginated_reconnected_and_lagged_resync_preserve_isolated_gap_
     assert_eq!(
         active.thread.earliest_loaded_seq,
         Some(1),
-        "K01: contiguous non-paginated resync bridging down to 41 must unblock 1..=40"
+        "K01(P2-4): non-paginated Reconnected filling gap 41..=120 must jump earliest from 121 -> 1"
+    );
+    assert_eq!(
+        active.items_by_seq.len(),
+        162,
+        "K01(P2-4): all 162 items must be present after gap-bridging Reconnected"
     );
     assert!(
         ui.page_coordinator
             .borrow()
             .isolated_remote_history_seqs_for("peer-k01", "thr-k01")
-            .is_empty()
+            .is_empty(),
+        "K01(P2-4): isolated shield must be emptied once gap 41..=120 is contiguously bridged"
     );
 }

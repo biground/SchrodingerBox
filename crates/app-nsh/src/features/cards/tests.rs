@@ -6881,7 +6881,8 @@ fn k02_l12_recovery_hydrate_fifo_chunk_dedup_solicited_interleave_and_17th_parti
             let _ = dispatch_recovery_command(&store, rcmd);
         }
 
-        // Lagged #2 while R0(X) is in flight -> sets `stale_hydrate_to_drain = 1`!
+        // Lagged #2 while R0(X) is in flight -> `on_initial_state_loaded` resets
+        // `stale_hydrate_to_drain = 0` (Core synchronous FIFO already drained gen-1 R0(X)).
         let lag2 = drv.borrow_mut().process_frames(
             &store,
             vec![SubscriberFrame::Lagged { missed_from_seq: 3 }],
@@ -6898,26 +6899,20 @@ fn k02_l12_recovery_hydrate_fifo_chunk_dedup_solicited_interleave_and_17th_parti
             })],
             4,
         );
+        assert_eq!(init2.recovery_commands.len(), 1);
         for rcmd in init2.recovery_commands {
             let _ = dispatch_recovery_command(&store, rcmd);
         }
 
-        // Gen-1's empty reply hits `DropAmbiguousAndRefetch` -> dispatches 2nd gen-2 X query!
-        // Accepted FIFO queue now contains `[Recovery(X), Recovery(X)]`!
-        let ambig = drv.borrow_mut().process_frames(
-            &store,
-            vec![SubscriberFrame::Event(SequencedEvent {
-                seq: 5,
-                event: CoreEvent::PinnedThreadsHydrated {
-                    threads: Vec::new(),
-                },
-            })],
-            5,
-        );
-        assert_eq!(ambig.recovery_commands.len(), 1);
-        for rcmd in ambig.recovery_commands {
-            let _ = dispatch_recovery_command(&store, rcmd);
-        }
+        // Seed a 2nd in-flight gen-2 `Recovery(X)` batch so the accepted FIFO queue contains
+        // `[Recovery(X), Recovery(X)]` ahead of `[D]`, 1st `[]`, `[C]` acceptance, and 2nd `[]`!
+        let gen2 = drv.borrow().recovery.current_generation();
+        let x_set: std::collections::BTreeSet<String> = (1..=256usize)
+            .map(|idx| format!("thr-k02b-a-{idx:03}"))
+            .collect();
+        drv.borrow_mut()
+            .recovery
+            .push_accepted_recovery_hydrate_batch_for_test(gen2, x_set);
 
         // Delegated `[D]` arrives before the two X empties!
         let out_d = drv.borrow_mut().process_frames(
@@ -7012,6 +7007,428 @@ fn k02_l12_recovery_hydrate_fifo_chunk_dedup_solicited_interleave_and_17th_parti
         assert!(matches!(
             store.interaction_submission_state(&key_c),
             Some(SharedSubmissionState::Failed(_))
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // Sub-case 1c (Cross-stage Gap A): During `AwaitingInitialState` AFTER `LoadInitialState` is
+    // accepted by Core and BEFORE `InitialStateLoaded` arrives, `dispatch_solicited_interaction_reconcile(Z_archived)`
+    // is accepted -> `InitialStateLoaded` preserves `Solicited(Z)` ahead of `Recovery([C])` ->
+    // `Z`'s empty reply `[]` arrives FIRST -> clears `Z` ONLY while active `C`'s cache, tab,
+    // persisted prefs, and uncertain lock stay 100% intact -> `[C]` completes recovery cleanly!
+    // -------------------------------------------------------------------------
+    {
+        let thr_p0 = make_thread("thr-k02c-p0", HarnessKind::Codex);
+        let mut thr_c = make_thread("thr-k02c-c", HarnessKind::Codex);
+        thr_c.pending_interactions.push(PendingInteractionRef {
+            id: "ia-k02c-c".to_owned(),
+            kind: PendingInteractionKind::Approval,
+            summary: "Active C approval".to_owned(),
+        });
+
+        let mut prefs = UiPreferences::default();
+        prefs.session_tabs.push("local:thr-k02c-c".to_owned());
+        crate::theme::preferences::reset_test_ui_preferences(prefs.clone());
+
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(thr_p0.clone());
+        model.threads.push(thr_c.clone());
+
+        let store = Rc::new(UiStore::new(
+            model,
+            None,
+            prefs,
+            ThemeMode::Dark,
+            WindowChromeMode::Native,
+            1280.0,
+            800.0,
+            false,
+            None,
+            false,
+            false,
+        ));
+        *store.command_sink.borrow_mut() = Some(Rc::new(move |_| Ok(SendDisposition::Queued)));
+        let drv = Rc::new(RefCell::new(PumpDriver::new()));
+        install_driver_recovery_hooks(&drv, &store, None);
+
+        let key_c = SharedInteractionKey {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-k02c-c".to_owned(),
+            interaction_id: "ia-k02c-c".to_owned(),
+        };
+        let key_z = SharedInteractionKey {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-k02c-z-arch".to_owned(),
+            interaction_id: "ia-k02c-z".to_owned(),
+        };
+        handle_intent(
+            &store,
+            UiIntent::ResolveApproval(ApprovalDecision {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-k02c-c".to_owned(),
+                interaction_id: "ia-k02c-c".to_owned(),
+                approved: true,
+                for_session: false,
+                note: None,
+            }),
+        );
+
+        // Lagged -> accept `LoadInitialState` (`AwaitingInitialState` + `Accepted`).
+        let lag = drv.borrow_mut().process_frames(
+            &store,
+            vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+            1,
+        );
+        for rcmd in lag.post_ack_commands {
+            let _ = dispatch_recovery_command(&store, rcmd);
+        }
+        assert!(matches!(
+            drv.borrow().recovery.stage,
+            RecoveryStage::AwaitingInitialState { .. }
+        ));
+
+        // BEFORE `InitialStateLoaded` arrives, submit `Z_archived` and trigger solicited reconcile!
+        handle_intent(
+            &store,
+            UiIntent::ResolveApproval(ApprovalDecision {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-k02c-z-arch".to_owned(),
+                interaction_id: "ia-k02c-z".to_owned(),
+                approved: true,
+                for_session: false,
+                note: None,
+            }),
+        );
+        let ticket_z = store.next_reconcile_ticket();
+        dispatch_solicited_interaction_reconcile(
+            &store,
+            ticket_z,
+            vec!["thr-k02c-z-arch".to_owned()],
+            Vec::new(),
+        );
+
+        // `InitialStateLoaded` arrives -> MUST preserve `Solicited(Z)` ahead of `Recovery([C])`!
+        let init = drv.borrow_mut().process_frames(
+            &store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 2,
+                event: CoreEvent::InitialStateLoaded(make_snap(vec![thr_p0])),
+            })],
+            2,
+        );
+        assert_eq!(init.recovery_commands.len(), 1);
+        for rcmd in init.recovery_commands {
+            let _ = dispatch_recovery_command(&store, rcmd);
+        }
+
+        // `Z_archived`'s empty reply `[]` arrives FIRST (in Core FIFO order ahead of `[C]`):
+        // MUST settle `Z` ONLY and keep active `C`'s cache, tab, persisted prefs, and lock intact!
+        let out_z = drv.borrow_mut().process_frames(
+            &store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 3,
+                event: CoreEvent::PinnedThreadsHydrated {
+                    threads: Vec::new(),
+                },
+            })],
+            3,
+        );
+        assert!(out_z.recovery_commands.is_empty());
+        assert!(matches!(
+            drv.borrow().recovery.stage,
+            RecoveryStage::AwaitingPinnedHydration { .. }
+        ));
+        assert!(
+            store.interaction_submission_state(&key_z).is_none(),
+            "K02(Gap A): archived Z lock must clear on its own empty reply"
+        );
+        assert_eq!(
+            store.interaction_submission_state(&key_c),
+            Some(SharedSubmissionState::InFlight),
+            "K02(Gap A): active C uncertain lock must remain InFlight"
+        );
+        assert!(
+            store
+                .model
+                .borrow()
+                .threads
+                .iter()
+                .any(|t| t.id == "thr-k02c-c"),
+            "K02(Gap A): active C cache must remain intact"
+        );
+        assert!(
+            store
+                .session_tabs
+                .borrow()
+                .tabs
+                .iter()
+                .any(|k| k == "local:thr-k02c-c"),
+            "K02(Gap A): active C session tab must remain intact"
+        );
+        assert!(
+            crate::theme::current_ui_preferences()
+                .session_tabs
+                .iter()
+                .any(|k| k == "local:thr-k02c-c"),
+            "K02(Gap A): active C persisted preference tab must remain intact"
+        );
+
+        // Real `[C]` arrives -> unlocks C to Failed, keeps cache/tab/prefs, enters Idle!
+        let _ = drv.borrow_mut().process_frames(
+            &store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 4,
+                event: CoreEvent::PinnedThreadsHydrated {
+                    threads: vec![thr_c],
+                },
+            })],
+            4,
+        );
+        assert_eq!(drv.borrow().recovery.stage, RecoveryStage::Idle);
+        assert!(matches!(
+            store.interaction_submission_state(&key_c),
+            Some(SharedSubmissionState::Failed(_))
+        ));
+        assert_eq!(
+            drv.borrow()
+                .recovery
+                .pending_solicited_hydrate_counts_for_test(),
+            (0, 0)
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Sub-case 1d (Cross-stage Gap B): During `AwaitingPinnedHydration`, `Solicited(Z_archived)`
+    // is accepted AFTER `Recovery([C])` while recovery also has an active remote thread reload ->
+    // `[C]` finishes `AwaitingPinnedHydration` and transitions to `AwaitingActiveThreadReload` ->
+    // `Z_archived`'s empty reply `[]` arrives DURING `AwaitingActiveThreadReload` -> MUST settle
+    // `Z` immediately AND leave 0 leaked permits when recovery later completes to `Idle`!
+    // -------------------------------------------------------------------------
+    {
+        use workbench_core::model::{ActiveRemoteThreadState, TranscriptPage};
+        use workbench_core::peer::{PairedPeerRecord, RemoteThreadSummary};
+
+        let peer = PairedPeerRecord {
+            host_id: "peer-k02d".to_owned(),
+            display_name: "Peer K02D".to_owned(),
+            cert_sha256: "fp-k02d".to_owned(),
+            endpoints: Vec::new(),
+            relay_url: None,
+            paired_at_ms: 1,
+            revoked: false,
+            updated_at_ms: 1,
+        };
+        let rem_summary = RemoteThreadSummary {
+            host_id: "peer-k02d".to_owned(),
+            shared_workspace_id: "sw-k02d".to_owned(),
+            thread_id: "thr-k02d-rem".to_owned(),
+            title: "Remote K02D".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".to_owned(),
+            updated_at_ms: 1,
+            total_transcript_items: 1,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let empty_page = TranscriptPage {
+            thread_id: "thr-k02d-rem".to_owned(),
+            items: Vec::new(),
+            total_items: 0,
+            earliest_seq: None,
+            latest_seq: None,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+
+        let thr_p0 = make_thread("thr-k02d-p0", HarnessKind::Codex);
+        let thr_c = make_thread("thr-k02d-c", HarnessKind::Codex);
+
+        let mut prefs = UiPreferences::default();
+        prefs.session_tabs.push("local:thr-k02d-c".to_owned());
+        crate::theme::preferences::reset_test_ui_preferences(prefs.clone());
+
+        let mut model = WorkbenchStore::empty_state();
+        model.paired_peers.push(peer.clone());
+        model.threads.push(thr_p0.clone());
+        model.threads.push(thr_c.clone());
+        model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+            "peer-k02d".to_owned(),
+            "Peer K02D".to_owned(),
+            rem_summary.clone(),
+            empty_page.clone(),
+            1,
+        ));
+
+        let store = Rc::new(UiStore::new(
+            model,
+            None,
+            prefs,
+            ThemeMode::Dark,
+            WindowChromeMode::Native,
+            1280.0,
+            800.0,
+            false,
+            None,
+            false,
+            false,
+        ));
+        *store.command_sink.borrow_mut() = Some(Rc::new(move |_| Ok(SendDisposition::Queued)));
+        let drv = Rc::new(RefCell::new(PumpDriver::new()));
+        install_driver_recovery_hooks(&drv, &store, None);
+
+        let key_z = SharedInteractionKey {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-k02d-z-arch".to_owned(),
+            interaction_id: "ia-k02d-z".to_owned(),
+        };
+
+        // Lagged -> LoadInitialState accepted -> InitialStateLoaded (preserving paired peer) ->
+        // enters `AwaitingPinnedHydration` with `Recovery([C])` accepted!
+        let lag = drv.borrow_mut().process_frames(
+            &store,
+            vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+            1,
+        );
+        for rcmd in lag.post_ack_commands {
+            let _ = dispatch_recovery_command(&store, rcmd);
+        }
+        let mut snap = make_snap(vec![thr_p0]);
+        snap.paired_peers.push(peer);
+        let init = drv.borrow_mut().process_frames(
+            &store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 2,
+                event: CoreEvent::InitialStateLoaded(snap),
+            })],
+            2,
+        );
+        assert_eq!(init.recovery_commands.len(), 1);
+        for rcmd in init.recovery_commands {
+            let _ = dispatch_recovery_command(&store, rcmd);
+        }
+
+        // Now accept `Solicited(Z_archived)` AFTER `Recovery([C])` -> FIFO is `[Recovery({C}), Solicited(Z)]`!
+        handle_intent(
+            &store,
+            UiIntent::ResolveApproval(ApprovalDecision {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-k02d-z-arch".to_owned(),
+                interaction_id: "ia-k02d-z".to_owned(),
+                approved: true,
+                for_session: false,
+                note: None,
+            }),
+        );
+        let ticket_z = store.next_reconcile_ticket();
+        dispatch_solicited_interaction_reconcile(
+            &store,
+            ticket_z,
+            vec!["thr-k02d-z-arch".to_owned()],
+            Vec::new(),
+        );
+        assert_eq!(
+            store.interaction_submission_state(&key_z),
+            Some(SharedSubmissionState::InFlight)
+        );
+
+        // `[C]` arrives -> completes `AwaitingPinnedHydration`, transitions to
+        // `AwaitingActiveThreadReload` (remote), and preserves `Solicited(Z)`!
+        let out_c = drv.borrow_mut().process_frames(
+            &store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 3,
+                event: CoreEvent::PinnedThreadsHydrated {
+                    threads: vec![thr_c],
+                },
+            })],
+            3,
+        );
+        assert!(matches!(
+            drv.borrow().recovery.stage,
+            RecoveryStage::AwaitingActiveThreadReload { .. }
+        ));
+        assert_eq!(out_c.recovery_commands.len(), 1);
+        for rcmd in out_c.recovery_commands {
+            let _ = dispatch_recovery_command(&store, rcmd);
+        }
+        assert_eq!(
+            drv.borrow()
+                .recovery
+                .pending_solicited_hydrate_counts_for_test(),
+            (1, 1),
+            "K02(Gap B): Solicited(Z) must remain tracked across transition to AwaitingActiveThreadReload"
+        );
+
+        // `Z_archived`'s empty reply `[]` arrives DURING `AwaitingActiveThreadReload`:
+        // MUST immediately settle `Z` and drain BOTH queues (0 leaked permits)!
+        let out_z = drv.borrow_mut().process_frames(
+            &store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 4,
+                event: CoreEvent::PinnedThreadsHydrated {
+                    threads: Vec::new(),
+                },
+            })],
+            4,
+        );
+        assert!(out_z.recovery_commands.is_empty());
+        assert!(matches!(
+            drv.borrow().recovery.stage,
+            RecoveryStage::AwaitingActiveThreadReload { .. }
+        ));
+        assert!(
+            store.interaction_submission_state(&key_z).is_none(),
+            "K02(Gap B): Solicited(Z) empty reply during AwaitingActiveThreadReload must settle Z immediately"
+        );
+        assert_eq!(
+            drv.borrow()
+                .recovery
+                .pending_solicited_hydrate_counts_for_test(),
+            (0, 0),
+            "K02(Gap B): zero dead permits may leak into Idle"
+        );
+
+        // Active remote thread reload completes -> `Idle` cleanly!
+        let _ = drv.borrow_mut().process_frames(
+            &store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 5,
+                event: CoreEvent::RemoteThreadOpened {
+                    host_id: "peer-k02d".to_owned(),
+                    thread: rem_summary,
+                    snapshot: empty_page,
+                    pending_interactions: Vec::new(),
+                    subscription_id: 2,
+                },
+            })],
+            5,
+        );
+        assert_eq!(drv.borrow().recovery.stage, RecoveryStage::Idle);
+        assert_eq!(
+            drv.borrow()
+                .recovery
+                .pending_solicited_hydrate_counts_for_test(),
+            (0, 0)
+        );
+        assert!(matches!(
+            drv.borrow_mut()
+                .recovery
+                .classify_incoming_event(&CoreEvent::PinnedThreadsHydrated {
+                    threads: Vec::new(),
+                }),
+            crate::bridge::recovery::RecoveryEventDisposition::DropStale
         ));
     }
 
