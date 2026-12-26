@@ -2361,7 +2361,7 @@ impl RecoveryCoordinator {
                 _ => None,
             })
             .collect();
-        for ticket in stale_pre_initial_tickets {
+        for &ticket in &stale_pre_initial_tickets {
             self.remove_solicited_ticket_from_idle_queues(ticket);
         }
         let hydrate_ids = collect_local_hydration_ids(prefs);
