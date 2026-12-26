@@ -348,10 +348,21 @@ pub fn reduce(
             dirty.active_thread_changed = true;
         }
         CoreEvent::PinnedThreadsHydrated { threads } => {
-            let (pump_matched, is_partial_recovery, is_unconfirmed_exit, recovery_absent_ids) = {
+            let (
+                pump_matched,
+                classified_by_pump,
+                confirmed_absent_ids,
+                followup_ids,
+                is_partial_recovery,
+                is_unconfirmed_exit,
+                recovery_absent_ids,
+            ) = {
                 let mut tr = ui.transient.borrow_mut();
                 (
                     tr.current_frame_matched_hydrate_permit.take(),
+                    std::mem::take(&mut tr.current_frame_hydrate_classified_by_pump),
+                    std::mem::take(&mut tr.current_frame_hydrate_confirmed_absent_ids),
+                    tr.current_frame_hydrate_followup_ids.take(),
                     std::mem::take(&mut tr.current_frame_partial_recovery_hydrate),
                     std::mem::take(&mut tr.current_frame_recovery_unconfirmed_exit),
                     std::mem::take(&mut tr.current_frame_recovery_absent_ids),
@@ -401,40 +412,57 @@ pub fn reduce(
                     has_authoritative_store = true;
                 }
             }
-            // C04 + C06 + E04 + G03 + I02: prefer the exact classifier-matched
-            // `(ticket, covered_ids)` from `PumpDriver`; fall back to target-scoped permit
-            // matching (direct `reduce()` tests) or post-`Lagged` hydration ticket. During partial
-            // recovery hydration, ONLY borrow (never `.take()`) `pending_lag_hydrate_reconcile_ticket`!
-            let from_solicited_permit = pump_matched.is_some();
-            let (reconcile_ids, confirmed_ticket) = if let Some((ticket, covered)) = pump_matched {
-                ui.sync_consume_solicited_hydrate_permit(ticket, &covered);
-                (covered.into_iter().collect(), Some(ticket))
-            } else if let Some((ticket, covered)) =
-                ui.consume_matching_solicited_hydrate_permit(&hydrated_ids)
-            {
-                (covered, Some(ticket))
-            } else if is_partial_recovery {
-                let lag_ticket = ui.transient.borrow().pending_lag_hydrate_reconcile_ticket;
-                (hydrated_ids.clone(), lag_ticket)
-            } else {
-                let lag_ticket = ui
-                    .transient
-                    .borrow_mut()
-                    .pending_lag_hydrate_reconcile_ticket
-                    .take();
-                (hydrated_ids.clone(), lag_ticket)
-            };
+            // C04 + C06 + E04 + G03 + I02 + M02 + M03 + M04:
+            // When `classified_by_pump == true`, `PumpDriver::recovery` is the SOLE owner of
+            // hydrate batch classification — NEVER fall back to `UiStore`'s bare permit matcher!
+            // Complete solicited permits are removed wholesale (zero un-dispatched remnants).
+            let (reconcile_ids, confirmed_ticket, solicited_absent_ids) =
+                if let Some((ticket, covered)) = pump_matched {
+                    ui.remove_solicited_hydrate_permit_completely(ticket);
+                    (
+                        covered.into_iter().collect(),
+                        Some(ticket),
+                        confirmed_absent_ids,
+                    )
+                } else if !classified_by_pump
+                    && let Some((ticket, covered)) =
+                        ui.consume_matching_solicited_hydrate_permit(&hydrated_ids)
+                {
+                    let absent = if hydrated_ids.is_empty() {
+                        covered.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    (covered, Some(ticket), absent)
+                } else if is_partial_recovery {
+                    let lag_ticket = ui.transient.borrow().pending_lag_hydrate_reconcile_ticket;
+                    (hydrated_ids.clone(), lag_ticket, Vec::new())
+                } else {
+                    let lag_ticket = ui
+                        .transient
+                        .borrow_mut()
+                        .pending_lag_hydrate_reconcile_ticket
+                        .take();
+                    (hydrated_ids.clone(), lag_ticket, Vec::new())
+                };
             let mut reconciled =
                 ui.reconcile_local_threads_interactions(&reconcile_ids, confirmed_ticket);
             if confirmed_ticket.is_some() {
-                if ((!is_partial_recovery && !is_unconfirmed_exit) || from_solicited_permit)
-                    && hydrated_ids.is_empty()
-                {
-                    reconciled += ui.clear_absent_local_thread_interactions(&reconcile_ids);
+                if !solicited_absent_ids.is_empty() {
+                    reconciled += ui.clear_absent_local_thread_interactions(&solicited_absent_ids);
                 }
                 if !is_partial_recovery && !recovery_absent_ids.is_empty() {
                     reconciled += ui.clear_absent_local_thread_interactions(&recovery_absent_ids);
                 }
+            }
+            if let Some((followup_ticket, followup_local_ids)) = followup_ids
+                && !followup_local_ids.is_empty()
+            {
+                effects.push(EffectRequest::SolicitInteractionReconcile {
+                    ticket: followup_ticket,
+                    local_thread_ids: followup_local_ids,
+                    remote_targets: Vec::new(),
+                });
             }
             if reconciled > 0 {
                 dirty.workspace = true;
@@ -3066,14 +3094,13 @@ pub fn reduce(
                         .difference(&adjacent_unblocked)
                         .copied()
                         .collect();
-                    let candidate_new: Vec<i64> = items
+                    let items_seq_set: BTreeSet<i64> = items.iter().map(|it| it.item_seq).collect();
+                    let candidate_new: Vec<i64> = items_seq_set
                         .iter()
-                        .map(|it| it.item_seq)
+                        .copied()
                         .filter(|s| {
                             !ui_existing_seqs.contains(s) && !effective_isolated.contains(s)
                         })
-                        .collect::<BTreeSet<i64>>()
-                        .into_iter()
                         .collect();
 
                     let (decision, prune_bp) = if let Some(((p_req, _), from_disambig_pending)) =
@@ -3099,70 +3126,136 @@ pub fn reduce(
                                 coord.abandoned_remote_count(&host_id, &thread_id) > 0;
                             let has_twin =
                                 coord.remote_duplicate_twin_count(&host_id, &thread_id) > 0;
+                            // M01: include sequences newly landed into `ui.model` by a non-paginated
+                            // `Reconnected`/`Lagged` snapshot while `p_req` was already active so a
+                            // genuine page reply overlapping that prefilled contiguous range settles
+                            // cleanly instead of being misclassified as `duplicate_noop`!
+                            let slot_prefilled_hit: BTreeSet<i64> = coord
+                                .remote_slot_prefilled_seqs_for(&host_id, &thread_id, &p_req)
+                                .into_iter()
+                                .filter(|s| items_seq_set.contains(s))
+                                .collect();
                             let (
                                 this_page_satisfies_cursor,
                                 total_conservation_gap,
                                 abandoned_boundary_gap,
+                                duplicate_noop,
                             ) = match dir {
                                 PageDirection::Older => {
-                                    let below_cursor: Vec<i64> = candidate_new
+                                    let new_below: Vec<i64> = candidate_new
                                         .iter()
                                         .copied()
                                         .filter(|&s| s < p_req.cursor_seq)
                                         .collect();
+                                    let prefilled_below: BTreeSet<i64> = slot_prefilled_hit
+                                        .iter()
+                                        .copied()
+                                        .filter(|&s| s < p_req.cursor_seq)
+                                        .collect();
+                                    let mut covered_below: BTreeSet<i64> =
+                                        new_below.iter().copied().collect();
+                                    covered_below.extend(prefilled_below.iter().copied());
+                                    let top_gap =
+                                        covered_below.iter().next_back().copied().is_some_and(
+                                            |max_cov| max_cov.saturating_add(1) < p_req.cursor_seq,
+                                        );
+                                    let junction_gap = new_below
+                                        .last()
+                                        .copied()
+                                        .zip(prefilled_below.iter().next().copied())
+                                        .is_some_and(|(new_max, pre_min)| {
+                                            new_max.saturating_add(1) < pre_min
+                                        })
+                                        || prefilled_below
+                                            .iter()
+                                            .next_back()
+                                            .copied()
+                                            .zip(new_below.first().copied())
+                                            .is_some_and(|(pre_max, new_min)| {
+                                                pre_max.saturating_add(1) < new_min
+                                            });
                                     let has_boundary_gap =
-                                        below_cursor.last().copied().is_some_and(|max_new| {
-                                            max_new.saturating_add(1) < p_req.cursor_seq
-                                        });
+                                        !covered_below.is_empty() && (top_gap || junction_gap);
                                     let satisfies = !has_more
-                                        || below_cursor
-                                            .first()
+                                        || covered_below
+                                            .iter()
+                                            .next()
                                             .is_some_and(|&s| s < p_req.cursor_seq);
                                     let total_gap = has_active_remote_view
                                         && !has_more
                                         && (has_boundary_gap
-                                            || (below_cursor.is_empty()
-                                                && !effective_isolated.is_empty()))
-                                        && ui_existing_seqs
-                                            .len()
-                                            .saturating_add(below_cursor.len())
+                                            || (new_below.is_empty()
+                                                && (!effective_isolated.is_empty()
+                                                    || has_abandoned
+                                                    || has_twin)))
+                                        && ui_existing_seqs.len().saturating_add(new_below.len())
                                             < reported_total;
                                     let abandoned_gap = has_active_remote_view
                                         && (has_abandoned || has_twin)
                                         && has_boundary_gap;
-                                    (satisfies, total_gap, abandoned_gap)
+                                    let dup_noop = has_active_remote_view
+                                        && covered_below.is_empty()
+                                        && has_more;
+                                    (satisfies, total_gap, abandoned_gap, dup_noop)
                                 }
                                 PageDirection::Newer => {
-                                    let above_cursor: Vec<i64> = candidate_new
+                                    let new_above: Vec<i64> = candidate_new
                                         .iter()
                                         .copied()
                                         .filter(|&s| s > p_req.cursor_seq)
                                         .collect();
-                                    let has_boundary_gap =
-                                        above_cursor.first().copied().is_some_and(|min_new| {
-                                            min_new > p_req.cursor_seq.saturating_add(1)
-                                        });
-                                    let satisfies = !has_more
-                                        || above_cursor
+                                    let prefilled_above: BTreeSet<i64> = slot_prefilled_hit
+                                        .iter()
+                                        .copied()
+                                        .filter(|&s| s > p_req.cursor_seq)
+                                        .collect();
+                                    let mut covered_above: BTreeSet<i64> =
+                                        new_above.iter().copied().collect();
+                                    covered_above.extend(prefilled_above.iter().copied());
+                                    let bottom_gap =
+                                        covered_above.iter().next().copied().is_some_and(
+                                            |min_cov| min_cov > p_req.cursor_seq.saturating_add(1),
+                                        );
+                                    let junction_gap = prefilled_above
+                                        .iter()
+                                        .next_back()
+                                        .copied()
+                                        .zip(new_above.first().copied())
+                                        .is_some_and(|(pre_max, new_min)| {
+                                            pre_max.saturating_add(1) < new_min
+                                        })
+                                        || new_above
                                             .last()
+                                            .copied()
+                                            .zip(prefilled_above.iter().next().copied())
+                                            .is_some_and(|(new_max, pre_min)| {
+                                                new_max.saturating_add(1) < pre_min
+                                            });
+                                    let has_boundary_gap =
+                                        !covered_above.is_empty() && (bottom_gap || junction_gap);
+                                    let satisfies = !has_more
+                                        || covered_above
+                                            .iter()
+                                            .next_back()
                                             .is_some_and(|&s| s > p_req.cursor_seq);
                                     let total_gap = has_active_remote_view
                                         && !has_more
                                         && (has_boundary_gap
-                                            || (above_cursor.is_empty()
-                                                && !effective_isolated.is_empty()))
-                                        && ui_existing_seqs
-                                            .len()
-                                            .saturating_add(above_cursor.len())
+                                            || (new_above.is_empty()
+                                                && (!effective_isolated.is_empty()
+                                                    || has_abandoned
+                                                    || has_twin)))
+                                        && ui_existing_seqs.len().saturating_add(new_above.len())
                                             < reported_total;
                                     let abandoned_gap = has_active_remote_view
                                         && (has_abandoned || has_twin)
                                         && has_boundary_gap;
-                                    (satisfies, total_gap, abandoned_gap)
+                                    let dup_noop = has_active_remote_view
+                                        && covered_above.is_empty()
+                                        && has_more;
+                                    (satisfies, total_gap, abandoned_gap, dup_noop)
                                 }
                             };
-                            let duplicate_noop =
-                                has_active_remote_view && candidate_new.is_empty() && has_more;
                             let should_isolate = total_conservation_gap
                                 || abandoned_boundary_gap
                                 || (!this_page_satisfies_cursor
@@ -3382,12 +3475,13 @@ pub fn reduce(
                     effects.push(EffectRequest::DispatchCommand(Box::new(cmd)));
                 }
             } else {
-                // K01: Core's non-paginated `RemoteResyncReason::Reconnected` / `Lagged` merges
-                // snapshots into its existing `view.items_by_seq` and emits the cumulative item
-                // set (which may STILL contain previously isolated non-adjacent old pages like
+                // K01 + M01: Core's non-paginated `RemoteResyncReason::Reconnected` / `Lagged`
+                // merges snapshots into its existing `view.items_by_seq` and emits the cumulative
+                // item set (which may STILL contain previously isolated non-adjacent old pages like
                 // `1..=40`). NEVER clear `isolated_remote_history_seqs` unless the gap is
-                // contiguously bridged; filter BOTH `ui.model` and `observer_clone` consistently!
-                let (prev_has_older, prev_has_newer, prev_total) = {
+                // contiguously bridged; filter BOTH `ui.model` and `observer_clone` consistently,
+                // and record any newly landed sequences against active remote pagination slots!
+                let (prev_has_older, prev_has_newer, prev_total, before_non_page_seqs) = {
                     let model = ui.model.borrow();
                     model
                         .active_remote_thread
@@ -3398,9 +3492,10 @@ pub fn reduce(
                                 v.thread.has_older_history,
                                 v.thread.has_newer_history,
                                 v.thread.total_transcript_items,
+                                v.items_by_seq.keys().copied().collect::<BTreeSet<i64>>(),
                             )
                         })
-                        .unwrap_or((false, false, 0))
+                        .unwrap_or_else(|| (false, false, 0, BTreeSet::new()))
                 };
                 let raw_items_len = items.len();
                 let event_total = thread
@@ -3506,15 +3601,37 @@ pub fn reduce(
                         }
                     }
                 }
-                let active_sw = ui
-                    .model
-                    .borrow()
-                    .active_remote_thread
-                    .as_ref()
-                    .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
-                    .and_then(|v| {
-                        (!v.shared_workspace_id.is_empty()).then(|| v.shared_workspace_id.clone())
-                    });
+                let (active_sw, newly_landed_non_page_seqs) = {
+                    let model = ui.model.borrow();
+                    model
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+                        .map(|v| {
+                            let sw = (!v.shared_workspace_id.is_empty())
+                                .then(|| v.shared_workspace_id.clone());
+                            let newly: BTreeSet<i64> = if applied {
+                                v.items_by_seq
+                                    .keys()
+                                    .copied()
+                                    .filter(|s| !before_non_page_seqs.contains(s))
+                                    .collect()
+                            } else {
+                                BTreeSet::new()
+                            };
+                            (sw, newly)
+                        })
+                        .unwrap_or_else(|| (None, BTreeSet::new()))
+                };
+                if applied && !newly_landed_non_page_seqs.is_empty() {
+                    ui.page_coordinator
+                        .borrow_mut()
+                        .record_remote_slot_prefilled_seqs(
+                            &host_id,
+                            &thread_id,
+                            &newly_landed_non_page_seqs,
+                        );
+                }
                 if applied {
                     let _ = ui.clear_thread_needs_page_reload(&origin, &thread_id);
                     dirty.mark_thread_list_rebuild(origin.clone(), thread_id.clone());
@@ -3808,19 +3925,16 @@ pub fn reduce(
             if let Some(item_id) = real_item_id {
                 dirty.mark_row_meta(RowKey::remote(host_id.clone(), thread_id.clone(), item_id));
             }
-            if ui.clear_interaction_submissions_matching(
-                Some(&host_id),
+            // K03 + M06: single-writer 1:1 network responsibility conservation — one
+            // `RemoteInteractionResolved` event retires at most ONE network attempt (either the
+            // active accepted attempt OR, strictly when none was active, the earliest matching
+            // unobserved attempt).
+            if ui.settle_remote_interaction_resolved(
+                &host_id,
                 resolved_sw.as_deref(),
                 &thread_id,
                 &interaction_id,
-            ) > 0
-            {
-                dirty.transient = true;
-            }
-            // K03: single-writer exact `interaction_id` retirement for previously snapshot-removed
-            // protected remote writes; unrelated successes leave other unobserved RPC IDs intact.
-            if ui.acknowledge_remote_interaction_rpc_resolved(&host_id, &thread_id, &interaction_id)
-            {
+            ) {
                 dirty.transient = true;
             }
             if !ui.has_accepted_remote_interaction_in_flight(&host_id, &thread_id) {
@@ -4310,9 +4424,20 @@ pub fn reduce(
                 dirty.overlay = true;
                 dirty.transient = true;
             }
-            // E04: reclaim oldest orphan solicited hydration permit on `HydratePinnedThreads` error.
+            // E04 + N11: reclaim solicited hydration permit strictly according to PumpDriver's
+            // FIFO-front classification (NEVER touch `UiStore` solicited permits when the front
+            // was a `Recovery` batch; retain legacy front fallback only for direct `reduce()` tests).
             if base_op == "HydratePinnedThreads" {
-                ui.reclaim_front_solicited_hydrate_permit();
+                let pump_err_owner = ui
+                    .transient
+                    .borrow_mut()
+                    .current_frame_hydrate_error_classified_by_pump
+                    .take();
+                match pump_err_owner {
+                    Some(Some(ticket)) => ui.remove_solicited_hydrate_permit_completely(ticket),
+                    Some(None) => {}
+                    None => ui.reclaim_front_solicited_hydrate_permit(),
+                }
             }
             // P1-07 / B03 / C04 / C05 / E06: SOLE attribution entry point for approval AND question
             // Core errors. Considers ONLY Core-accepted in-flight attempts (never queued-unaccepted).

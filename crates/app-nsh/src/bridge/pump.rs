@@ -1098,19 +1098,39 @@ impl PumpDriver {
                     _ => None,
                 };
                 if matches!(&other, CoreEvent::PinnedThreadsHydrated { .. }) {
-                    // E04 + G03 + I02: hand the exact classifier-matched `(ticket, covered_thread_ids)`
-                    // and partial/absent/unconfirmed recovery hydration metadata to `reduce()` so
-                    // reducer and RecoveryCoordinator share one authoritative owner.
+                    // E04 + G03 + I02 + M02 + M03 + M04: hand the exact classifier-matched
+                    // `(ticket, covered_thread_ids)`, confirmed-absent/followup metadata, and
+                    // `classified_by_pump = true` to `reduce()` so reducer NEVER falls back to
+                    // `UiStore`'s bare permit matcher and both layers stay 100% synchronized.
                     let matched_permit = self.recovery.take_last_matched_hydrate_permit();
+                    let confirmed_absent_ids =
+                        self.recovery.take_last_hydrate_confirmed_absent_ids();
+                    let followup_ids = self.recovery.take_last_hydrate_followup_ids();
                     let is_partial_recovery = self.recovery.is_last_recovery_hydrate_partial();
                     let is_unconfirmed_exit =
                         self.recovery.is_last_recovery_hydrate_unconfirmed_exit();
                     let recovery_absent_ids = self.recovery.take_last_recovery_hydrate_absent_ids();
                     let mut tr = ui.transient.borrow_mut();
                     tr.current_frame_matched_hydrate_permit = matched_permit;
+                    tr.current_frame_hydrate_classified_by_pump = true;
+                    tr.current_frame_hydrate_confirmed_absent_ids = confirmed_absent_ids;
+                    tr.current_frame_hydrate_followup_ids = followup_ids;
                     tr.current_frame_partial_recovery_hydrate = is_partial_recovery;
                     tr.current_frame_recovery_unconfirmed_exit = is_unconfirmed_exit;
                     tr.current_frame_recovery_absent_ids = recovery_absent_ids;
+                }
+                let mut pump_classified_hydrate_error: Option<Option<u64>> = None;
+                if let CoreEvent::Error { operation, .. } = &other
+                    && super::recovery::parse_operation_and_target(operation).0
+                        == "HydratePinnedThreads"
+                {
+                    // N11: classify and pop strictly ONE FIFO-front hydrate batch BEFORE `reduce()`
+                    // so `reducer` and `InBandRecoveryAdvance::Failure` share one exact owner.
+                    let popped_solicited = self.recovery.classify_and_pop_front_hydrate_error();
+                    pump_classified_hydrate_error = Some(popped_solicited);
+                    ui.transient
+                        .borrow_mut()
+                        .current_frame_hydrate_error_classified_by_pump = Some(popped_solicited);
                 }
                 let effects_before = effects.len();
                 reduce(ui, other, dirty, effects);
@@ -1289,20 +1309,8 @@ impl PumpDriver {
                             sync_deferred_page_reload_and_promote(ui, &self.recovery, outcome);
                         }
                         InBandRecoveryAdvance::Failure { operation, message } => {
-                            let is_hydrate_err =
-                                super::recovery::parse_operation_and_target(&operation).0
-                                    == "HydratePinnedThreads";
-                            let handled_solicited_err = if is_hydrate_err {
-                                if !self.recovery.is_recovering() {
-                                    self.recovery.reclaim_front_solicited_idle_hydrate_permit();
-                                    false
-                                } else {
-                                    self.recovery
-                                        .reclaim_front_in_flight_solicited_hydrate_if_front()
-                                }
-                            } else {
-                                false
-                            };
+                            let handled_solicited_err =
+                                matches!(pump_classified_hydrate_error, Some(Some(_)));
                             if !handled_solicited_err {
                                 let isolated = self.recovery.isolated_targets();
                                 if let Some(err) =
@@ -1670,6 +1678,7 @@ fn reset_in_flight_reads_on_lagged(
             lost_pages.extend(coord.remote_queued_pages.drain(..));
             coord.remote_duplicate_twin_counts.clear();
             coord.isolated_remote_history_seqs.clear();
+            coord.clear_all_remote_slot_prefilled_seqs();
             coord.last_error =
                 Some("事件通道 Lagged 溢出，已暂停读后继直至恢复快照确认".to_owned());
             coord.fence_notice_active = true;
@@ -6149,8 +6158,33 @@ mod wave2b_r2_tests {
                     ),
                     "J11: newly invalidated generation must still be rejected as invalid"
                 );
-                // L10: backfilling an older generation in a full table must evict a strictly
-                // older generation (`*g < generation`), never a newer entry in the same group.
+                // L10 + N09: backfilling an absent out-of-order generation into a full 256-entry
+                // table must genuinely evict the oldest strictly older entry (`2`) in the same
+                // group while preserving newer entries, and when all same-group entries are newer
+                // than the inserted generation it must evict the oldest cross-group older entry.
+                coord.invalidated_generations.clear();
+                coord.transcript_older_generation = 600;
+                coord.transcript_older_min_valid_gen = 1;
+                coord.inspector_older_generation = 600;
+                coord.inspector_older_min_valid_gen = 1;
+                for g in (1..=257u64).map(|i| i * 2).filter(|&g| g != 100) {
+                    coord.record_invalidated_generation(
+                        PageConsumer::Transcript,
+                        PageDirection::Older,
+                        g,
+                    );
+                }
+                assert_eq!(coord.invalidated_generations.len(), 256);
+                assert!(coord.is_generation_valid(
+                    PageConsumer::Transcript,
+                    PageDirection::Older,
+                    100
+                ));
+                assert!(!coord.is_generation_valid(
+                    PageConsumer::Transcript,
+                    PageDirection::Older,
+                    2
+                ));
                 coord.record_invalidated_generation(
                     PageConsumer::Transcript,
                     PageDirection::Older,
@@ -6158,21 +6192,56 @@ mod wave2b_r2_tests {
                 );
                 assert_eq!(coord.invalidated_generations.len(), 256);
                 assert!(
-                    coord.invalidated_generations.contains(&(
-                        PageConsumer::Transcript,
-                        PageDirection::Older,
-                        100
-                    )),
-                    "L10: backfilled generation 100 must be retained"
+                    !coord.is_generation_valid(PageConsumer::Transcript, PageDirection::Older, 100),
+                    "N09: backfilled missing generation 100 must be recorded and invalidated"
                 );
                 assert!(
-                    coord.invalidated_generations.contains(&(
+                    coord.is_generation_valid(PageConsumer::Transcript, PageDirection::Older, 2),
+                    "N09: oldest strictly older same-group victim 2 must be evicted"
+                );
+                assert!(
+                    !coord.is_generation_valid(PageConsumer::Transcript, PageDirection::Older, 514),
+                    "N09: newer generation 514 must not be evicted when older entries exist"
+                );
+                // N09 cross-group fallback: all same-group entries > 100, cross-group victim 50 < 100.
+                coord.invalidated_generations.clear();
+                for g in 200..455u64 {
+                    coord.record_invalidated_generation(
                         PageConsumer::Transcript,
                         PageDirection::Older,
-                        300
-                    )),
-                    "L10: newer generation 300 must not be evicted when older entries exist"
+                        g,
+                    );
+                }
+                coord.record_invalidated_generation(
+                    PageConsumer::LibraryInspector,
+                    PageDirection::Older,
+                    50,
                 );
+                assert_eq!(coord.invalidated_generations.len(), 256);
+                coord.record_invalidated_generation(
+                    PageConsumer::Transcript,
+                    PageDirection::Older,
+                    100,
+                );
+                assert_eq!(coord.invalidated_generations.len(), 256);
+                assert!(!coord.is_generation_valid(
+                    PageConsumer::Transcript,
+                    PageDirection::Older,
+                    100
+                ));
+                assert!(
+                    coord.is_generation_valid(
+                        PageConsumer::LibraryInspector,
+                        PageDirection::Older,
+                        50
+                    ),
+                    "N09: cross-group older victim 50 must be evicted when all same-group entries > 100"
+                );
+                assert!(!coord.is_generation_valid(
+                    PageConsumer::Transcript,
+                    PageDirection::Older,
+                    200
+                ));
                 for idx in 0..40usize {
                     let h = format!("peer-h10-{idx:02}");
                     let t = format!("thr-h10-{idx:02}");

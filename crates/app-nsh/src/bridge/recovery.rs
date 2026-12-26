@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use workbench_core::command::{CoreEvent, EventSeqGuard, UiCommand};
-use workbench_core::model::{DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE};
+use workbench_core::model::{
+    DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, ThreadSummary,
+};
 use workbench_core::peer::RemoteThreadViewUpdate;
 
 use crate::store::SolicitedHydratePermit;
@@ -38,6 +40,13 @@ pub const MAX_CONFIRM_REFETCHES_PER_STAGE: usize = MAX_STALE_DRAIN_PER_STAGE;
 pub const MAX_CORE_HYDRATE_ROOT_BATCH: usize = 256;
 /// Bounded maximum partial non-empty recovery hydration refetches before conservative exit (`I02`).
 pub const MAX_PARTIAL_HYDRATE_REFETCHES: usize = 16;
+/// Bounded capacity for multi-root hydrate batches popped early by an ambiguous single-item reply
+/// (`M03`, `M04`: absorbs the real `threads.len() >= 2` reply without touching the new FIFO front).
+const MAX_AMBIGUOUS_SINGLE_POPPED_BATCHES: usize = 8;
+/// Bounded maximum follow-up queries chained from ambiguous single-item solicited replies (`M04`).
+const MAX_SOLICITED_HYDRATE_FOLLOWUPS: u8 = 4;
+/// Bounded capacity for tracked solicited follow-up depth counters (`M04`).
+const MAX_SOLICITED_FOLLOWUP_TRACKED_TICKETS: usize = 64;
 
 /// Per-subscription bridge metrics required by `WO-200 §6.3`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -253,6 +262,14 @@ pub enum InFlightHydrateBatch {
     },
 }
 
+/// Owner tag for a multi-root batch (`queried_ids.len() >= 2`) popped on an ambiguous single-item
+/// `PinnedThreadsHydrated` (`threads.len() == 1`) reply (`M03`, `M04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AmbiguousBatchOwner {
+    Recovery { generation: u64 },
+    Solicited { ticket: u64 },
+}
+
 /// Active single-flight recovery stage following a `SubscriberFrame::Lagged` or forward gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryStage {
@@ -351,6 +368,19 @@ pub struct RecoveryCoordinator {
     /// Strictly FIFO queue of Core-accepted `HydratePinnedThreads` commands (both recovery chunks
     /// and solicited reconcile reads accepted mid-recovery) awaiting replies (`K02`).
     accepted_in_flight_hydrate_batches: VecDeque<InFlightHydrateBatch>,
+    /// Bounded history of multi-root batches (`queried_ids.len() >= 2`) popped by a single-item
+    /// reply (`threads.len() == 1`), so if that single item was a bypass delegation summary, the
+    /// real `threads.len() >= 2` reply is attributed here without disturbing the new FIFO front
+    /// (`M03`, `M04`).
+    ambiguous_single_popped_batches: VecDeque<(AmbiguousBatchOwner, BTreeSet<String>)>,
+    /// Queried local thread IDs confirmed absent/archived by the current solicited
+    /// `PinnedThreadsHydrated` frame (`M04`: empty reply or `threads.len() >= 2` partial reply).
+    last_hydrate_confirmed_absent_ids: Vec<String>,
+    /// Bounded follow-up query `(ticket, unseen_ids)` emitted when a multi-root solicited
+    /// `HydratePinnedThreads` receives an ambiguous single-item reply (`M04`).
+    last_hydrate_followup_ids: Option<(u64, Vec<String>)>,
+    /// Bounded follow-up chain depth per solicited ticket (capped at `MAX_SOLICITED_HYDRATE_FOLLOWUPS`, `M04`).
+    solicited_followup_counts: BTreeMap<u64, u8>,
     /// Cross-chunk list of expected local IDs provably confirmed absent/archived by `threads.is_empty()` (`I02`).
     accumulated_recovery_absent_ids: Vec<String>,
     /// Number of bounded partial non-empty recovery hydration refetches issued in this stage (`I02`).
@@ -404,6 +434,10 @@ impl Default for RecoveryCoordinator {
             requested_recovery_hydrate_ids: BTreeSet::new(),
             pending_dispatch_recovery_hydrate_batches: VecDeque::new(),
             accepted_in_flight_hydrate_batches: VecDeque::new(),
+            ambiguous_single_popped_batches: VecDeque::new(),
+            last_hydrate_confirmed_absent_ids: Vec::new(),
+            last_hydrate_followup_ids: None,
+            solicited_followup_counts: BTreeMap::new(),
             accumulated_recovery_absent_ids: Vec::new(),
             recovery_hydrate_partial_refetch_count: 0,
             last_recovery_hydrate_partial: false,
@@ -656,33 +690,153 @@ impl RecoveryCoordinator {
         }
     }
 
-    fn sync_solicited_in_flight_after_idle_consume(
+    fn batch_can_produce_threads(
+        queried_ids: &BTreeSet<String>,
+        threads: &[ThreadSummary],
+    ) -> bool {
+        if queried_ids.is_empty() || threads.is_empty() {
+            return false;
+        }
+        let any_hit = threads.iter().any(|t| queried_ids.contains(&t.id));
+        let all_roots_in_query = threads
+            .iter()
+            .filter(|t| t.parent_thread_id.is_none())
+            .all(|t| queried_ids.contains(&t.id));
+        any_hit && all_roots_in_query
+    }
+
+    fn record_ambiguous_single_popped_batch(
+        &mut self,
+        owner: AmbiguousBatchOwner,
+        queried_ids: BTreeSet<String>,
+    ) {
+        if queried_ids.len() < 2 {
+            return;
+        }
+        while self.ambiguous_single_popped_batches.len() >= MAX_AMBIGUOUS_SINGLE_POPPED_BATCHES {
+            let _ = self.ambiguous_single_popped_batches.pop_front();
+        }
+        self.ambiguous_single_popped_batches
+            .push_back((owner, queried_ids));
+    }
+
+    fn settle_solicited_batch_empty(&mut self, ticket: u64, queried_ids: BTreeSet<String>) {
+        self.remove_solicited_ticket_from_idle_queues(ticket);
+        self.solicited_followup_counts.remove(&ticket);
+        self.ambiguous_single_popped_batches.retain(|(owner, _)| {
+            !matches!(owner, AmbiguousBatchOwner::Solicited { ticket: t } if *t == ticket)
+        });
+        self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
+        self.last_matched_hydrate_permit = Some((ticket, BTreeSet::new()));
+        self.last_hydrate_confirmed_absent_ids = queried_ids.into_iter().collect();
+    }
+
+    fn settle_solicited_batch_multi(
         &mut self,
         ticket: u64,
-        covered: Option<&BTreeSet<String>>,
+        queried_ids: BTreeSet<String>,
+        threads: &[ThreadSummary],
     ) {
-        let Some(pos) = self.accepted_in_flight_hydrate_batches.iter().position(
-            |b| matches!(b, InFlightHydrateBatch::Solicited { ticket: t, .. } if *t == ticket),
-        ) else {
-            return;
-        };
-        let remove_entry = match covered {
-            None => true,
-            Some(ids) => {
-                if let Some(InFlightHydrateBatch::Solicited { queried_ids, .. }) =
-                    self.accepted_in_flight_hydrate_batches.get_mut(pos)
+        self.remove_solicited_ticket_from_idle_queues(ticket);
+        self.solicited_followup_counts.remove(&ticket);
+        self.ambiguous_single_popped_batches.retain(|(owner, _)| {
+            !matches!(owner, AmbiguousBatchOwner::Solicited { ticket: t } if *t == ticket)
+        });
+        let hydrated_ids: BTreeSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+        let covered: BTreeSet<String> = queried_ids
+            .iter()
+            .filter(|id| hydrated_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let confirmed_absent: Vec<String> = queried_ids
+            .into_iter()
+            .filter(|id| !hydrated_ids.contains(id.as_str()))
+            .collect();
+        self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
+        self.last_matched_hydrate_permit = Some((ticket, covered));
+        self.last_hydrate_confirmed_absent_ids = confirmed_absent;
+    }
+
+    fn settle_solicited_batch_single(
+        &mut self,
+        ticket: u64,
+        queried_ids: BTreeSet<String>,
+        hit_id: &str,
+    ) {
+        self.remove_solicited_ticket_from_idle_queues(ticket);
+        let unseen: Vec<String> = queried_ids
+            .iter()
+            .filter(|id| id.as_str() != hit_id)
+            .cloned()
+            .collect();
+        if !unseen.is_empty() {
+            self.record_ambiguous_single_popped_batch(
+                AmbiguousBatchOwner::Solicited { ticket },
+                queried_ids,
+            );
+            let count = self
+                .solicited_followup_counts
+                .get(&ticket)
+                .copied()
+                .unwrap_or(0);
+            if count < MAX_SOLICITED_HYDRATE_FOLLOWUPS {
+                while self.solicited_followup_counts.len() >= MAX_SOLICITED_FOLLOWUP_TRACKED_TICKETS
+                    && !self.solicited_followup_counts.contains_key(&ticket)
                 {
-                    for id in ids {
-                        queried_ids.remove(id);
-                    }
-                    queried_ids.is_empty()
-                } else {
-                    false
+                    let _ = self.solicited_followup_counts.pop_first();
                 }
+                self.solicited_followup_counts
+                    .insert(ticket, count.saturating_add(1));
+                self.last_hydrate_followup_ids = Some((ticket, unseen));
             }
-        };
-        if remove_entry {
-            self.accepted_in_flight_hydrate_batches.remove(pos);
+        } else {
+            self.solicited_followup_counts.remove(&ticket);
+        }
+        let mut covered = BTreeSet::new();
+        covered.insert(hit_id.to_owned());
+        self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
+        self.last_matched_hydrate_permit = Some((ticket, covered));
+    }
+
+    fn apply_recovery_hydrated_threads(&mut self, generation: u64, threads: &[ThreadSummary]) {
+        if !self.expected_recovery_hydrate_ids.is_empty() {
+            for t in threads {
+                self.expected_recovery_hydrate_ids.remove(&t.id);
+                self.requested_recovery_hydrate_ids.remove(&t.id);
+            }
+            if self.expected_recovery_hydrate_ids.is_empty() {
+                self.last_recovery_hydrate_absent_ids =
+                    std::mem::take(&mut self.accumulated_recovery_absent_ids);
+                self.last_recovery_hydrate_partial = false;
+            } else if self.has_in_flight_recovery_hydrate_covering_expected(generation) {
+                // K02: an in-flight recovery chunk still covers remaining expected roots —
+                // stay in `AwaitingPinnedHydration` without emitting a duplicate chunk or
+                // burning partial refetch budget!
+                self.last_recovery_hydrate_partial = true;
+            } else if self.recovery_hydrate_partial_refetch_count < MAX_PARTIAL_HYDRATE_REFETCHES {
+                self.recovery_hydrate_partial_refetch_count = self
+                    .recovery_hydrate_partial_refetch_count
+                    .saturating_add(1);
+                self.last_recovery_hydrate_partial = true;
+            } else {
+                // I02 + L12: bounded refetch cap reached without proving remaining targets
+                // absent — exit conservatively while keeping unconfirmed caches, tabs,
+                // and uncertain locks intact (flush ONLY previously empty-confirmed IDs).
+                self.last_recovery_hydrate_absent_ids =
+                    std::mem::take(&mut self.accumulated_recovery_absent_ids);
+                self.expected_recovery_hydrate_ids.clear();
+                self.requested_recovery_hydrate_ids.clear();
+                self.pending_dispatch_recovery_hydrate_batches.clear();
+                self.accepted_in_flight_hydrate_batches
+                    .retain(|b| matches!(b, InFlightHydrateBatch::Solicited { .. }));
+                self.ambiguous_single_popped_batches
+                    .retain(|(owner, _)| matches!(owner, AmbiguousBatchOwner::Solicited { .. }));
+                self.last_recovery_hydrate_partial = false;
+                self.last_recovery_hydrate_unconfirmed_exit = true;
+            }
+        } else if !self.accumulated_recovery_absent_ids.is_empty() {
+            self.last_recovery_hydrate_absent_ids =
+                std::mem::take(&mut self.accumulated_recovery_absent_ids);
         }
     }
 
@@ -692,30 +846,73 @@ impl RecoveryCoordinator {
     }
 
     /// Consumes the matched `(ticket, covered_thread_ids)` of the most recently accepted solicited
-    /// `Idle` `PinnedThreadsHydrated` frame (`E04`).
+    /// `PinnedThreadsHydrated` frame (`E04`, `M02`, `M03`, `M04`).
     pub fn take_last_matched_hydrate_permit(&mut self) -> Option<(u64, BTreeSet<String>)> {
         self.last_matched_hydrate_permit.take()
     }
 
-    /// Reclaims the oldest orphan solicited `Idle` hydration permit on `Error("HydratePinnedThreads")` (`E04`, `K02`).
-    pub fn reclaim_front_solicited_idle_hydrate_permit(&mut self) {
-        if let Some(permit) = self.solicited_idle_hydrate_permits.pop_front() {
-            if let Some(tpos) = self
-                .solicited_idle_hydrate_tickets
-                .iter()
-                .position(|&t| t == permit.ticket)
-            {
-                self.solicited_idle_hydrate_tickets.remove(tpos);
+    /// Consumes the queried local thread IDs confirmed absent/archived by the current solicited
+    /// `PinnedThreadsHydrated` frame (`M04`).
+    pub fn take_last_hydrate_confirmed_absent_ids(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.last_hydrate_confirmed_absent_ids)
+    }
+
+    /// Consumes any bounded follow-up `(ticket, unseen_ids)` emitted for an ambiguous single-item
+    /// solicited reply (`M04`).
+    pub fn take_last_hydrate_followup_ids(&mut self) -> Option<(u64, Vec<String>)> {
+        self.last_hydrate_followup_ids.take()
+    }
+
+    /// Classifies an incoming `Error("HydratePinnedThreads")` strictly against the FIFO front of
+    /// Core-accepted in-flight hydrate batches (`N11`):
+    /// - Returns `Some(ticket)` if the FIFO front was `Solicited(ticket)` (pops it from both
+    ///   `accepted_in_flight_hydrate_batches` and `solicited_idle_hydrate_*` queues).
+    /// - Returns `None` if the FIFO front was `Recovery` (pops that `Recovery` batch only, leaving
+    ///   all queued `Solicited` batches untouched!) or if no accepted batch existed.
+    pub fn classify_and_pop_front_hydrate_error(&mut self) -> Option<u64> {
+        if let Some(front) = self.accepted_in_flight_hydrate_batches.pop_front() {
+            match front {
+                InFlightHydrateBatch::Solicited { ticket, .. } => {
+                    self.remove_solicited_ticket_from_idle_queues(ticket);
+                    self.solicited_followup_counts.remove(&ticket);
+                    self.ambiguous_single_popped_batches.retain(|(owner, _)| {
+                        !matches!(owner, AmbiguousBatchOwner::Solicited { ticket: t } if *t == ticket)
+                    });
+                    return Some(ticket);
+                }
+                InFlightHydrateBatch::Recovery { .. } => {
+                    return None;
+                }
             }
-            self.sync_solicited_in_flight_after_idle_consume(permit.ticket, None);
-        } else if let Some(ticket) = self.solicited_idle_hydrate_tickets.pop_front() {
-            self.sync_solicited_in_flight_after_idle_consume(ticket, None);
         }
+        if !self.is_recovering() {
+            if let Some(permit) = self.solicited_idle_hydrate_permits.pop_front() {
+                if let Some(tpos) = self
+                    .solicited_idle_hydrate_tickets
+                    .iter()
+                    .position(|&t| t == permit.ticket)
+                {
+                    self.solicited_idle_hydrate_tickets.remove(tpos);
+                }
+                self.solicited_followup_counts.remove(&permit.ticket);
+                return Some(permit.ticket);
+            }
+            if let Some(ticket) = self.solicited_idle_hydrate_tickets.pop_front() {
+                self.solicited_followup_counts.remove(&ticket);
+                return Some(ticket);
+            }
+        }
+        None
+    }
+
+    /// Reclaims the oldest orphan solicited `Idle` hydration permit on `Error("HydratePinnedThreads")` (`E04`, `K02`, `N11`).
+    pub fn reclaim_front_solicited_idle_hydrate_permit(&mut self) {
+        let _ = self.classify_and_pop_front_hydrate_error();
     }
 
     /// If currently recovering and the front Core-accepted in-flight `HydratePinnedThreads` batch
     /// is a non-recovery `Solicited` read, reclaims it and returns `true` so a solicited error
-    /// never aborts active recovery (`K02`).
+    /// never aborts active recovery (`K02`, `N11`).
     pub fn reclaim_front_in_flight_solicited_hydrate_if_front(&mut self) -> bool {
         if !matches!(
             self.accepted_in_flight_hydrate_batches.front(),
@@ -723,13 +920,7 @@ impl RecoveryCoordinator {
         ) {
             return false;
         }
-        if let Some(InFlightHydrateBatch::Solicited { ticket, .. }) =
-            self.accepted_in_flight_hydrate_batches.pop_front()
-        {
-            self.remove_solicited_ticket_from_idle_queues(ticket);
-            return true;
-        }
-        false
+        self.classify_and_pop_front_hydrate_error().is_some()
     }
 
     #[cfg(test)]
@@ -857,8 +1048,13 @@ impl RecoveryCoordinator {
         self.solicited_idle_hydrate_permits.clear();
         self.accepted_in_flight_hydrate_batches
             .retain(|b| !matches!(b, InFlightHydrateBatch::Solicited { .. }));
+        self.ambiguous_single_popped_batches
+            .retain(|(owner, _)| !matches!(owner, AmbiguousBatchOwner::Solicited { .. }));
+        self.solicited_followup_counts.clear();
         self.last_accepted_hydrate_reconcile_ticket = None;
         self.last_matched_hydrate_permit = None;
+        self.last_hydrate_confirmed_absent_ids.clear();
+        self.last_hydrate_followup_ids = None;
     }
 
     fn note_superseded_in_flight(&mut self, supersede_hydrates: bool) {
@@ -1059,94 +1255,152 @@ impl RecoveryCoordinator {
                 }
                 CoreEvent::PinnedThreadsHydrated { threads } => {
                     self.last_matched_hydrate_permit = None;
-                    if !self.solicited_idle_hydrate_permits.is_empty() {
-                        if threads.is_empty() {
-                            if let Some(permit) = self.solicited_idle_hydrate_permits.pop_front() {
-                                if let Some(tpos) = self
-                                    .solicited_idle_hydrate_tickets
-                                    .iter()
-                                    .position(|&t| t == permit.ticket)
-                                {
-                                    self.solicited_idle_hydrate_tickets.remove(tpos);
-                                }
-                                self.sync_solicited_in_flight_after_idle_consume(
-                                    permit.ticket,
-                                    None,
-                                );
-                                self.last_accepted_hydrate_reconcile_ticket = Some(permit.ticket);
-                                self.last_matched_hydrate_permit =
-                                    Some((permit.ticket, permit.remaining_thread_ids));
-                                return RecoveryEventDisposition::Accept;
-                            }
-                        } else {
-                            let hydrated_ids: BTreeSet<&str> =
-                                threads.iter().map(|t| t.id.as_str()).collect();
-                            if let Some(pos) =
-                                self.solicited_idle_hydrate_permits.iter().position(|p| {
-                                    p.remaining_thread_ids
-                                        .iter()
-                                        .any(|id| hydrated_ids.contains(id.as_str()))
-                                })
-                            {
-                                let matched = if let Some(permit) =
-                                    self.solicited_idle_hydrate_permits.get_mut(pos)
-                                {
-                                    let covered: BTreeSet<String> = permit
-                                        .remaining_thread_ids
-                                        .iter()
-                                        .filter(|id| hydrated_ids.contains(id.as_str()))
-                                        .cloned()
-                                        .collect();
-                                    for id in &covered {
-                                        permit.remaining_thread_ids.remove(id);
-                                    }
-                                    Some((
-                                        permit.ticket,
-                                        covered,
-                                        permit.remaining_thread_ids.is_empty(),
-                                    ))
-                                } else {
-                                    None
-                                };
-                                if let Some((ticket, covered, is_empty)) = matched {
-                                    if is_empty {
-                                        self.solicited_idle_hydrate_permits.remove(pos);
-                                        if let Some(tpos) = self
-                                            .solicited_idle_hydrate_tickets
-                                            .iter()
-                                            .position(|&t| t == ticket)
-                                        {
-                                            self.solicited_idle_hydrate_tickets.remove(tpos);
-                                        }
-                                        self.sync_solicited_in_flight_after_idle_consume(
-                                            ticket, None,
-                                        );
-                                    } else {
-                                        self.sync_solicited_in_flight_after_idle_consume(
-                                            ticket,
-                                            Some(&covered),
-                                        );
-                                    }
-                                    self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
-                                    self.last_matched_hydrate_permit = Some((ticket, covered));
-                                    return RecoveryEventDisposition::Accept;
-                                }
-                            }
+                    self.last_accepted_hydrate_reconcile_ticket = None;
+                    self.last_hydrate_confirmed_absent_ids.clear();
+                    self.last_hydrate_followup_ids = None;
+                    self.last_recovery_hydrate_partial = false;
+                    self.last_recovery_hydrate_unconfirmed_exit = false;
+                    self.last_recovery_hydrate_absent_ids.clear();
+
+                    // M03 + M04: strict Core FIFO single-batch consumption in `Idle`.
+                    // Rule A (`len == 0`): strictly pop front 1 physical command.
+                    if threads.is_empty() {
+                        if let Some(InFlightHydrateBatch::Solicited {
+                            ticket,
+                            queried_ids,
+                            ..
+                        }) = self.accepted_in_flight_hydrate_batches.pop_front()
+                        {
+                            self.settle_solicited_batch_empty(ticket, queried_ids);
+                            return RecoveryEventDisposition::Accept;
                         }
-                        // E04: unrelated delegated child thread summary does NOT intersect any
-                        // solicited permit — NEVER pop or consume any permit!
+                        if let Some(permit) = self.solicited_idle_hydrate_permits.pop_front() {
+                            self.settle_solicited_batch_empty(
+                                permit.ticket,
+                                permit.remaining_thread_ids,
+                            );
+                            return RecoveryEventDisposition::Accept;
+                        }
+                        if let Some(ticket) = self.solicited_idle_hydrate_tickets.pop_front() {
+                            self.solicited_followup_counts.remove(&ticket);
+                            self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
+                            self.last_matched_hydrate_permit = Some((ticket, BTreeSet::new()));
+                            return RecoveryEventDisposition::Accept;
+                        }
                         if self.block_unsolicited_idle_hydrate {
-                            RecoveryEventDisposition::DropStale
-                        } else {
-                            self.block_unsolicited_idle_hydrate = true;
-                            RecoveryEventDisposition::Accept
+                            return RecoveryEventDisposition::DropStale;
                         }
-                    } else if let Some(ticket) = self.solicited_idle_hydrate_tickets.pop_front() {
-                        self.sync_solicited_in_flight_after_idle_consume(ticket, None);
-                        self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
-                        let covered: BTreeSet<String> =
-                            threads.iter().map(|t| t.id.clone()).collect();
-                        self.last_matched_hydrate_permit = Some((ticket, covered));
+                        self.block_unsolicited_idle_hydrate = true;
+                        return RecoveryEventDisposition::Accept;
+                    }
+
+                    // Rule B (`len >= 2`): 100% excludes single-item delegation summaries; strictly
+                    // settles ONE physical batch (ambiguous previously-popped multi-root batch if
+                    // front cannot produce `threads`, otherwise FIFO front only — never leaving
+                    // un-dispatched remnants!).
+                    if threads.len() >= 2 {
+                        let front_can_produce = self
+                            .accepted_in_flight_hydrate_batches
+                            .front()
+                            .is_some_and(|b| match b {
+                                InFlightHydrateBatch::Solicited { queried_ids, .. } => {
+                                    Self::batch_can_produce_threads(queried_ids, threads)
+                                }
+                                InFlightHydrateBatch::Recovery { .. } => false,
+                            });
+                        if !front_can_produce
+                            && let Some(pos) = self.ambiguous_single_popped_batches.iter().position(
+                                |(owner, q)| {
+                                    matches!(owner, AmbiguousBatchOwner::Solicited { .. })
+                                        && Self::batch_can_produce_threads(q, threads)
+                                },
+                            )
+                            && let Some((AmbiguousBatchOwner::Solicited { ticket }, prev_q)) =
+                                self.ambiguous_single_popped_batches.remove(pos)
+                        {
+                            self.settle_solicited_batch_multi(ticket, prev_q, threads);
+                            return RecoveryEventDisposition::Accept;
+                        }
+                        if let Some(InFlightHydrateBatch::Solicited {
+                            ticket,
+                            queried_ids,
+                            ..
+                        }) = self.accepted_in_flight_hydrate_batches.pop_front()
+                        {
+                            self.settle_solicited_batch_multi(ticket, queried_ids, threads);
+                            return RecoveryEventDisposition::Accept;
+                        }
+                        if let Some(permit) = self.solicited_idle_hydrate_permits.pop_front() {
+                            self.settle_solicited_batch_multi(
+                                permit.ticket,
+                                permit.remaining_thread_ids,
+                                threads,
+                            );
+                            return RecoveryEventDisposition::Accept;
+                        }
+                        if let Some(ticket) = self.solicited_idle_hydrate_tickets.pop_front() {
+                            self.solicited_followup_counts.remove(&ticket);
+                            self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
+                            let covered: BTreeSet<String> =
+                                threads.iter().map(|t| t.id.clone()).collect();
+                            self.last_matched_hydrate_permit = Some((ticket, covered));
+                            return RecoveryEventDisposition::Accept;
+                        }
+                        if self.block_unsolicited_idle_hydrate {
+                            return RecoveryEventDisposition::DropStale;
+                        }
+                        self.block_unsolicited_idle_hydrate = true;
+                        return RecoveryEventDisposition::Accept;
+                    }
+
+                    // Rule C (`len == 1`, single `[X]`):
+                    let single_id = threads[0].id.as_str();
+                    let front_matches = matches!(
+                        self.accepted_in_flight_hydrate_batches.front(),
+                        Some(InFlightHydrateBatch::Solicited { queried_ids, .. })
+                            if queried_ids.contains(single_id)
+                    );
+                    if front_matches
+                        && let Some(InFlightHydrateBatch::Solicited {
+                            ticket,
+                            queried_ids,
+                            ..
+                        }) = self.accepted_in_flight_hydrate_batches.pop_front()
+                    {
+                        // Rule C2: pop front completely; emit bounded follow-up for any unseen IDs.
+                        self.settle_solicited_batch_single(ticket, queried_ids, single_id);
+                        return RecoveryEventDisposition::Accept;
+                    }
+                    if self.accepted_in_flight_hydrate_batches.is_empty() {
+                        if let Some(ticket) = self.solicited_idle_hydrate_tickets.pop_front() {
+                            self.solicited_followup_counts.remove(&ticket);
+                            self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
+                            let mut covered = BTreeSet::new();
+                            covered.insert(single_id.to_owned());
+                            self.last_matched_hydrate_permit = Some((ticket, covered));
+                            return RecoveryEventDisposition::Accept;
+                        }
+                        if self.block_unsolicited_idle_hydrate {
+                            return RecoveryEventDisposition::DropStale;
+                        }
+                        self.block_unsolicited_idle_hydrate = true;
+                        return RecoveryEventDisposition::Accept;
+                    }
+                    // Rule C1: `[X]` is NOT in front's `queried_ids` -> 100% bypass delegation
+                    // summary! Pop 0 batches; if a later solicited batch mentions `X`, accept for
+                    // model summary refresh only (`last_matched_hydrate_permit == None`).
+                    let later_solicited_mentions_x = self
+                        .accepted_in_flight_hydrate_batches
+                        .iter()
+                        .skip(1)
+                        .any(|b| {
+                            matches!(
+                                b,
+                                InFlightHydrateBatch::Solicited { queried_ids, .. }
+                                    if queried_ids.contains(single_id)
+                            )
+                        });
+                    if later_solicited_mentions_x {
                         RecoveryEventDisposition::Accept
                     } else if self.block_unsolicited_idle_hydrate {
                         RecoveryEventDisposition::DropStale
@@ -1232,14 +1486,18 @@ impl RecoveryCoordinator {
             }
             CoreEvent::PinnedThreadsHydrated { threads } => {
                 self.last_matched_hydrate_permit = None;
+                self.last_accepted_hydrate_reconcile_ticket = None;
+                self.last_hydrate_confirmed_absent_ids.clear();
+                self.last_hydrate_followup_ids = None;
                 self.last_recovery_hydrate_partial = false;
                 self.last_recovery_hydrate_unconfirmed_exit = false;
                 self.last_recovery_hydrate_absent_ids.clear();
                 match self.stage {
                     RecoveryStage::AwaitingInitialState { .. } => {
-                        // K02 cross-stage FIFO: prune any pre-`LoadInitialState` (`after_initial_cmd == false`)
-                        // solicited hydrate that finished before `InitialStateLoaded`, while keeping
-                        // `initial_domain_isolated` active.
+                        // K02 + M03 + M04 cross-stage FIFO: while initial domain is isolated,
+                        // prune strictly at most ONE front pre-`LoadInitialState` (`after_initial_cmd == false`)
+                        // solicited batch that finished ahead of `InitialStateLoaded`, and drop
+                        // without mutating model.
                         if threads.is_empty() {
                             if matches!(
                                 self.accepted_in_flight_hydrate_batches.front(),
@@ -1251,77 +1509,43 @@ impl RecoveryCoordinator {
                                 self.accepted_in_flight_hydrate_batches.pop_front()
                             {
                                 self.remove_solicited_ticket_from_idle_queues(ticket);
+                                self.solicited_followup_counts.remove(&ticket);
+                            }
+                        } else if threads.len() >= 2 {
+                            if matches!(
+                                self.accepted_in_flight_hydrate_batches.front(),
+                                Some(InFlightHydrateBatch::Solicited {
+                                    queried_ids,
+                                    after_initial_cmd: false,
+                                    ..
+                                }) if Self::batch_can_produce_threads(queried_ids, threads)
+                            ) && let Some(InFlightHydrateBatch::Solicited { ticket, .. }) =
+                                self.accepted_in_flight_hydrate_batches.pop_front()
+                            {
+                                self.remove_solicited_ticket_from_idle_queues(ticket);
+                                self.solicited_followup_counts.remove(&ticket);
                             }
                         } else {
-                            let hydrated_ids: BTreeSet<&str> =
-                                threads.iter().map(|t| t.id.as_str()).collect();
-                            if let Some(pos) = self
-                                .accepted_in_flight_hydrate_batches
-                                .iter()
-                                .position(|b| {
-                                    matches!(
-                                        b,
-                                        InFlightHydrateBatch::Solicited {
-                                            queried_ids,
-                                            after_initial_cmd: false,
-                                            ..
-                                        } if queried_ids
-                                            .iter()
-                                            .any(|id| hydrated_ids.contains(id.as_str()))
-                                    )
-                                })
-                            {
-                                let matched = if let Some(InFlightHydrateBatch::Solicited {
-                                    ticket,
+                            let single_id = threads[0].id.as_str();
+                            if matches!(
+                                self.accepted_in_flight_hydrate_batches.front(),
+                                Some(InFlightHydrateBatch::Solicited {
                                     queried_ids,
+                                    after_initial_cmd: false,
                                     ..
-                                }) =
-                                    self.accepted_in_flight_hydrate_batches.get_mut(pos)
-                                {
-                                    let covered: BTreeSet<String> = queried_ids
-                                        .iter()
-                                        .filter(|id| hydrated_ids.contains(id.as_str()))
-                                        .cloned()
-                                        .collect();
-                                    for id in &covered {
-                                        queried_ids.remove(id);
-                                    }
-                                    Some((*ticket, covered, queried_ids.is_empty()))
-                                } else {
-                                    None
-                                };
-                                if let Some((ticket, covered, is_empty)) = matched {
-                                    if is_empty {
-                                        self.accepted_in_flight_hydrate_batches.remove(pos);
-                                        self.remove_solicited_ticket_from_idle_queues(ticket);
-                                    } else if let Some(p_pos) = self
-                                        .solicited_idle_hydrate_permits
-                                        .iter()
-                                        .position(|p| p.ticket == ticket)
-                                    {
-                                        let p_empty = if let Some(p) =
-                                            self.solicited_idle_hydrate_permits.get_mut(p_pos)
-                                        {
-                                            for id in &covered {
-                                                p.remaining_thread_ids.remove(id);
-                                            }
-                                            p.remaining_thread_ids.is_empty()
-                                        } else {
-                                            false
-                                        };
-                                        if p_empty {
-                                            self.remove_solicited_ticket_from_idle_queues(ticket);
-                                        }
-                                    }
-                                }
+                                }) if queried_ids.contains(single_id)
+                            ) && let Some(InFlightHydrateBatch::Solicited { ticket, .. }) =
+                                self.accepted_in_flight_hydrate_batches.pop_front()
+                            {
+                                self.remove_solicited_ticket_from_idle_queues(ticket);
+                                self.solicited_followup_counts.remove(&ticket);
                             }
                         }
                         return RecoveryEventDisposition::DropStale;
                     }
                     RecoveryStage::AwaitingActiveThreadReload { .. } => {
-                        // K02 cross-stage FIFO: settle any in-flight `Solicited` hydrate whose reply
-                        // arrives while waiting on active-thread reload (e.g. async remote open) so
-                        // `Z` unlocks immediately and no dead permit leaks into `Idle`!
+                        // K02 + M03 + M04 cross-stage FIFO: settle strictly ONE front `Solicited`
+                        // hydrate batch whose reply arrives while waiting on active-thread reload!
                         if threads.is_empty() {
                             if matches!(
                                 self.accepted_in_flight_hydrate_batches.front(),
@@ -1332,74 +1556,77 @@ impl RecoveryCoordinator {
                                 ..
                             }) = self.accepted_in_flight_hydrate_batches.pop_front()
                             {
-                                self.remove_solicited_ticket_from_idle_queues(ticket);
-                                self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
-                                self.last_matched_hydrate_permit = Some((ticket, queried_ids));
+                                self.settle_solicited_batch_empty(ticket, queried_ids);
                                 return RecoveryEventDisposition::Accept;
                             }
                             return RecoveryEventDisposition::DropStale;
                         }
-                        let hydrated_ids: BTreeSet<&str> =
-                            threads.iter().map(|t| t.id.as_str()).collect();
-                        if let Some(pos) =
-                            self.accepted_in_flight_hydrate_batches
-                                .iter()
-                                .position(|b| {
-                                    matches!(
-                                        b,
-                                        InFlightHydrateBatch::Solicited { queried_ids, .. }
-                                            if queried_ids
-                                                .iter()
-                                                .any(|id| hydrated_ids.contains(id.as_str()))
-                                    )
-                                })
-                        {
-                            let matched = if let Some(InFlightHydrateBatch::Solicited {
+                        if threads.len() >= 2 {
+                            let front_can_produce = self
+                                .accepted_in_flight_hydrate_batches
+                                .front()
+                                .is_some_and(|b| match b {
+                                    InFlightHydrateBatch::Solicited { queried_ids, .. } => {
+                                        Self::batch_can_produce_threads(queried_ids, threads)
+                                    }
+                                    InFlightHydrateBatch::Recovery { .. } => false,
+                                });
+                            if !front_can_produce
+                                && let Some(pos) = self
+                                    .ambiguous_single_popped_batches
+                                    .iter()
+                                    .position(|(owner, q)| {
+                                        matches!(owner, AmbiguousBatchOwner::Solicited { .. })
+                                            && Self::batch_can_produce_threads(q, threads)
+                                    })
+                                && let Some((AmbiguousBatchOwner::Solicited { ticket }, prev_q)) =
+                                    self.ambiguous_single_popped_batches.remove(pos)
+                            {
+                                self.settle_solicited_batch_multi(ticket, prev_q, threads);
+                                return RecoveryEventDisposition::Accept;
+                            }
+                            if matches!(
+                                self.accepted_in_flight_hydrate_batches.front(),
+                                Some(InFlightHydrateBatch::Solicited { .. })
+                            ) && let Some(InFlightHydrateBatch::Solicited {
                                 ticket,
                                 queried_ids,
                                 ..
-                            }) =
-                                self.accepted_in_flight_hydrate_batches.get_mut(pos)
+                            }) = self.accepted_in_flight_hydrate_batches.pop_front()
                             {
-                                let covered: BTreeSet<String> = queried_ids
-                                    .iter()
-                                    .filter(|id| hydrated_ids.contains(id.as_str()))
-                                    .cloned()
-                                    .collect();
-                                for id in &covered {
-                                    queried_ids.remove(id);
-                                }
-                                Some((*ticket, covered, queried_ids.is_empty()))
-                            } else {
-                                None
-                            };
-                            if let Some((ticket, covered, is_empty)) = matched {
-                                if is_empty {
-                                    self.accepted_in_flight_hydrate_batches.remove(pos);
-                                    self.remove_solicited_ticket_from_idle_queues(ticket);
-                                } else if let Some(p_pos) = self
-                                    .solicited_idle_hydrate_permits
-                                    .iter()
-                                    .position(|p| p.ticket == ticket)
-                                {
-                                    let p_empty = if let Some(p) =
-                                        self.solicited_idle_hydrate_permits.get_mut(p_pos)
-                                    {
-                                        for id in &covered {
-                                            p.remaining_thread_ids.remove(id);
-                                        }
-                                        p.remaining_thread_ids.is_empty()
-                                    } else {
-                                        false
-                                    };
-                                    if p_empty {
-                                        self.remove_solicited_ticket_from_idle_queues(ticket);
-                                    }
-                                }
-                                self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
-                                self.last_matched_hydrate_permit = Some((ticket, covered));
+                                self.settle_solicited_batch_multi(ticket, queried_ids, threads);
                                 return RecoveryEventDisposition::Accept;
                             }
+                            return RecoveryEventDisposition::DropStale;
+                        }
+                        // Rule C (`len == 1`, single `[X]`):
+                        let single_id = threads[0].id.as_str();
+                        if matches!(
+                            self.accepted_in_flight_hydrate_batches.front(),
+                            Some(InFlightHydrateBatch::Solicited { queried_ids, .. })
+                                if queried_ids.contains(single_id)
+                        ) && let Some(InFlightHydrateBatch::Solicited {
+                            ticket,
+                            queried_ids,
+                            ..
+                        }) = self.accepted_in_flight_hydrate_batches.pop_front()
+                        {
+                            self.settle_solicited_batch_single(ticket, queried_ids, single_id);
+                            return RecoveryEventDisposition::Accept;
+                        }
+                        let later_solicited_mentions_x = self
+                            .accepted_in_flight_hydrate_batches
+                            .iter()
+                            .skip(1)
+                            .any(|b| {
+                                matches!(
+                                    b,
+                                    InFlightHydrateBatch::Solicited { queried_ids, .. }
+                                        if queried_ids.contains(single_id)
+                                )
+                            });
+                        if later_solicited_mentions_x {
+                            return RecoveryEventDisposition::Accept;
                         }
                         return RecoveryEventDisposition::DropStale;
                     }
@@ -1409,119 +1636,312 @@ impl RecoveryCoordinator {
                 let RecoveryStage::AwaitingPinnedHydration { generation, .. } = self.stage else {
                     return RecoveryEventDisposition::DropStale;
                 };
-                let hydrated_ids: BTreeSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
-                let intersects_solicited = !hydrated_ids.is_empty()
-                    && self.accepted_in_flight_hydrate_batches.iter().any(|b| {
-                        matches!(
-                            b,
-                            InFlightHydrateBatch::Solicited { queried_ids, .. }
-                                if queried_ids.iter().any(|id| hydrated_ids.contains(id.as_str()))
-                        )
-                    });
-                // E04 + R-213m P1-2 + K02: during `AwaitingPinnedHydration`, ignore unrelated
-                // unsolicited delegated child summaries whose thread IDs intersect NEITHER the
-                // requested/expected recovery hydration sets NOR any accepted solicited reconcile!
-                if !threads.is_empty()
-                    && !intersects_solicited
-                    && (!self.requested_recovery_hydrate_ids.is_empty()
-                        || !self.expected_recovery_hydrate_ids.is_empty())
-                    && threads.iter().all(|t| {
-                        !self.requested_recovery_hydrate_ids.contains(&t.id)
-                            && !self.expected_recovery_hydrate_ids.contains(&t.id)
-                    })
-                {
-                    return RecoveryEventDisposition::DropStale;
-                }
-                // K02 cross-stage FIFO: if a previously accepted `Solicited` hydrate (e.g.
-                // accepted after `LoadInitialState` before `InitialStateLoaded`) replies with `[]`
-                // (or a non-empty payload strictly disjoint from recovery targets) while the new
-                // `Recovery` chunk is still unaccepted/backpressured, settle that `Solicited`
-                // batch immediately without touching recovery state!
-                if threads.is_empty()
-                    && matches!(
-                        self.accepted_in_flight_hydrate_batches.front(),
-                        Some(InFlightHydrateBatch::Solicited { .. })
-                    )
-                    && let Some(InFlightHydrateBatch::Solicited {
-                        ticket,
-                        queried_ids,
-                        ..
-                    }) = self.accepted_in_flight_hydrate_batches.pop_front()
-                {
-                    self.remove_solicited_ticket_from_idle_queues(ticket);
-                    self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
-                    self.last_matched_hydrate_permit = Some((ticket, queried_ids));
-                    self.last_recovery_hydrate_partial = true;
-                    return RecoveryEventDisposition::Accept;
-                }
-                let intersects_recovery_early = !threads.is_empty()
-                    && threads.iter().any(|t| {
-                        self.requested_recovery_hydrate_ids.contains(&t.id)
-                            || self.expected_recovery_hydrate_ids.contains(&t.id)
-                    });
-                if !threads.is_empty()
-                    && intersects_solicited
-                    && !intersects_recovery_early
-                    && let Some(pos) =
-                        self.accepted_in_flight_hydrate_batches
-                            .iter()
-                            .position(|b| {
-                                matches!(
-                                    b,
-                                    InFlightHydrateBatch::Solicited { queried_ids, .. }
-                                        if queried_ids
-                                            .iter()
-                                            .any(|id| hydrated_ids.contains(id.as_str()))
-                                )
-                            })
-                {
-                    let matched = if let Some(InFlightHydrateBatch::Solicited {
-                        ticket,
-                        queried_ids,
-                        ..
-                    }) = self.accepted_in_flight_hydrate_batches.get_mut(pos)
+
+                // M02 + M03 + M04: strict Core FIFO single-batch ownership during `AwaitingPinnedHydration`.
+                // 1. If the FIFO front is an already-accepted `Solicited` batch (e.g. accepted
+                //    after `LoadInitialState` and ahead of `Recovery`), settle strictly that front
+                //    `Solicited` batch even while the new `Recovery` chunk is still backpressured,
+                //    WITHOUT touching `expected_recovery_hydrate_ids` or any queued `Recovery` batch!
+                let front_is_solicited = matches!(
+                    self.accepted_in_flight_hydrate_batches.front(),
+                    Some(InFlightHydrateBatch::Solicited { .. })
+                );
+
+                // Rule A (`len == 0`): 100% physical FIFO front reply.
+                if threads.is_empty() {
+                    if front_is_solicited
+                        && let Some(InFlightHydrateBatch::Solicited {
+                            ticket,
+                            queried_ids,
+                            ..
+                        }) = self.accepted_in_flight_hydrate_batches.pop_front()
                     {
-                        let covered: BTreeSet<String> = queried_ids
-                            .iter()
-                            .filter(|id| hydrated_ids.contains(id.as_str()))
-                            .cloned()
-                            .collect();
-                        for id in &covered {
-                            queried_ids.remove(id);
-                        }
-                        Some((*ticket, covered, queried_ids.is_empty()))
-                    } else {
-                        None
-                    };
-                    if let Some((ticket, covered, is_empty)) = matched {
-                        if is_empty {
-                            self.accepted_in_flight_hydrate_batches.remove(pos);
-                            self.remove_solicited_ticket_from_idle_queues(ticket);
-                        } else if let Some(p_pos) = self
-                            .solicited_idle_hydrate_permits
-                            .iter()
-                            .position(|p| p.ticket == ticket)
-                        {
-                            let p_empty = if let Some(p) =
-                                self.solicited_idle_hydrate_permits.get_mut(p_pos)
-                            {
-                                for id in &covered {
-                                    p.remaining_thread_ids.remove(id);
-                                }
-                                p.remaining_thread_ids.is_empty()
-                            } else {
-                                false
-                            };
-                            if p_empty {
-                                self.remove_solicited_ticket_from_idle_queues(ticket);
-                            }
-                        }
-                        self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
-                        self.last_matched_hydrate_permit = Some((ticket, covered));
+                        self.settle_solicited_batch_empty(ticket, queried_ids);
                         self.last_recovery_hydrate_partial = true;
                         return RecoveryEventDisposition::Accept;
                     }
+                    if unaccepted_in_backpressure {
+                        self.stale_hydrate_to_drain = self.stale_hydrate_to_drain.saturating_sub(1);
+                        return RecoveryEventDisposition::DropStale;
+                    }
+                    if self.stale_hydrate_to_drain > 0 {
+                        self.stale_hydrate_to_drain -= 1;
+                        if matches!(self.stage_command_state, StageCommandState::Accepted { .. })
+                            && self.confirm_refetch_count < MAX_CONFIRM_REFETCHES_PER_STAGE
+                        {
+                            let hydrate_ids: Vec<String> =
+                                if !self.expected_recovery_hydrate_ids.is_empty() {
+                                    self.expected_recovery_hydrate_ids
+                                        .iter()
+                                        .take(MAX_CORE_HYDRATE_ROOT_BATCH)
+                                        .cloned()
+                                        .collect()
+                                } else {
+                                    collect_local_hydration_ids(prefs)
+                                        .into_iter()
+                                        .take(MAX_CORE_HYDRATE_ROOT_BATCH)
+                                        .collect()
+                                };
+                            if !hydrate_ids.is_empty() {
+                                self.pending_dispatch_recovery_hydrate_batches
+                                    .push_back((generation, hydrate_ids.iter().cloned().collect()));
+                                self.confirm_refetch_count =
+                                    self.confirm_refetch_count.saturating_add(1);
+                                self.stage_deadline = Some(Instant::now() + self.stage_timeout);
+                                return RecoveryEventDisposition::DropAmbiguousAndRefetch(
+                                    RecoveryCommand {
+                                        generation,
+                                        target: RecoveryTarget::PinnedHydration,
+                                        command: UiCommand::HydratePinnedThreads {
+                                            thread_ids: hydrate_ids,
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                        return RecoveryEventDisposition::DropStale;
+                    }
+                    let front_batch =
+                        self.accepted_in_flight_hydrate_batches
+                            .pop_front()
+                            .or_else(|| {
+                                self.pending_dispatch_recovery_hydrate_batches
+                                    .pop_front()
+                                    .map(|(g, queried_ids)| InFlightHydrateBatch::Recovery {
+                                        generation: g,
+                                        queried_ids,
+                                    })
+                            });
+                    return match front_batch {
+                        Some(InFlightHydrateBatch::Solicited {
+                            ticket,
+                            queried_ids,
+                            ..
+                        }) => {
+                            self.settle_solicited_batch_empty(ticket, queried_ids);
+                            self.last_recovery_hydrate_partial = true;
+                            RecoveryEventDisposition::Accept
+                        }
+                        Some(InFlightHydrateBatch::Recovery { queried_ids, .. }) => {
+                            let confirmed_batch: Vec<String> = self
+                                .expected_recovery_hydrate_ids
+                                .iter()
+                                .filter(|id| queried_ids.contains(*id))
+                                .cloned()
+                                .collect();
+                            for id in confirmed_batch {
+                                self.expected_recovery_hydrate_ids.remove(&id);
+                                self.requested_recovery_hydrate_ids.remove(&id);
+                                self.accumulated_recovery_absent_ids.push(id);
+                            }
+                            if self.expected_recovery_hydrate_ids.is_empty() {
+                                self.last_recovery_hydrate_absent_ids =
+                                    std::mem::take(&mut self.accumulated_recovery_absent_ids);
+                                self.last_recovery_hydrate_partial = false;
+                            } else {
+                                self.last_recovery_hydrate_partial = true;
+                            }
+                            RecoveryEventDisposition::Accept
+                        }
+                        None => RecoveryEventDisposition::DropStale,
+                    };
                 }
+
+                // Rule B (`len >= 2`): 100% excludes single-item delegation summaries; strictly
+                // settles ONE physical batch (ambiguous previously-popped multi-root batch when
+                // front cannot produce `threads`, otherwise FIFO front ONLY — NEVER consuming a
+                // trailing overlapping `Solicited` or `Recovery` batch!).
+                if threads.len() >= 2 {
+                    let front_can_produce = self
+                        .accepted_in_flight_hydrate_batches
+                        .front()
+                        .map(|b| match b {
+                            InFlightHydrateBatch::Recovery { queried_ids, .. }
+                            | InFlightHydrateBatch::Solicited { queried_ids, .. } => {
+                                Self::batch_can_produce_threads(queried_ids, threads)
+                            }
+                        })
+                        .or_else(|| {
+                            self.pending_dispatch_recovery_hydrate_batches
+                                .front()
+                                .map(|(_, q)| Self::batch_can_produce_threads(q, threads))
+                        })
+                        .unwrap_or(false);
+                    if !front_can_produce {
+                        let recovery_ready =
+                            !unaccepted_in_backpressure && self.stale_hydrate_to_drain == 0;
+                        if let Some(pos) =
+                            self.ambiguous_single_popped_batches
+                                .iter()
+                                .position(|(owner, q)| {
+                                    let owner_ok = match owner {
+                                        AmbiguousBatchOwner::Solicited { .. } => true,
+                                        AmbiguousBatchOwner::Recovery { generation: g } => {
+                                            recovery_ready && *g == generation
+                                        }
+                                    };
+                                    owner_ok && Self::batch_can_produce_threads(q, threads)
+                                })
+                            && let Some((owner, prev_q)) =
+                                self.ambiguous_single_popped_batches.remove(pos)
+                        {
+                            match owner {
+                                AmbiguousBatchOwner::Solicited { ticket } => {
+                                    self.settle_solicited_batch_multi(ticket, prev_q, threads);
+                                    self.last_recovery_hydrate_partial = true;
+                                }
+                                AmbiguousBatchOwner::Recovery { .. } => {
+                                    self.apply_recovery_hydrated_threads(generation, threads);
+                                }
+                            }
+                            return RecoveryEventDisposition::Accept;
+                        }
+                    }
+                    if front_is_solicited
+                        && front_can_produce
+                        && let Some(InFlightHydrateBatch::Solicited {
+                            ticket,
+                            queried_ids,
+                            ..
+                        }) = self.accepted_in_flight_hydrate_batches.pop_front()
+                    {
+                        self.settle_solicited_batch_multi(ticket, queried_ids, threads);
+                        self.last_recovery_hydrate_partial = true;
+                        return RecoveryEventDisposition::Accept;
+                    }
+                    if unaccepted_in_backpressure {
+                        self.stale_hydrate_to_drain = self.stale_hydrate_to_drain.saturating_sub(1);
+                        return RecoveryEventDisposition::DropStale;
+                    }
+                    if self.stale_hydrate_to_drain > 0 {
+                        self.stale_hydrate_to_drain -= 1;
+                        if matches!(self.stage_command_state, StageCommandState::Accepted { .. })
+                            && self.confirm_refetch_count < MAX_CONFIRM_REFETCHES_PER_STAGE
+                        {
+                            let hydrate_ids: Vec<String> =
+                                if !self.expected_recovery_hydrate_ids.is_empty() {
+                                    self.expected_recovery_hydrate_ids
+                                        .iter()
+                                        .take(MAX_CORE_HYDRATE_ROOT_BATCH)
+                                        .cloned()
+                                        .collect()
+                                } else {
+                                    collect_local_hydration_ids(prefs)
+                                        .into_iter()
+                                        .take(MAX_CORE_HYDRATE_ROOT_BATCH)
+                                        .collect()
+                                };
+                            if !hydrate_ids.is_empty() {
+                                self.pending_dispatch_recovery_hydrate_batches
+                                    .push_back((generation, hydrate_ids.iter().cloned().collect()));
+                                self.confirm_refetch_count =
+                                    self.confirm_refetch_count.saturating_add(1);
+                                self.stage_deadline = Some(Instant::now() + self.stage_timeout);
+                                return RecoveryEventDisposition::DropAmbiguousAndRefetch(
+                                    RecoveryCommand {
+                                        generation,
+                                        target: RecoveryTarget::PinnedHydration,
+                                        command: UiCommand::HydratePinnedThreads {
+                                            thread_ids: hydrate_ids,
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                        return RecoveryEventDisposition::DropStale;
+                    }
+                    let front_batch =
+                        self.accepted_in_flight_hydrate_batches
+                            .pop_front()
+                            .or_else(|| {
+                                self.pending_dispatch_recovery_hydrate_batches
+                                    .pop_front()
+                                    .map(|(g, queried_ids)| InFlightHydrateBatch::Recovery {
+                                        generation: g,
+                                        queried_ids,
+                                    })
+                            });
+                    return match front_batch {
+                        Some(InFlightHydrateBatch::Solicited {
+                            ticket,
+                            queried_ids,
+                            ..
+                        }) => {
+                            self.settle_solicited_batch_multi(ticket, queried_ids, threads);
+                            self.last_recovery_hydrate_partial = true;
+                            RecoveryEventDisposition::Accept
+                        }
+                        Some(InFlightHydrateBatch::Recovery { .. }) => {
+                            self.apply_recovery_hydrated_threads(generation, threads);
+                            RecoveryEventDisposition::Accept
+                        }
+                        None => {
+                            let intersects_recovery = threads.iter().any(|t| {
+                                self.requested_recovery_hydrate_ids.contains(&t.id)
+                                    || self.expected_recovery_hydrate_ids.contains(&t.id)
+                            });
+                            if !intersects_recovery {
+                                RecoveryEventDisposition::DropStale
+                            } else {
+                                self.apply_recovery_hydrated_threads(generation, threads);
+                                RecoveryEventDisposition::Accept
+                            }
+                        }
+                    };
+                }
+
+                // Rule C (`len == 1`, single `[X]`):
+                let single_id = threads[0].id.as_str();
+                // Rule C2 for `Solicited` front: strictly pop front even if `Recovery` is unaccepted.
+                if matches!(
+                    self.accepted_in_flight_hydrate_batches.front(),
+                    Some(InFlightHydrateBatch::Solicited { queried_ids, .. })
+                        if queried_ids.contains(single_id)
+                ) && let Some(InFlightHydrateBatch::Solicited {
+                    ticket,
+                    queried_ids,
+                    ..
+                }) = self.accepted_in_flight_hydrate_batches.pop_front()
+                {
+                    self.settle_solicited_batch_single(ticket, queried_ids, single_id);
+                    self.last_recovery_hydrate_partial = true;
+                    return RecoveryEventDisposition::Accept;
+                }
+
+                // Rule C1 check when `front` is `Solicited` and `single_id ∉ front.queried_ids`:
+                // 0 batches popped! If `single_id` is a recovery target (and recovery is ready),
+                // deduct from expected; if mentioned by a later `Solicited` batch, refresh model
+                // only (`pump_matched == None`); otherwise `DropStale`!
+                if front_is_solicited {
+                    let in_recovery_targets =
+                        self.expected_recovery_hydrate_ids.contains(single_id)
+                            || self.requested_recovery_hydrate_ids.contains(single_id);
+                    if in_recovery_targets
+                        && !unaccepted_in_backpressure
+                        && self.stale_hydrate_to_drain == 0
+                    {
+                        self.apply_recovery_hydrated_threads(generation, threads);
+                        return RecoveryEventDisposition::Accept;
+                    }
+                    let later_solicited_mentions_x = self
+                        .accepted_in_flight_hydrate_batches
+                        .iter()
+                        .skip(1)
+                        .any(|b| {
+                            matches!(
+                                b,
+                                InFlightHydrateBatch::Solicited { queried_ids, .. }
+                                    if queried_ids.contains(single_id)
+                            )
+                        });
+                    if later_solicited_mentions_x {
+                        self.last_recovery_hydrate_partial = true;
+                        return RecoveryEventDisposition::Accept;
+                    }
+                    return RecoveryEventDisposition::DropStale;
+                }
+
+                // Front is `Recovery` (or empty fallback to `pending_dispatch_recovery_hydrate_batches`).
                 if unaccepted_in_backpressure {
                     self.stale_hydrate_to_drain = self.stale_hydrate_to_drain.saturating_sub(1);
                     return RecoveryEventDisposition::DropStale;
@@ -1563,202 +1983,68 @@ impl RecoveryCoordinator {
                     }
                     return RecoveryEventDisposition::DropStale;
                 }
-                // G03 + I02 + K02: strictly bind every empty reply `threads.is_empty()` to the
-                // FIFO front of Core-accepted `accepted_in_flight_hydrate_batches` (falling back
-                // to `pending_dispatch_recovery_hydrate_batches` for direct unit tests that omit
-                // `record_command_accepted`). Unrelated solicited empty replies NEVER touch
-                // recovery expectations, duplicate earlier chunks NEVER evict later chunks, and
-                // non-empty partial replies NEVER mark uncovered targets absent!
-                if threads.is_empty() {
-                    let front_batch =
-                        self.accepted_in_flight_hydrate_batches
-                            .pop_front()
-                            .or_else(|| {
-                                self.pending_dispatch_recovery_hydrate_batches
-                                    .pop_front()
-                                    .map(|(g, queried_ids)| InFlightHydrateBatch::Recovery {
-                                        generation: g,
-                                        queried_ids,
-                                    })
-                            });
-                    match front_batch {
-                        Some(InFlightHydrateBatch::Solicited {
-                            ticket,
-                            queried_ids,
-                            ..
-                        }) => {
-                            self.remove_solicited_ticket_from_idle_queues(ticket);
-                            self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
-                            self.last_matched_hydrate_permit = Some((ticket, queried_ids));
-                            self.last_recovery_hydrate_partial = true;
-                            return RecoveryEventDisposition::Accept;
-                        }
-                        Some(InFlightHydrateBatch::Recovery { queried_ids, .. }) => {
-                            let confirmed_batch: Vec<String> = self
-                                .expected_recovery_hydrate_ids
-                                .iter()
-                                .filter(|id| queried_ids.contains(*id))
-                                .cloned()
-                                .collect();
-                            for id in confirmed_batch {
-                                self.expected_recovery_hydrate_ids.remove(&id);
-                                self.requested_recovery_hydrate_ids.remove(&id);
-                                self.accumulated_recovery_absent_ids.push(id);
-                            }
-                            if self.expected_recovery_hydrate_ids.is_empty() {
-                                self.last_recovery_hydrate_absent_ids =
-                                    std::mem::take(&mut self.accumulated_recovery_absent_ids);
-                                self.last_recovery_hydrate_partial = false;
-                            } else {
-                                self.last_recovery_hydrate_partial = true;
-                            }
-                            return RecoveryEventDisposition::Accept;
-                        }
-                        None => {
-                            return RecoveryEventDisposition::DropStale;
-                        }
-                    }
-                }
 
-                // Non-empty reply: synchronize any matching in-flight `Solicited` batch first.
-                if let Some(pos) = self
-                    .accepted_in_flight_hydrate_batches
-                    .iter()
-                    .position(|b| {
-                        matches!(
-                            b,
-                            InFlightHydrateBatch::Solicited { queried_ids, .. }
-                                if queried_ids.iter().any(|id| hydrated_ids.contains(id.as_str()))
-                        )
-                    })
-                {
-                    let matched = if let Some(InFlightHydrateBatch::Solicited {
-                        ticket,
+                let accepted_front_matches_recovery = matches!(
+                    self.accepted_in_flight_hydrate_batches.front(),
+                    Some(InFlightHydrateBatch::Recovery { queried_ids, .. })
+                        if queried_ids.contains(single_id)
+                );
+                let pending_front_matches_recovery =
+                    self.accepted_in_flight_hydrate_batches.is_empty()
+                        && self
+                            .pending_dispatch_recovery_hydrate_batches
+                            .front()
+                            .is_some_and(|(_, queried_ids)| queried_ids.contains(single_id));
+
+                // Rule C2 for `Recovery` front: strictly pop front 1 batch!
+                if accepted_front_matches_recovery {
+                    if let Some(InFlightHydrateBatch::Recovery {
+                        generation: g,
                         queried_ids,
-                        ..
-                    }) = self.accepted_in_flight_hydrate_batches.get_mut(pos)
+                    }) = self.accepted_in_flight_hydrate_batches.pop_front()
                     {
-                        let covered: BTreeSet<String> = queried_ids
-                            .iter()
-                            .filter(|id| hydrated_ids.contains(id.as_str()))
-                            .cloned()
-                            .collect();
-                        for id in &covered {
-                            queried_ids.remove(id);
-                        }
-                        Some((*ticket, covered, queried_ids.is_empty()))
-                    } else {
-                        None
-                    };
-                    if let Some((ticket, covered, is_empty)) = matched {
-                        if is_empty {
-                            self.accepted_in_flight_hydrate_batches.remove(pos);
-                            self.remove_solicited_ticket_from_idle_queues(ticket);
-                        } else if let Some(p_pos) = self
-                            .solicited_idle_hydrate_permits
-                            .iter()
-                            .position(|p| p.ticket == ticket)
-                        {
-                            let p_empty = if let Some(p) =
-                                self.solicited_idle_hydrate_permits.get_mut(p_pos)
-                            {
-                                for id in &covered {
-                                    p.remaining_thread_ids.remove(id);
-                                }
-                                p.remaining_thread_ids.is_empty()
-                            } else {
-                                false
-                            };
-                            if p_empty {
-                                self.remove_solicited_ticket_from_idle_queues(ticket);
-                            }
-                        }
-                        self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
-                        self.last_matched_hydrate_permit = Some((ticket, covered));
+                        self.record_ambiguous_single_popped_batch(
+                            AmbiguousBatchOwner::Recovery { generation: g },
+                            queried_ids,
+                        );
                     }
+                    self.apply_recovery_hydrated_threads(generation, threads);
+                    return RecoveryEventDisposition::Accept;
                 }
-
-                let intersects_recovery = threads.iter().any(|t| {
-                    self.requested_recovery_hydrate_ids.contains(&t.id)
-                        || self.expected_recovery_hydrate_ids.contains(&t.id)
-                });
-                if !intersects_recovery {
-                    self.last_recovery_hydrate_partial = true;
+                if pending_front_matches_recovery {
+                    if let Some((g, queried_ids)) =
+                        self.pending_dispatch_recovery_hydrate_batches.pop_front()
+                    {
+                        self.record_ambiguous_single_popped_batch(
+                            AmbiguousBatchOwner::Recovery { generation: g },
+                            queried_ids,
+                        );
+                    }
+                    self.apply_recovery_hydrated_threads(generation, threads);
                     return RecoveryEventDisposition::Accept;
                 }
 
-                // A non-empty reply intersecting an in-flight `Recovery` batch proves that batch
-                // either just responded or contains an active root and can NEVER return `[]`;
-                // pop ONLY that earliest intersecting `Recovery` batch while leaving disjoint
-                // in-flight `Recovery` batches (e.g. `R0(X)` when off-chunk `[D]` arrives!) intact!
-                if let Some(pos) = self
-                    .accepted_in_flight_hydrate_batches
-                    .iter()
-                    .position(|b| {
+                // Rule C1: `[X]` is NOT in front `Recovery` batch's `queried_ids` -> 100% bypass
+                // delegation summary! Pop 0 batches!
+                if self.expected_recovery_hydrate_ids.contains(single_id)
+                    || self.requested_recovery_hydrate_ids.contains(single_id)
+                {
+                    self.apply_recovery_hydrated_threads(generation, threads);
+                    return RecoveryEventDisposition::Accept;
+                }
+                let later_solicited_mentions_x =
+                    self.accepted_in_flight_hydrate_batches.iter().any(|b| {
                         matches!(
                             b,
-                            InFlightHydrateBatch::Recovery {
-                                generation: g,
-                                queried_ids,
-                            } if *g == generation
-                                && queried_ids.iter().any(|id| hydrated_ids.contains(id.as_str()))
+                            InFlightHydrateBatch::Solicited { queried_ids, .. }
+                                if queried_ids.contains(single_id)
                         )
-                    })
-                {
-                    self.accepted_in_flight_hydrate_batches.remove(pos);
-                } else if let Some(pos) = self
-                    .pending_dispatch_recovery_hydrate_batches
-                    .iter()
-                    .position(|(g, queried_ids)| {
-                        *g == generation
-                            && queried_ids
-                                .iter()
-                                .any(|id| hydrated_ids.contains(id.as_str()))
-                    })
-                {
-                    self.pending_dispatch_recovery_hydrate_batches.remove(pos);
+                    });
+                if later_solicited_mentions_x {
+                    self.last_recovery_hydrate_partial = true;
+                    return RecoveryEventDisposition::Accept;
                 }
-
-                if !self.expected_recovery_hydrate_ids.is_empty() {
-                    for t in threads {
-                        self.expected_recovery_hydrate_ids.remove(&t.id);
-                        self.requested_recovery_hydrate_ids.remove(&t.id);
-                    }
-                    if self.expected_recovery_hydrate_ids.is_empty() {
-                        self.last_recovery_hydrate_absent_ids =
-                            std::mem::take(&mut self.accumulated_recovery_absent_ids);
-                        self.last_recovery_hydrate_partial = false;
-                    } else if self.has_in_flight_recovery_hydrate_covering_expected(generation) {
-                        // K02: an in-flight recovery chunk still covers remaining expected roots —
-                        // stay in `AwaitingPinnedHydration` without emitting a duplicate chunk or
-                        // burning partial refetch budget!
-                        self.last_recovery_hydrate_partial = true;
-                    } else if self.recovery_hydrate_partial_refetch_count
-                        < MAX_PARTIAL_HYDRATE_REFETCHES
-                    {
-                        self.recovery_hydrate_partial_refetch_count = self
-                            .recovery_hydrate_partial_refetch_count
-                            .saturating_add(1);
-                        self.last_recovery_hydrate_partial = true;
-                    } else {
-                        // I02 + L12: bounded refetch cap reached without proving remaining targets
-                        // absent — exit conservatively while keeping unconfirmed caches, tabs,
-                        // and uncertain locks intact (flush ONLY previously empty-confirmed IDs).
-                        self.last_recovery_hydrate_absent_ids =
-                            std::mem::take(&mut self.accumulated_recovery_absent_ids);
-                        self.expected_recovery_hydrate_ids.clear();
-                        self.requested_recovery_hydrate_ids.clear();
-                        self.pending_dispatch_recovery_hydrate_batches.clear();
-                        self.accepted_in_flight_hydrate_batches
-                            .retain(|b| matches!(b, InFlightHydrateBatch::Solicited { .. }));
-                        self.last_recovery_hydrate_partial = false;
-                        self.last_recovery_hydrate_unconfirmed_exit = true;
-                    }
-                } else if !self.accumulated_recovery_absent_ids.is_empty() {
-                    self.last_recovery_hydrate_absent_ids =
-                        std::mem::take(&mut self.accumulated_recovery_absent_ids);
-                }
-                RecoveryEventDisposition::Accept
+                RecoveryEventDisposition::DropStale
             }
             CoreEvent::ThreadSelected { thread, .. } => {
                 let active_reload = match &self.stage {
@@ -2013,11 +2299,14 @@ impl RecoveryCoordinator {
         self.requested_recovery_hydrate_ids.clear();
         self.pending_dispatch_recovery_hydrate_batches.clear();
         self.accepted_in_flight_hydrate_batches.clear();
+        self.ambiguous_single_popped_batches.clear();
         self.accumulated_recovery_absent_ids.clear();
         self.recovery_hydrate_partial_refetch_count = 0;
         self.last_recovery_hydrate_partial = false;
         self.last_recovery_hydrate_unconfirmed_exit = false;
         self.last_recovery_hydrate_absent_ids.clear();
+        self.last_hydrate_confirmed_absent_ids.clear();
+        self.last_hydrate_followup_ids = None;
         self.recovery_started_at = Some(now);
         self.stage_deadline = Some(now + self.stage_timeout);
         self.stage = RecoveryStage::AwaitingInitialState {
@@ -2072,7 +2361,7 @@ impl RecoveryCoordinator {
                 _ => None,
             })
             .collect();
-        for ticket in stale_pre_initial_tickets {
+        for &ticket in &stale_pre_initial_tickets {
             self.remove_solicited_ticket_from_idle_queues(ticket);
         }
         let hydrate_ids = collect_local_hydration_ids(prefs);
@@ -2088,6 +2377,10 @@ impl RecoveryCoordinator {
                     ..
                 }
             )
+        });
+        self.ambiguous_single_popped_batches.retain(|(owner, _)| {
+            matches!(owner, AmbiguousBatchOwner::Solicited { ticket }
+                if !stale_pre_initial_tickets.contains(ticket))
         });
         self.accumulated_recovery_absent_ids.clear();
         self.recovery_hydrate_partial_refetch_count = 0;
@@ -2177,6 +2470,8 @@ impl RecoveryCoordinator {
         self.pending_dispatch_recovery_hydrate_batches.clear();
         self.accepted_in_flight_hydrate_batches
             .retain(|b| matches!(b, InFlightHydrateBatch::Solicited { .. }));
+        self.ambiguous_single_popped_batches
+            .retain(|(owner, _)| matches!(owner, AmbiguousBatchOwner::Solicited { .. }));
         self.accumulated_recovery_absent_ids.clear();
         self.recovery_hydrate_partial_refetch_count = 0;
         self.last_recovery_hydrate_partial = false;
@@ -2406,6 +2701,8 @@ impl RecoveryCoordinator {
         self.pending_dispatch_recovery_hydrate_batches.clear();
         self.accepted_in_flight_hydrate_batches
             .retain(|b| matches!(b, InFlightHydrateBatch::Solicited { .. }));
+        self.ambiguous_single_popped_batches
+            .retain(|(owner, _)| matches!(owner, AmbiguousBatchOwner::Solicited { .. }));
         self.accumulated_recovery_absent_ids.clear();
         self.recovery_hydrate_partial_refetch_count = 0;
         self.last_recovery_hydrate_partial = false;
