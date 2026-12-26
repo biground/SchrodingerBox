@@ -520,9 +520,28 @@ impl PageCoordinatorState {
             let victim = self
                 .invalidated_generations
                 .iter()
-                .filter(|key| **key != inserted && key.0 == consumer && key.1 == direction)
+                .filter(|key| {
+                    **key != inserted
+                        && key.0 == consumer
+                        && key.1 == direction
+                        && key.2 < generation
+                })
                 .min_by_key(|(_, _, g)| *g)
                 .copied()
+                .or_else(|| {
+                    self.invalidated_generations
+                        .iter()
+                        .filter(|key| **key != inserted && key.2 < generation)
+                        .min_by_key(|(_, _, g)| *g)
+                        .copied()
+                })
+                .or_else(|| {
+                    self.invalidated_generations
+                        .iter()
+                        .filter(|key| **key != inserted && key.0 == consumer && key.1 == direction)
+                        .min_by_key(|(_, _, g)| *g)
+                        .copied()
+                })
                 .or_else(|| {
                     self.invalidated_generations
                         .iter()
@@ -2749,9 +2768,10 @@ pub struct TransientPayloads {
     pub protected_remote_writes: HashMap<SharedInteractionKey, ProtectedRemoteWriteOrigin>,
     /// Explicit reconcile tickets initiated by user-triggered manual card refresh (`G04`).
     pub manual_reconcile_tickets: HashSet<u64>,
-    /// Per-`(host_id, thread_id)` budget of late `ResolveRemoteInteraction` errors expected from
-    /// previously `Lagged` slow writes removed by snapshot reconciliation (`G04`, `I03`, `I04`).
-    pub abandoned_lag_remote_write_errors: HashMap<(String, String), usize>,
+    /// Per-`(host_id, thread_id)` FIFO queue of exact `interaction_id`s whose remote write was
+    /// removed via snapshot reconciliation (`to_clear` or `to_fail`) before its local RPC task
+    /// emitted a terminal event (`K03`, `K04`, bounded to 16 deduplicated IDs per target).
+    pub unobserved_remote_rpc_ids: HashMap<(String, String), VecDeque<String>>,
     /// Preserves active-view ownership across Core's `RemoteThreadClosed -> RemoteThreadOpened`
     /// reopen sequence when `latest_selection` is `None` and an accepted open is in flight (`J12`).
     pub reopening_active_remote_without_selection: Option<(String, String)>,
@@ -2865,6 +2885,28 @@ pub struct TransientPayloads {
 }
 
 impl TransientPayloads {
+    /// Records one exact `interaction_id` whose remote write was removed via snapshot
+    /// reconciliation before its local RPC terminal event was observed (`K03`, `K04`).
+    pub(crate) fn record_unobserved_remote_rpc_id(
+        &mut self,
+        host_id: String,
+        thread_id: String,
+        interaction_id: String,
+    ) {
+        const MAX_UNOBSERVED_REMOTE_RPC_IDS: usize = 16;
+        let queue = self
+            .unobserved_remote_rpc_ids
+            .entry((host_id, thread_id))
+            .or_default();
+        if queue.iter().any(|existing| existing == &interaction_id) {
+            return;
+        }
+        while queue.len() >= MAX_UNOBSERVED_REMOTE_RPC_IDS {
+            let _ = queue.pop_front();
+        }
+        queue.push_back(interaction_id);
+    }
+
     /// Enforces exact per-`(host_id, thread_id)` remote write counter conservation (`E06`):
     /// - When zero accepted remote interactions remain, clears `remote_unsettled_write_counts`,
     ///   `remote_unattributed_error_counts`, and `deferred_wire_reconcile_snapshots`.
@@ -4124,6 +4166,14 @@ impl UiStore {
         tr.accepted_local_select_reconcile_tickets.clear();
     }
 
+    /// Clears any temporary cold-start remote reopen marker once explicit selection changes
+    /// or a remote view closes (`L11`).
+    pub fn clear_reopening_remote_without_selection(&self) {
+        self.transient
+            .borrow_mut()
+            .reopening_active_remote_without_selection = None;
+    }
+
     /// Returns `true` strictly when the user is currently viewing remote thread `(host_id, thread_id)`
     /// (`E05`, `J12`: background reconciliation MUST NEVER issue `OpenRemoteThread` for a non-active view).
     pub fn is_currently_viewing_remote_thread(&self, host_id: &str, thread_id: &str) -> bool {
@@ -4651,21 +4701,25 @@ impl UiStore {
         {
             tr.reopening_active_remote_without_selection = None;
         }
-        let Some(queue) = tr.accepted_remote_reconcile_opens.get_mut(&key) else {
-            return;
-        };
-        if let Some(&(skip, _)) = queue.front()
-            && skip == 0
-        {
-            let _ = queue.pop_front();
-        }
-        for (skip, _) in queue.iter_mut() {
-            if *skip > 0 {
-                *skip -= 1;
+        let mut failed_ticket = None;
+        if let Some(queue) = tr.accepted_remote_reconcile_opens.get_mut(&key) {
+            if let Some(&(skip, _)) = queue.front()
+                && skip == 0
+                && let Some((_, ticket)) = queue.pop_front()
+            {
+                failed_ticket = Some(ticket);
+            }
+            for (skip, _) in queue.iter_mut() {
+                if *skip > 0 {
+                    *skip -= 1;
+                }
+            }
+            if queue.is_empty() {
+                tr.accepted_remote_reconcile_opens.remove(&key);
             }
         }
-        if queue.is_empty() {
-            tr.accepted_remote_reconcile_opens.remove(&key);
+        if let Some(ticket) = failed_ticket {
+            tr.manual_reconcile_tickets.remove(&ticket);
         }
     }
 
@@ -4955,7 +5009,7 @@ impl UiStore {
         tr.last_initial_state_page0_local_ids.clear();
         tr.protected_remote_writes.clear();
         tr.manual_reconcile_tickets.clear();
-        tr.abandoned_lag_remote_write_errors.clear();
+        tr.unobserved_remote_rpc_ids.clear();
         tr.reopening_active_remote_without_selection = None;
         tr.accepted_remote_reconcile_opens.clear();
         tr.queued_remote_reconcile_opens.clear();
@@ -5100,17 +5154,24 @@ impl UiStore {
                 .collect()
         };
         if tracked.is_empty() {
-            // H12: purge stale deferred snapshots and orphan reconcile open tickets when no
-            // accepted interactions remain on `(host_id, thread_id)`.
+            // H12 + L09: purge stale deferred snapshots, orphan reconcile open tickets, and any
+            // consumed manual reconcile ticket when no accepted interactions remain on `(host_id, thread_id)`.
             let rt_key = (host_id.to_owned(), thread_id.to_owned());
             let mut tr = self.transient.borrow_mut();
+            if let Some(t) = confirmed_ticket {
+                tr.manual_reconcile_tickets.remove(&t);
+            }
             tr.deferred_wire_reconcile_snapshots.remove(&rt_key);
             let has_any_tracked = tr
                 .accepted_interaction_attempts
                 .keys()
                 .any(|k| k.host_id.as_deref() == Some(host_id) && k.thread_id == thread_id);
-            if !has_any_tracked {
-                tr.accepted_remote_reconcile_opens.remove(&rt_key);
+            if !has_any_tracked
+                && let Some(removed_q) = tr.accepted_remote_reconcile_opens.remove(&rt_key)
+            {
+                for (_, orphan_t) in removed_q {
+                    tr.manual_reconcile_tickets.remove(&orphan_t);
+                }
             }
             return 0;
         }
@@ -5284,17 +5345,14 @@ impl UiStore {
             tr.shared_interaction_attempt_tokens.remove(&key);
             tr.shared_interaction_kinds.remove(&key);
             if tr.shared_interaction_submissions.remove(&key).is_some() {
-                // I04: even when an earlier pre-`Lagged` remote write `A` has already disappeared
-                // from the remote snapshot (`to_clear`), its local RPC worker may still emit 1 late
-                // ID-less `Error("ResolveRemoteInteraction(H/T)")` — reserve 1 budget to shield `Q`!
-                if let Some(rt) = remote_target
-                    && protected_origin == Some(ProtectedRemoteWriteOrigin::PreLagUnobservedRpc)
+                // I04 + K03 + K04: when any protected remote write (`PreLagUnobservedRpc` OR
+                // `AbsorbedAmbiguousError`) is cleared via snapshot before its own local RPC
+                // worker emits a terminal event, record its exact `interaction_id` so a late
+                // ID-less error shields successors while unrelated successes never consume it!
+                if let Some((h, t)) = remote_target
+                    && protected_origin.is_some()
                 {
-                    const MAX_ABANDONED_LAG_REMOTE_ERRORS: usize = 16;
-                    let budget = tr.abandoned_lag_remote_write_errors.entry(rt).or_insert(0);
-                    *budget = budget
-                        .saturating_add(1)
-                        .min(MAX_ABANDONED_LAG_REMOTE_ERRORS);
+                    tr.record_unobserved_remote_rpc_id(h, t, key.interaction_id);
                 }
                 changed += 1;
             }
@@ -5313,22 +5371,22 @@ impl UiStore {
                 tr.shared_interaction_submissions.get(&key),
                 Some(SharedSubmissionState::InFlight)
             ) {
+                let key_id = key.interaction_id.clone();
                 tr.shared_interaction_submissions.insert(
                     key,
                     SharedSubmissionState::Failed(
                         "状态核对后确认该交互仍待处理，请手动重新提交".to_owned(),
                     ),
                 );
-                if let Some(rt) = remote_target {
-                    *failed_remote_counts.entry(rt.clone()).or_insert(0) += 1;
-                    // I03 + I04: ONLY a `PreLagUnobservedRpc` write may still emit a late
-                    // ID-less error; an `AbsorbedAmbiguousError` write already absorbed that error!
-                    if protected_origin == Some(ProtectedRemoteWriteOrigin::PreLagUnobservedRpc) {
-                        const MAX_ABANDONED_LAG_REMOTE_ERRORS: usize = 16;
-                        let budget = tr.abandoned_lag_remote_write_errors.entry(rt).or_insert(0);
-                        *budget = budget
-                            .saturating_add(1)
-                            .min(MAX_ABANDONED_LAG_REMOTE_ERRORS);
+                if let Some((h, t)) = remote_target {
+                    *failed_remote_counts
+                        .entry((h.clone(), t.clone()))
+                        .or_insert(0) += 1;
+                    // I04 + K03 + K04: BOTH `PreLagUnobservedRpc` (e.g. A) AND
+                    // `AbsorbedAmbiguousError` (e.g. Q manually released before its own RPC
+                    // terminal event returned) may still emit 1 late ID-less error — record exact ID!
+                    if protected_origin.is_some() {
+                        tr.record_unobserved_remote_rpc_id(h, t, key_id);
                     }
                 }
                 changed += 1;
@@ -5477,19 +5535,33 @@ impl UiStore {
                 thread_id,
                 "同会话其余远端交互已结算，权威快照确认该交互仍待处理，请重试",
             );
-        } else if let Some(hid) = host_id
-            && removed_accepted_remote == 0
+        }
+        removed
+    }
+
+    /// Single-writer RPC terminal acknowledgment called exclusively by `bridge::reducer` on
+    /// `CoreEvent::RemoteInteractionResolved` (`K03`): retires `interaction_id` from
+    /// `unobserved_remote_rpc_ids[(host_id, thread_id)]` strictly on exact `interaction_id` match
+    /// so an unrelated success (or repeated observer cleanup) NEVER consumes another RPC's protection.
+    pub fn acknowledge_remote_interaction_rpc_resolved(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        interaction_id: &str,
+    ) -> bool {
+        let rt_key = (host_id.to_owned(), thread_id.to_owned());
+        let mut tr = self.transient.borrow_mut();
+        let mut removed = false;
+        let mut empty_after = false;
+        if let Some(queue) = tr.unobserved_remote_rpc_ids.get_mut(&rt_key)
+            && let Some(pos) = queue.iter().position(|id| id == interaction_id)
         {
-            // I04: a late `RemoteInteractionResolved` that did not match any currently accepted
-            // remote write proves a previously snapshot-removed pre-`Lagged` RPC succeeded, so
-            // decrement its reserved late-error budget!
-            let rt_key = (hid.to_owned(), thread_id.to_owned());
-            if let Some(budget) = tr.abandoned_lag_remote_write_errors.get_mut(&rt_key) {
-                *budget = budget.saturating_sub(1);
-                if *budget == 0 {
-                    tr.abandoned_lag_remote_write_errors.remove(&rt_key);
-                }
-            }
+            queue.remove(pos);
+            removed = true;
+            empty_after = queue.is_empty();
+        }
+        if empty_after {
+            tr.unobserved_remote_rpc_ids.remove(&rt_key);
         }
         removed
     }
@@ -5572,19 +5644,30 @@ impl UiStore {
         } else {
             None
         };
-        // G04 + I03 + I04: if a previously `Lagged` slow remote write was removed via snapshot
-        // reconciliation (`to_clear` or `to_fail`), absorb at most 1 late `ResolveRemoteInteraction`
-        // error per removed slow write so it NEVER blindly kills a newly promoted successor `Q`,
-        // while ALSO decrementing `remote_unsettled_write_counts` so that if this error actually
-        // belonged to `Q`, explicit manual card refresh on `Q` cleanly unlocks `Q` (zero deadlock)!
-        if let Some(ref rt_key) = remote_err_key
-            && let Some(budget) = tr.abandoned_lag_remote_write_errors.get_mut(rt_key)
-            && *budget > 0
-        {
-            *budget -= 1;
-            if *budget == 0 {
-                tr.abandoned_lag_remote_write_errors.remove(rt_key);
+        // G04 + I03 + I04 + K03 + K04: if any previously protected remote write was removed via
+        // snapshot reconciliation (`to_clear` or `to_fail`) before its local RPC terminal event
+        // arrived, pop 1 exact entry from `unobserved_remote_rpc_ids[(H, T)]` to absorb this late
+        // ID-less `ResolveRemoteInteraction` error so it NEVER blindly kills a newly promoted
+        // successor (`Q` or `R`), while ALSO decrementing `remote_unsettled_write_counts` so
+        // explicit manual card refresh cleanly unlocks the candidate if the error was actually its
+        // own (zero deadlock!).
+        let popped_unobserved = if let Some(ref rt_key) = remote_err_key {
+            let mut popped = false;
+            let mut empty_after = false;
+            if let Some(queue) = tr.unobserved_remote_rpc_ids.get_mut(rt_key)
+                && queue.pop_front().is_some()
+            {
+                popped = true;
+                empty_after = queue.is_empty();
             }
+            if empty_after {
+                tr.unobserved_remote_rpc_ids.remove(rt_key);
+            }
+            popped
+        } else {
+            false
+        };
+        if popped_unobserved && let Some(ref rt_key) = remote_err_key {
             if let Some(cnt) = tr.remote_unsettled_write_counts.get_mut(rt_key) {
                 *cnt = cnt.saturating_sub(1);
                 if *cnt == 0 {
@@ -6772,7 +6855,7 @@ impl UiStore {
                     .as_deref()
                     .is_none_or(|h| !hosts.iter().any(|target| target == h))
             });
-            tr.abandoned_lag_remote_write_errors
+            tr.unobserved_remote_rpc_ids
                 .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
             if tr
                 .reopening_active_remote_without_selection

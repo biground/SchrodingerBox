@@ -3619,6 +3619,7 @@ fn make_real_dispatch_ctx(model: WorkbenchStore) -> FeatureCtx {
 
 #[test]
 fn wo213g_b01_real_pipeline_concurrent_preflight_fifo_error_isolation_inspector_and_remote_dedup() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::{SendDisposition, SequencedEvent};
     use workbench_core::control::SubscriberFrame;
 
@@ -3966,6 +3967,7 @@ fn wo213g_b01_real_pipeline_concurrent_preflight_fifo_error_isolation_inspector_
 #[test]
 fn wo213g_b02_sync_disconnect_backpressure_exhausted_async_disconnect_and_lagged_unblock_preflight()
 {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::{CommandSendError, SendDisposition};
     use workbench_core::control::SubscriberFrame;
 
@@ -4383,6 +4385,7 @@ fn wo213g_b06_secondary_span_highlight_and_chip_edit_quote_only_and_btw_preserve
 
 #[test]
 fn wo213g_n01_and_n03_preflight_cancel_stops_continuation_and_html_entities_align_with_sourcemap() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use crate::store::PreflightRequestContext;
     use workbench_core::command::{SendDisposition, SequencedEvent};
     use workbench_core::control::SubscriberFrame;
@@ -6154,4 +6157,469 @@ fn i01_remote_cross_view_non_adjacent_old_success_isolated_and_target_seq60_reac
         .expect("active remote thread present");
     assert_eq!(active.thread.earliest_loaded_seq, Some(1));
     assert!(!active.thread.has_older_history);
+}
+
+#[test]
+fn k01_remote_non_paginated_reconnected_and_lagged_resync_preserve_isolated_gap_and_reach_seq60() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
+    use crate::contracts::{DraftSubmitSource, SendDraftPayload};
+    use crate::features::composer::preflight::{ComposerSubmitDecision, submit_with_preflight};
+    use crate::features::composer::state::runtime_for_store as composer_runtime_for_store;
+    use workbench_core::command::{SendDisposition, SequencedEvent};
+    use workbench_core::control::SubscriberFrame;
+    use workbench_core::model::ThinkingLevel;
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let make_seq_item = |s: i64| -> SequencedTranscriptItem {
+        let item = match s {
+            59 => TranscriptItem::assistant("tool-60", "工具目标 60", "09:59", false),
+            60 => TranscriptItem::assistant("m-60", "深层目标批注正文", "10:00", false),
+            61 => TranscriptItem::user("u-60", "深层远端提问 60", "10:00"),
+            161 => TranscriptItem::assistant("r-161", "重连补快照新尾消息 161", "10:01", false),
+            162 => TranscriptItem::assistant("r-162", "重连补快照新尾消息 162", "10:02", false),
+            _ => {
+                TranscriptItem::assistant(format!("r-{s}"), format!("远端历史 {s}"), "09:00", false)
+            }
+        };
+        SequencedTranscriptItem { item_seq: s, item }
+    };
+    let make_range = |start: i64, end: i64| -> Vec<SequencedTranscriptItem> {
+        (start..=end).map(make_seq_item).collect()
+    };
+
+    let make_summary = |total: usize| RemoteThreadSummary {
+        host_id: "peer-k01".to_owned(),
+        shared_workspace_id: "sw-k01".to_owned(),
+        thread_id: "thr-k01".to_owned(),
+        title: "Remote K01".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1_700_000_000_000,
+        total_transcript_items: total,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    let remote_summary = make_summary(160);
+    let remote_summary_162 = make_summary(162);
+    let make_remote_tail = || TranscriptPage {
+        thread_id: "thr-k01".to_owned(),
+        items: make_range(121, 160),
+        earliest_seq: Some(121),
+        latest_seq: Some(160),
+        total_items: 160,
+        has_more: true,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+
+    let mut model = WorkbenchStore::empty_state();
+    model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-k01".to_owned(),
+        "Peer K01".to_owned(),
+        remote_summary.clone(),
+        make_remote_tail(),
+        1,
+    ));
+    let remote_draft_key = WorkbenchStore::remote_draft_key("peer-k01", "thr-k01");
+    let ann = DraftAnnotation::new(
+        "ann-k01",
+        "m-60",
+        0.."深层目标批注正文".len(),
+        "深层目标批注正文",
+        "核对 K01 60",
+    );
+    let _ = model.upsert_draft_annotation(Some(&remote_draft_key), ann.clone());
+    let draft_version = model.draft_version_for(Some(&remote_draft_key));
+
+    let cx = make_real_dispatch_ctx(model);
+    crate::features::composer::install(&cx);
+    let ui = Rc::clone(&cx.store);
+    let extras_ctrl = ensure_controller(&ui);
+    let transcript_ctrl = crate::features::transcript::stream::ensure_controller(&cx);
+    let composer_rt = composer_runtime_for_store(&ui);
+
+    let sent_cmds: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let cmds_c = Rc::clone(&sent_cmds);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            cmds_c.borrow_mut().push(cmd);
+            Ok(SendDisposition::Queued)
+        }));
+    }
+
+    let observed_resync_seqs: Rc<RefCell<Vec<Vec<i64>>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let obs_c = Rc::clone(&observed_resync_seqs);
+        cx.register_event_observer("test_k01_raw_observer", move |_, ev| {
+            if let CoreEvent::RemoteThreadResynced { items, .. } = ev {
+                obs_c
+                    .borrow_mut()
+                    .push(items.iter().map(|i| i.item_seq).collect());
+            }
+        });
+    }
+
+    let revalidate_notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    {
+        let rn_c = Rc::clone(&revalidate_notices);
+        cx.register_preflight_revalidate_listener("test_k01_revalidate", move |_, n| {
+            rn_c.borrow_mut().push(n.clone());
+        });
+    }
+
+    // 1. Produce `abandoned_remote_count == 1` from an old view requesting `before_seq = 41`.
+    cx.dispatch(UiIntent::DispatchCore(Box::new(
+        UiCommand::LoadRemoteTranscriptPage {
+            host_id: "peer-k01".to_owned(),
+            shared_workspace_id: Some("sw-k01".to_owned()),
+            thread_id: "thr-k01".to_owned(),
+            before_seq: Some(41),
+            after_seq: None,
+            limit: 40,
+        },
+    )));
+    cx.dispatch(UiIntent::DispatchCore(Box::new(
+        UiCommand::CloseRemoteThread,
+    )));
+    ui.model.borrow_mut().active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-k01".to_owned(),
+        "Peer K01".to_owned(),
+        remote_summary.clone(),
+        make_remote_tail(),
+        2,
+    ));
+    sent_cmds.borrow_mut().clear();
+
+    // 2. Arm 208+210 preflight (`P1(before=121)`), PromptRail jump (`u-60`), and 207 reveal (`tool-60`).
+    let payload = SendDraftPayload {
+        workspace_id: "sw-k01".to_owned(),
+        thread_id: Some("thr-k01".to_owned()),
+        remote_host_id: Some("peer-k01".to_owned()),
+        remote_shared_workspace_id: Some("sw-k01".to_owned()),
+        content: "K01 核对 seq=60".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: Some("gpt-5.3-codex".to_owned()),
+        thinking_level: Some(ThinkingLevel::High),
+        references: Vec::new(),
+        annotations: vec![ann],
+        images: Vec::new(),
+        files: Vec::new(),
+        request_next_prompts: false,
+        draft_key: remote_draft_key,
+        draft_version,
+        submit_source: DraftSubmitSource::Direct,
+    };
+    let submit_req_id = match submit_with_preflight(&ui, &composer_rt, payload, None) {
+        ComposerSubmitDecision::AwaitingPage { request_id, .. } => request_id,
+        other => panic!("K01: expected AwaitingPage from 208+210 preflight, got {other:?}"),
+    };
+    let unloaded_anchor = ThreadPromptAnchor {
+        item_seq: 61,
+        item_id: "u-60".to_owned(),
+        turn_index: 1,
+        prompt_preview: "深层远端提问 60".to_owned(),
+        reply_preview: None,
+        timestamp: "10:00".to_owned(),
+    };
+    let rail_host = PromptRailHostContext {
+        viewport_width: 1440.0,
+        main_width: 960.0,
+        scroll_to_anchor: Rc::new(|_, _| {}),
+    };
+    assert!(dispatch_prompt_anchor_jump(
+        &cx,
+        &extras_ctrl,
+        &rail_host,
+        CardTargetContext::remote("peer-k01", Some("sw-k01".to_owned()), "thr-k01"),
+        &unloaded_anchor,
+        false,
+    ));
+    assert!(transcript_ctrl.handle_jump_tool_item(&cx, &ui, Some("thr-k01|tool-60")));
+    sent_cmds.borrow_mut().clear();
+
+    // 3. Isolate old cross-view cumulative reply `[1..=40, 121..=160]`.
+    let mut drv = crate::bridge::pump::PumpDriver::new();
+    let mut old_cumulative = make_range(1, 40);
+    old_cumulative.extend(make_range(121, 160));
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 1,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-k01".to_owned(),
+                thread_id: "thr-k01".to_owned(),
+                items: old_cumulative.clone(),
+                latest_seq: Some(160),
+                thread: Some(remote_summary.clone()),
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: false },
+            },
+        })],
+        1,
+    );
+    assert!(ui.page_coordinator.borrow().last_page_event_isolated);
+    assert!(observed_resync_seqs.borrow().is_empty());
+
+    // 4. K01-A: Non-paginated `RemoteResyncReason::Reconnected` carries Core's cumulative cache
+    //    `[1..=40, 121..=160]` BEFORE true P1 returns: MUST keep `1..=40` shielded in BOTH model
+    //    and observer payload, keep `earliest_loaded_seq == Some(121)`, `has_older_history == true`,
+    //    and leave `P1(before=121)` slot intact!
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 2,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-k01".to_owned(),
+                thread_id: "thr-k01".to_owned(),
+                items: old_cumulative,
+                latest_seq: Some(160),
+                thread: Some(remote_summary.clone()),
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::Reconnected,
+            },
+        })],
+        2,
+    );
+    assert_eq!(observed_resync_seqs.borrow().len(), 1);
+    assert!(
+        observed_resync_seqs.borrow()[0].iter().all(|&s| s >= 121),
+        "K01: Reconnected observer payload must NOT leak isolated 1..=40"
+    );
+    {
+        let model = ui.model.borrow();
+        let active = model
+            .active_remote_thread
+            .as_ref()
+            .expect("active remote thread present");
+        assert_eq!(active.thread.earliest_loaded_seq, Some(121));
+        assert!(active.thread.has_older_history);
+        assert!(active.items_by_seq.keys().all(|&s| s >= 121));
+    }
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .peek_remote_in_flight("peer-k01", "thr-k01")
+            .map(|(r, _)| r.cursor_seq),
+        Some(121),
+        "K01: Reconnected resync must NOT disturb in-flight P1(before=121)"
+    );
+
+    // 5. K01-B: Non-paginated `RemoteResyncReason::Lagged { missed_from_seq: 161 }` carries
+    //    `[1..=40, 121..=162]` (both old isolated 1..=40 AND new tail items 161, 162):
+    //    MUST apply 161 & 162 cleanly while STILL keeping 1..=40 shielded from model & observer!
+    let mut lagged_cumulative = make_range(1, 40);
+    lagged_cumulative.extend(make_range(121, 162));
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 3,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-k01".to_owned(),
+                thread_id: "thr-k01".to_owned(),
+                items: lagged_cumulative,
+                latest_seq: Some(162),
+                thread: Some(remote_summary_162.clone()),
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::Lagged {
+                    missed_from_seq: 161,
+                },
+            },
+        })],
+        3,
+    );
+    assert_eq!(observed_resync_seqs.borrow().len(), 2);
+    assert!(
+        observed_resync_seqs.borrow()[1].iter().all(|&s| s >= 121),
+        "K01: Lagged resync observer payload must NOT leak isolated 1..=40"
+    );
+    assert!(observed_resync_seqs.borrow()[1].contains(&161));
+    assert!(observed_resync_seqs.borrow()[1].contains(&162));
+    {
+        let model = ui.model.borrow();
+        let active = model
+            .active_remote_thread
+            .as_ref()
+            .expect("active remote thread present");
+        assert_eq!(active.thread.earliest_loaded_seq, Some(121));
+        assert_eq!(active.thread.latest_loaded_seq, Some(162));
+        assert!(active.items_by_seq.contains_key(&161));
+        assert!(active.items_by_seq.contains_key(&162));
+        assert!(active.thread.has_older_history);
+    }
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .peek_remote_in_flight("peer-k01", "thr-k01")
+            .map(|(r, _)| r.cursor_seq),
+        Some(121)
+    );
+    assert!(revalidate_notices.borrow().is_empty());
+
+    // 6. Real P1 (`81..=120` in cumulative `[1..=40, 81..=162]`) arrives -> earliest advances to 81
+    //    and continuation `P2(before=81)` dispatches automatically!
+    let mut p1_cumulative = make_range(1, 40);
+    p1_cumulative.extend(make_range(81, 162));
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 4,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-k01".to_owned(),
+                thread_id: "thr-k01".to_owned(),
+                items: p1_cumulative,
+                latest_seq: Some(162),
+                thread: Some(remote_summary_162.clone()),
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+            },
+        })],
+        4,
+    );
+    {
+        let model = ui.model.borrow();
+        let active = model
+            .active_remote_thread
+            .as_ref()
+            .expect("active remote thread present");
+        assert_eq!(active.thread.earliest_loaded_seq, Some(81));
+        assert!(active.thread.has_older_history);
+    }
+    let p2_cursors: Vec<Option<i64>> = sent_cmds
+        .borrow()
+        .iter()
+        .filter_map(|c| match c {
+            UiCommand::LoadRemoteTranscriptPage { before_seq, .. } => Some(*before_seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(p2_cursors, vec![Some(81)]);
+
+    // 7. Real P2 (`41..=80` in cumulative `1..=162`) arrives -> seq=60 hits, 210 revalidates ONCE,
+    //    208 dispatches `SendRemoteAnnotatedPrompt` ONCE, and 207/Rail settle cleanly!
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 5,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-k01".to_owned(),
+                thread_id: "thr-k01".to_owned(),
+                items: make_range(1, 162),
+                latest_seq: Some(162),
+                thread: Some(remote_summary_162.clone()),
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+            },
+        })],
+        5,
+    );
+    {
+        let model = ui.model.borrow();
+        let active = model
+            .active_remote_thread
+            .as_ref()
+            .expect("active remote thread present");
+        assert_eq!(active.thread.earliest_loaded_seq, Some(41));
+        assert!(active.thread.has_older_history);
+    }
+    assert_eq!(revalidate_notices.borrow().len(), 1);
+    assert_eq!(revalidate_notices.borrow()[0].request_id, submit_req_id);
+    assert!(extras_ctrl.pending_preflights.borrow().is_empty());
+    assert!(transcript_ctrl.pagination.borrow().pending_older.is_none());
+    assert!(
+        extras_ctrl
+            .prompt_rail
+            .borrow()
+            .pending_jump_item_id
+            .is_none()
+    );
+    let remote_send_count = sent_cmds
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, UiCommand::SendRemoteAnnotatedPrompt { .. }))
+        .count();
+    assert_eq!(
+        remote_send_count, 1,
+        "K01: 208 must dispatch SendRemoteAnnotatedPrompt EXACTLY once"
+    );
+
+    // 8. P2-4: Directly verify a non-paginated `Reconnected` bridging an UNFILLED gap (`41..=120`)
+    //    on a fresh isolated window (`earliest_loaded_seq == Some(121)`, `1..=40` still isolated):
+    //    receiving `1..=162` contiguously unblocks `1..=40`, jumps `earliest_loaded_seq` from
+    //    `Some(121)` -> `Some(1)`, reaches `items_by_seq.len() == 162`, and empties the shield!
+    ui.model.borrow_mut().active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-k01".to_owned(),
+        "Peer K01".to_owned(),
+        remote_summary.clone(),
+        make_remote_tail(),
+        3,
+    ));
+    ui.page_coordinator
+        .borrow_mut()
+        .record_isolated_remote_history_seqs(
+            "peer-k01",
+            "thr-k01",
+            &(1..=40).collect::<Vec<i64>>(),
+        );
+    {
+        let model = ui.model.borrow();
+        let active = model
+            .active_remote_thread
+            .as_ref()
+            .expect("active remote thread present");
+        assert_eq!(active.thread.earliest_loaded_seq, Some(121));
+        assert_eq!(active.items_by_seq.len(), 40);
+    }
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .isolated_remote_history_seqs_for("peer-k01", "thr-k01")
+            .len(),
+        40
+    );
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 6,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-k01".to_owned(),
+                thread_id: "thr-k01".to_owned(),
+                items: make_range(1, 162),
+                latest_seq: Some(162),
+                thread: Some(remote_summary_162),
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::Reconnected,
+            },
+        })],
+        6,
+    );
+    let model = ui.model.borrow();
+    let active = model
+        .active_remote_thread
+        .as_ref()
+        .expect("active remote thread present");
+    assert_eq!(
+        active.thread.earliest_loaded_seq,
+        Some(1),
+        "K01(P2-4): non-paginated Reconnected filling gap 41..=120 must jump earliest from 121 -> 1"
+    );
+    assert_eq!(
+        active.items_by_seq.len(),
+        162,
+        "K01(P2-4): all 162 items must be present after gap-bridging Reconnected"
+    );
+    assert!(
+        ui.page_coordinator
+            .borrow()
+            .isolated_remote_history_seqs_for("peer-k01", "thr-k01")
+            .is_empty(),
+        "K01(P2-4): isolated shield must be emptied once gap 41..=120 is contiguously bridged"
+    );
 }

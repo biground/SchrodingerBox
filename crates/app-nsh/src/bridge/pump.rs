@@ -1289,20 +1289,30 @@ impl PumpDriver {
                             sync_deferred_page_reload_and_promote(ui, &self.recovery, outcome);
                         }
                         InBandRecoveryAdvance::Failure { operation, message } => {
-                            if !self.recovery.is_recovering()
-                                && super::recovery::parse_operation_and_target(&operation).0
-                                    == "HydratePinnedThreads"
-                            {
-                                self.recovery.reclaim_front_solicited_idle_hydrate_permit();
-                            }
-                            let isolated = self.recovery.isolated_targets();
-                            if let Some(err) =
-                                self.recovery.on_recovery_failure(&operation, &message)
-                            {
-                                fail_fenced_reads_on_recovery_abort(ui, &operation, &err);
-                                mark_isolated_targets_needs_reload(ui, isolated, dirty);
-                                ui.signals.recovery_error.set(Some(err));
-                                dirty.app = true;
+                            let is_hydrate_err =
+                                super::recovery::parse_operation_and_target(&operation).0
+                                    == "HydratePinnedThreads";
+                            let handled_solicited_err = if is_hydrate_err {
+                                if !self.recovery.is_recovering() {
+                                    self.recovery.reclaim_front_solicited_idle_hydrate_permit();
+                                    false
+                                } else {
+                                    self.recovery
+                                        .reclaim_front_in_flight_solicited_hydrate_if_front()
+                                }
+                            } else {
+                                false
+                            };
+                            if !handled_solicited_err {
+                                let isolated = self.recovery.isolated_targets();
+                                if let Some(err) =
+                                    self.recovery.on_recovery_failure(&operation, &message)
+                                {
+                                    fail_fenced_reads_on_recovery_abort(ui, &operation, &err);
+                                    mark_isolated_targets_needs_reload(ui, isolated, dirty);
+                                    ui.signals.recovery_error.set(Some(err));
+                                    dirty.app = true;
+                                }
                             }
                         }
                     }
@@ -6138,6 +6148,30 @@ mod wave2b_r2_tests {
                         1
                     ),
                     "J11: newly invalidated generation must still be rejected as invalid"
+                );
+                // L10: backfilling an older generation in a full table must evict a strictly
+                // older generation (`*g < generation`), never a newer entry in the same group.
+                coord.record_invalidated_generation(
+                    PageConsumer::Transcript,
+                    PageDirection::Older,
+                    100,
+                );
+                assert_eq!(coord.invalidated_generations.len(), 256);
+                assert!(
+                    coord.invalidated_generations.contains(&(
+                        PageConsumer::Transcript,
+                        PageDirection::Older,
+                        100
+                    )),
+                    "L10: backfilled generation 100 must be retained"
+                );
+                assert!(
+                    coord.invalidated_generations.contains(&(
+                        PageConsumer::Transcript,
+                        PageDirection::Older,
+                        300
+                    )),
+                    "L10: newer generation 300 must not be evicted when older entries exist"
                 );
                 for idx in 0..40usize {
                     let h = format!("peer-h10-{idx:02}");

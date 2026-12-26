@@ -405,6 +405,7 @@ pub fn reduce(
             // `(ticket, covered_ids)` from `PumpDriver`; fall back to target-scoped permit
             // matching (direct `reduce()` tests) or post-`Lagged` hydration ticket. During partial
             // recovery hydration, ONLY borrow (never `.take()`) `pending_lag_hydrate_reconcile_ticket`!
+            let from_solicited_permit = pump_matched.is_some();
             let (reconcile_ids, confirmed_ticket) = if let Some((ticket, covered)) = pump_matched {
                 ui.sync_consume_solicited_hydrate_permit(ticket, &covered);
                 (covered.into_iter().collect(), Some(ticket))
@@ -425,11 +426,13 @@ pub fn reduce(
             };
             let mut reconciled =
                 ui.reconcile_local_threads_interactions(&reconcile_ids, confirmed_ticket);
-            if !is_partial_recovery && confirmed_ticket.is_some() {
-                if !is_unconfirmed_exit && hydrated_ids.is_empty() {
+            if confirmed_ticket.is_some() {
+                if ((!is_partial_recovery && !is_unconfirmed_exit) || from_solicited_permit)
+                    && hydrated_ids.is_empty()
+                {
                     reconciled += ui.clear_absent_local_thread_interactions(&reconcile_ids);
                 }
-                if !recovery_absent_ids.is_empty() {
+                if !is_partial_recovery && !recovery_absent_ids.is_empty() {
                     reconciled += ui.clear_absent_local_thread_interactions(&recovery_absent_ids);
                 }
             }
@@ -580,6 +583,7 @@ pub fn reduce(
                         target_local_seq: None,
                         generation: next_gen,
                     });
+                    ui.clear_reopening_remote_without_selection();
                     ui.notify_recovery_target(Some(tid.clone()), None, None);
                     let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
                     for (req, sw_id) in drain_remote_pages_and_prune_backpressure(ui, None, true) {
@@ -1493,6 +1497,7 @@ pub fn reduce(
                             target_local_seq: None,
                             generation: next_gen,
                         });
+                        ui.clear_reopening_remote_without_selection();
                         ui.notify_recovery_target(Some(tid.clone()), None, None);
                         let pref_key = local_thread_pref_key(&tid);
                         if !ui.open_and_activate_session_tab(pref_key) {
@@ -2804,6 +2809,7 @@ pub fn reduce(
                                         target_local_seq: None,
                                         generation: next_gen,
                                     });
+                                ui.clear_reopening_remote_without_selection();
                                 ui.notify_recovery_target(
                                     None,
                                     None,
@@ -3376,21 +3382,130 @@ pub fn reduce(
                     effects.push(EffectRequest::DispatchCommand(Box::new(cmd)));
                 }
             } else {
-                // Full resync (`Reconnected` / `Lagged`): clear any isolated remote page shield.
-                ui.page_coordinator
-                    .borrow_mut()
-                    .clear_isolated_remote_history_seqs(&host_id, &thread_id);
+                // K01: Core's non-paginated `RemoteResyncReason::Reconnected` / `Lagged` merges
+                // snapshots into its existing `view.items_by_seq` and emits the cumulative item
+                // set (which may STILL contain previously isolated non-adjacent old pages like
+                // `1..=40`). NEVER clear `isolated_remote_history_seqs` unless the gap is
+                // contiguously bridged; filter BOTH `ui.model` and `observer_clone` consistently!
+                let (prev_has_older, prev_has_newer, prev_total) = {
+                    let model = ui.model.borrow();
+                    model
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+                        .map(|v| {
+                            (
+                                v.thread.has_older_history,
+                                v.thread.has_newer_history,
+                                v.thread.total_transcript_items,
+                            )
+                        })
+                        .unwrap_or((false, false, 0))
+                };
+                let raw_items_len = items.len();
+                let event_total = thread
+                    .as_ref()
+                    .map(|s| s.total_transcript_items)
+                    .unwrap_or(0);
+                let reported_total = prev_total.max(event_total).max(raw_items_len);
+                let existing_isolated = ui
+                    .page_coordinator
+                    .borrow()
+                    .isolated_remote_history_seqs_for(&host_id, &thread_id);
+                let (filtered_items, effective_isolated) = if existing_isolated.is_empty() {
+                    (items, BTreeSet::new())
+                } else {
+                    let non_isolated_seqs: BTreeSet<i64> = items
+                        .iter()
+                        .map(|it| it.item_seq)
+                        .filter(|s| !existing_isolated.contains(s))
+                        .collect();
+                    let mut unblocked = BTreeSet::new();
+                    if let Some(&min_non_iso) = non_isolated_seqs.first() {
+                        let mut probe = min_non_iso.checked_sub(1);
+                        while let Some(seq) = probe {
+                            if existing_isolated.contains(&seq) {
+                                unblocked.insert(seq);
+                                probe = seq.checked_sub(1);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(&max_non_iso) = non_isolated_seqs.last() {
+                        let mut probe = max_non_iso.checked_add(1);
+                        while let Some(seq) = probe {
+                            if existing_isolated.contains(&seq) {
+                                unblocked.insert(seq);
+                                probe = seq.checked_add(1);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if !unblocked.is_empty() {
+                        ui.page_coordinator
+                            .borrow_mut()
+                            .remove_isolated_remote_history_seqs(&host_id, &thread_id, &unblocked);
+                    }
+                    let effective_isolated: BTreeSet<i64> =
+                        existing_isolated.difference(&unblocked).copied().collect();
+                    let filtered: Vec<SequencedTranscriptItem> = if effective_isolated.is_empty() {
+                        items
+                    } else {
+                        items
+                            .into_iter()
+                            .filter(|it| !effective_isolated.contains(&it.item_seq))
+                            .collect()
+                    };
+                    if !effective_isolated.is_empty()
+                        && let Some(CoreEvent::RemoteThreadResynced {
+                            items: obs_items, ..
+                        }) = observer_clone.as_mut()
+                    {
+                        *obs_items = filtered.clone();
+                    }
+                    (filtered, effective_isolated)
+                };
                 let applied = ui
                     .model
                     .borrow_mut()
                     .apply_remote_thread_resynced_with_meta(
                         &host_id,
                         &thread_id,
-                        items,
+                        filtered_items,
                         thread,
                         Some(pending_interactions),
                         reason,
                     );
+                if applied && !effective_isolated.is_empty() {
+                    let mut model = ui.model.borrow_mut();
+                    if let Some(v) = model
+                        .active_remote_thread
+                        .as_mut()
+                        .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+                    {
+                        let has_older_isolated = v
+                            .thread
+                            .earliest_loaded_seq
+                            .is_some_and(|e| effective_isolated.range(..e).next().is_some());
+                        let has_newer_isolated = v.thread.latest_loaded_seq.is_some_and(|l| {
+                            l.checked_add(1).is_some_and(|next_seq| {
+                                effective_isolated.range(next_seq..).next().is_some()
+                            })
+                        });
+                        if has_older_isolated
+                            || (v.items_by_seq.len() < reported_total && prev_has_older)
+                        {
+                            v.thread.has_older_history = true;
+                        }
+                        if has_newer_isolated
+                            || (v.items_by_seq.len() < reported_total && prev_has_newer)
+                        {
+                            v.thread.has_newer_history = true;
+                        }
+                    }
+                }
                 let active_sw = ui
                     .model
                     .borrow()
@@ -3457,6 +3572,10 @@ pub fn reduce(
             let reopening_same_without_selection = was_active_remote
                 && ui.latest_selection.borrow().is_none()
                 && ui.accepted_remote_opens_count(&host_id, &thread_id) > 0;
+            // L11: unconditionally clear any prior cold-start reopen marker on every
+            // `RemoteThreadClosed`, re-arming only when closing the active remote view with a
+            // matching accepted reopen already in flight and no explicit selection.
+            ui.clear_reopening_remote_without_selection();
             if ui
                 .model
                 .borrow_mut()
@@ -3467,15 +3586,6 @@ pub fn reduce(
                         .borrow_mut()
                         .reopening_active_remote_without_selection =
                         Some((host_id.clone(), thread_id.clone()));
-                } else {
-                    let mut tr = ui.transient.borrow_mut();
-                    if tr
-                        .reopening_active_remote_without_selection
-                        .as_ref()
-                        .is_some_and(|(h, t)| h == &host_id && t == &thread_id)
-                    {
-                        tr.reopening_active_remote_without_selection = None;
-                    }
                 }
                 effects.push(EffectRequest::ClearRemoteStreamScope);
                 dirty.mark_dispose_thread(Origin::Remote { host: host_id }, thread_id);
@@ -3704,6 +3814,12 @@ pub fn reduce(
                 &thread_id,
                 &interaction_id,
             ) > 0
+            {
+                dirty.transient = true;
+            }
+            // K03: single-writer exact `interaction_id` retirement for previously snapshot-removed
+            // protected remote writes; unrelated successes leave other unobserved RPC IDs intact.
+            if ui.acknowledge_remote_interaction_rpc_resolved(&host_id, &thread_id, &interaction_id)
             {
                 dirty.transient = true;
             }
@@ -5500,6 +5616,7 @@ fn converge_active_target_after_removal(
                 target_local_seq: None,
                 generation: next_gen,
             });
+            ui.clear_reopening_remote_without_selection();
             ui.notify_recovery_target(Some(thread_id.clone()), None, None);
             effects.push(EffectRequest::ClearRemoteStreamScope);
             if needs_load {
@@ -5545,6 +5662,7 @@ fn converge_active_target_after_removal(
                 target_local_seq: None,
                 generation: next_gen,
             });
+            ui.clear_reopening_remote_without_selection();
             ui.notify_recovery_target(None, None, Some((host_id.clone(), thread_id.clone(), None)));
             if !already_resident {
                 ui.record_pending_effect_remote_open(host_id.clone(), thread_id.clone());
@@ -5577,6 +5695,7 @@ fn converge_active_target_after_removal(
                 host_id: None,
                 shared_workspace_id: None,
             });
+            ui.clear_reopening_remote_without_selection();
             ui.notify_recovery_target(None, None, None);
             effects.push(EffectRequest::ClearRemoteStreamScope);
             dirty.evict_non_resident_rows = true;
@@ -5630,6 +5749,7 @@ fn maybe_schedule_startup_active_tab_load(ui: &UiStore, effects: &mut Vec<Effect
                 target_local_seq: None,
                 generation: next_gen,
             });
+            ui.clear_reopening_remote_without_selection();
             let _ = super::dispatch::prune_invalid_navigation_backpressure(ui);
             effects.push(EffectRequest::DispatchCommand(Box::new(
                 UiCommand::SelectThread {
@@ -5658,6 +5778,7 @@ fn maybe_schedule_startup_active_tab_load(ui: &UiStore, effects: &mut Vec<Effect
                 target_local_seq: None,
                 generation: next_gen,
             });
+            ui.clear_reopening_remote_without_selection();
             let _ = super::dispatch::prune_invalid_navigation_backpressure(ui);
             ui.record_pending_effect_remote_open(host_id.to_owned(), thread_id.to_owned());
             effects.push(EffectRequest::DispatchCommand(Box::new(
