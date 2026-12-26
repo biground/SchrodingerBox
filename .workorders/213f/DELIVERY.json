@@ -1,0 +1,39 @@
+{
+  "ticket": "213f",
+  "title": "F-Wave2B R2 共享父层分页终态总线与审批/导入桥接阻断项闭环 (B01/B02 父层 + B03/B04/B05/N01/N09)",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213f-wave2b-r2-parent-bridge-closure",
+  "base_sha": "46937f94d75636d5c2281b8c9954383f3b280129",
+  "head_sha": "4357faf608c77134662b8e50710d7f9f3fdbc240",
+  "merge_sha": "24df62078d99b5d7c2c4329abcbb0bdf94a62b2f",
+  "merged_at": "2026-12-26T02:52:45+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2ae691842-585",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2ae80183b-593",
+  "review_rounds": 2,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 2,
+  "review_report": ".workorders/213f/REVIEW_R2.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (317 passed; 0 failed)"
+  },
+  "modified_files": [
+    "crates/app-nsh/src/bridge/dispatch.rs",
+    "crates/app-nsh/src/bridge/pump.rs",
+    "crates/app-nsh/src/bridge/reducer.rs",
+    "crates/app-nsh/src/contracts/ports.rs",
+    "crates/app-nsh/src/features/cards/approval.rs",
+    "crates/app-nsh/src/features/cards/mod.rs",
+    "crates/app-nsh/src/features/cards/tests.rs",
+    "crates/app-nsh/src/features/commands/import_modal.rs",
+    "crates/app-nsh/src/features/commands/mod.rs",
+    "crates/app-nsh/src/features/commands/tests.rs",
+    "crates/app-nsh/src/store/mod.rs"
+  ]
+}

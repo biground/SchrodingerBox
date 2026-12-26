@@ -1,0 +1,33 @@
+{
+  "ticket": "213h",
+  "title": "F-Wave2B R2 工作区右栏分页未送达回收与边界加固闭环 (B02/B04 211 侧 + N01/N04/N05/N07/N08/N10)",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213h-wave2b-r2-workspace-closure",
+  "base_sha": "24df62078d99b5d7c2c4329abcbb0bdf94a62b2f",
+  "head_sha": "323085cf365e07acf0f69001d6dd7703ef5fc371",
+  "merge_sha": "bfd31b3badaab64b24cdc53bc44877af6ebb02ba",
+  "merged_at": "2026-12-26T03:18:10+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2ae8d4883-608",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2ae9fce94-619",
+  "review_rounds": 1,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 4,
+  "review_report": ".workorders/213h/REVIEW_R1.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (325 passed; 0 failed)"
+  },
+  "modified_files": [
+    "crates/app-nsh/src/features/workspace/diff_preflight.rs",
+    "crates/app-nsh/src/features/workspace/files_library.rs",
+    "crates/app-nsh/src/features/workspace/mod.rs",
+    "crates/app-nsh/src/features/workspace/review_pending.rs",
+    "crates/app-nsh/src/features/workspace/tests.rs"
+  ]
+}

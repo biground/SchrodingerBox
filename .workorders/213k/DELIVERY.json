@@ -1,0 +1,43 @@
+{
+  "ticket": "213k",
+  "title": "F-Wave2B R4 父层桥接/事件泵/卡片/导入全量 P1 阻塞项闭环 (E01/E02/E04~E07 + F09/F11~F15)",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213k-wave2b-r4-bridge-cards-commands",
+  "base_sha": "6451bb2058326dff85d5b44e34b67bdcc37eec6c",
+  "head_sha": "b2e531a3c024d284edc12e9d447d8951217dc497",
+  "merge_sha": "5e69f552b3ca39503d280ac9663b10867e81b292",
+  "merged_at": "2026-12-26T05:41:13+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2aefa92ca-668",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2af1f1887-698",
+  "review_rounds": 1,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 8,
+  "review_report": ".workorders/213k/REVIEW_R1.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (359 passed; 0 failed)",
+    "integrated_test_runs": "3/3 passed (364 passed; 0 failed)",
+    "unique_crates": 434,
+    "pure_crate_names": 321,
+    "gpui_crates": 0,
+    "quickjs_crates": 0
+  },
+  "modified_files": [
+    "crates/app-nsh/src/bridge/dispatch.rs",
+    "crates/app-nsh/src/bridge/pump.rs",
+    "crates/app-nsh/src/bridge/recovery.rs",
+    "crates/app-nsh/src/bridge/reducer.rs",
+    "crates/app-nsh/src/features/cards/mod.rs",
+    "crates/app-nsh/src/features/cards/tests.rs",
+    "crates/app-nsh/src/features/commands/import_modal.rs",
+    "crates/app-nsh/src/features/commands/mod.rs",
+    "crates/app-nsh/src/features/commands/tests.rs",
+    "crates/app-nsh/src/store/mod.rs"
+  ]
+}

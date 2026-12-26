@@ -1,0 +1,41 @@
+{
+  "ticket": "213n",
+  "title": "F-Wave2B R6 最后 4 项 P1 阻塞项闭环 (I01~I04) 与同文件边界收口 (J09~J14)",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213n-wave2b-r6-final-closure",
+  "base_sha": "5ee841f5934f667ca992554c7dc4676336bdd257",
+  "head_sha": "a77ce6c46f3c38c93e82de69d0e34d5c907a769c",
+  "merge_sha": "44054bb01c7a9909808180558d26dad771061c5f",
+  "merged_at": "2026-12-26T07:54:18+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2af887cd1-737",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2af99304e-742",
+  "review_rounds": 1,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 4,
+  "review_report": ".workorders/213n/REVIEW_R1.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (372 passed; 0 failed)",
+    "integrated_test_runs": "3/3 passed (372 passed; 0 failed)",
+    "pure_crate_names": 321,
+    "gpui_crates": 0,
+    "quickjs_crates": 0
+  },
+  "modified_files": [
+    "crates/app-nsh/src/bridge/dispatch.rs",
+    "crates/app-nsh/src/bridge/pump.rs",
+    "crates/app-nsh/src/bridge/recovery.rs",
+    "crates/app-nsh/src/bridge/reducer.rs",
+    "crates/app-nsh/src/features/cards/tests.rs",
+    "crates/app-nsh/src/features/commands/mod.rs",
+    "crates/app-nsh/src/features/commands/tests.rs",
+    "crates/app-nsh/src/features/message_extras/tests.rs",
+    "crates/app-nsh/src/store/mod.rs"
+  ]
+}

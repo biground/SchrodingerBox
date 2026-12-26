@@ -2268,6 +2268,149 @@
       "reviewVerdict": "R-1 approve_with_notes (0 P0, 0 P1, 7 P2)"
     },
     {
+      "id": "213f",
+      "title": "F-Wave2B R2 共享父层分页终态总线与审批/导入桥接阻断项闭环 (B01/B02 父层 + B03/B04/B05/N01/N09)",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213f-wave2b-r2-parent-bridge-closure",
+      "baseSha": "46937f94d75636d5c2281b8c9954383f3b280129",
+      "commitSha": "4357faf608c77134662b8e50710d7f9f3fdbc240",
+      "mergeSha": "24df62078d99b5d7c2c4329abcbb0bdf94a62b2f",
+      "builderThread": "thr-1a2ae691842-585",
+      "reviewerThread": "thr-1a2ae80183b-593",
+      "reviewVerdict": "R-2 approve_with_notes (0 P0, 0 P1, 2 P2)"
+    },
+    {
+      "id": "213g",
+      "title": "F-Wave2B R2 对话流与消息增强阻断项闭环 (B01/B02 消费端 + B06 + B07 + N01/N03/N04/N06)",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213g-wave2b-r2-transcript-extras-closure",
+      "baseSha": "24df62078d99b5d7c2c4329abcbb0bdf94a62b2f",
+      "commitSha": "2355094f1935e2abeaa4d791b237a61be436ee56",
+      "mergeSha": "dc8e53eb37b788434373450c5e32d5bf0c40a038",
+      "builderThread": "thr-1a2ae8d3bea-604",
+      "reviewerThread": "thr-1a2aea23402-624",
+      "reviewVerdict": "R-1 approve_with_notes (0 P0, 0 P1, 4 P2)"
+    },
+    {
+      "id": "213h",
+      "title": "F-Wave2B R2 工作区右栏分页未送达回收与边界加固闭环 (B02/B04 211 侧 + N01/N04/N05/N07/N08/N10)",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213h-wave2b-r2-workspace-closure",
+      "baseSha": "24df62078d99b5d7c2c4329abcbb0bdf94a62b2f",
+      "commitSha": "323085cf365e07acf0f69001d6dd7703ef5fc371",
+      "mergeSha": "bfd31b3badaab64b24cdc53bc44877af6ebb02ba",
+      "builderThread": "thr-1a2ae8d4883-608",
+      "reviewerThread": "thr-1a2ae9fce94-619",
+      "reviewVerdict": "R-1 approve_with_notes (0 P0, 0 P1, 4 P2)"
+    },
+    {
+      "id": "213i",
+      "title": "F-Wave2B R3 桥接/事件泵/卡片/导入全量阻塞项闭环 (C01~C07 + D12)",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213i-wave2b-r3-bridge-cards-commands",
+      "baseSha": "dc8e53eb37b788434373450c5e32d5bf0c40a038",
+      "commitSha": "32a108feb251e5d4d64e78ec3208367e1df18033",
+      "mergeSha": "6451bb2058326dff85d5b44e34b67bdcc37eec6c",
+      "builderThread": "thr-1a2aec2893a-633",
+      "reviewerThread": "thr-1a2aedf0d76-660",
+      "reviewVerdict": "R-1 approve_with_notes (0 P0, 0 P1, 6 P2)"
+    },
+    {
+      "id": "213j",
+      "title": "F-Wave2B R3 右栏检视器/消息增强/对话流消费端加固闭环 (C02 211 侧 + D06/D07/D08/D09/D10/D11/D13)",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213j-wave2b-r3-leaf-domains",
+      "baseSha": "dc8e53eb37b788434373450c5e32d5bf0c40a038",
+      "commitSha": "504e2d44ac444832caa578ea78a4ae35a3bfca7e",
+      "mergeSha": "b095a482bf5ce897f840d436cab147c3369d73c9",
+      "builderThread": "thr-1a2aec29554-637",
+      "reviewerThread": "thr-1a2aed292bc-648",
+      "reviewVerdict": "R-1 approve_with_notes (0 P0, 0 P1, 5 P2)"
+    },
+    {
+      "id": "213k",
+      "title": "F-Wave2B R4 父层桥接/事件泵/卡片/导入全量 P1 阻塞项闭环 (E01/E02/E04~E07 + F09/F11~F15)",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213k-wave2b-r4-bridge-cards-commands",
+      "baseSha": "6451bb2058326dff85d5b44e34b67bdcc37eec6c",
+      "commitSha": "b2e531a3c024d284edc12e9d447d8951217dc497",
+      "mergeSha": "5e69f552b3ca39503d280ac9663b10867e81b292",
+      "builderThread": "thr-1a2aefa92ca-668",
+      "reviewerThread": "thr-1a2af1f1887-698",
+      "reviewVerdict": "R-1 approve_with_notes (0 P0, 0 P1, 8 P2)"
+    },
+    {
+      "id": "213l",
+      "title": "F-Wave2B R4 消费端（207/210/211）阻塞项与边界全量闭环 (E03 + F06/F07/F09/F10)",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213l-wave2b-r4-leaf-consumers",
+      "baseSha": "6451bb2058326dff85d5b44e34b67bdcc37eec6c",
+      "commitSha": "580b2afe2c93f25394c6c57ae4b764aebb4b7c02",
+      "mergeSha": "c22ca03acb34eb7c02625a8fcf27b07188a96152",
+      "builderThread": "thr-1a2aefa9d94-672",
+      "reviewerThread": "thr-1a2af0bd33a-683",
+      "reviewVerdict": "R-1 approve_with_notes (0 P0, 0 P1, 5 P2)"
+    },
+    {
+      "id": "213m",
+      "title": "F-Wave2B R5 全量 7 项 P1 阻塞项闭环 (G01~G07) 与关联边界收口 (H08~H12 + 测试锁校准)",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213m-wave2b-r5-batch-closure",
+      "baseSha": "5e69f552b3ca39503d280ac9663b10867e81b292",
+      "commitSha": "505028b44dfd3ec3afb54db106b4e1f4b3b3dfd9",
+      "mergeSha": "5ee841f5934f667ca992554c7dc4676336bdd257",
+      "builderThread": "thr-1a2af3c9036-706",
+      "reviewerThread": "thr-1a2af606902-720",
+      "reviewVerdict": "R-2 approve_with_notes (0 P0, 0 P1, 2 P2)"
+    },
+    {
+      "id": "213n",
+      "title": "F-Wave2B R6 最后 4 项 P1 阻塞项闭环 (I01~I04) 与同文件边界收口 (J09~J14)",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213n-wave2b-r6-final-closure",
+      "baseSha": "5ee841f5934f667ca992554c7dc4676336bdd257",
+      "commitSha": "a77ce6c46f3c38c93e82de69d0e34d5c907a769c",
+      "mergeSha": "44054bb01c7a9909808180558d26dad771061c5f",
+      "builderThread": "thr-1a2af887cd1-737",
+      "reviewerThread": "thr-1a2af99304e-742",
+      "reviewVerdict": "R-1 approve_with_notes (0 P0, 0 P1, 4 P2)"
+    },
+    {
+      "id": "213o",
+      "title": "F-Wave2B R7 最后 4 项二阶组合 P1 (K01~K04) 与 L09~L14 终极收官闭环",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213o-wave2b-r7-final-closure",
+      "baseSha": "44054bb01c7a9909808180558d26dad771061c5f",
+      "commitSha": "233bac6121e28adcc4410f5af83760fad975b775",
+      "mergeSha": "c99df9320ada109b0add5c827f96ce51e46e3949",
+      "builderThread": "thr-1a2afb23d29-750",
+      "reviewerThread": "thr-1a2afc505d8-755",
+      "reviewVerdict": "R-2 approve_with_notes (0 P0, 0 P1, 3 P2)"
+    },
+    {
+      "id": "213p",
+      "title": "F-Wave2B R8 最后 6 项跨模块终态守恒 P1 (M01~M06) 与 N09/N11 终极收官闭环",
+      "status": "human_check",
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/213p-wave2b-r8-final-closure",
+      "baseSha": "c99df9320ada109b0add5c827f96ce51e46e3949",
+      "commitSha": "2a7c1ad4741f8b5a3d470b0f4d113ec9fbeddd34",
+      "mergeSha": "5d63d67bef7840b3b84d1046bf2a71f5cb27adf4",
+      "builderThread": "thr-1a2affb94c1-769",
+      "reviewerThread": "thr-1a2b0205f2f-781",
+      "reviewVerdict": "R-1 approve_with_notes (0 P0, 0 P1, 4 P2)"
+    },
+    {
       "id": "214",
       "title": "Wave 2C 设置窗口外壳与核心页签迁移（features/settings_shell/**）",
       "status": "in_progress",
@@ -2317,6 +2460,12 @@
       "ticketId": "213d",
       "event": "nsh-migration:wave2b-closure-merged",
       "summary": "F-Wave2B R1 全部 15 P1 / 8 P2 闭环四单（213b/213c/213d/213e）全部通过 DeepSeek R-* 独立复审并合入 feat/nsh-migration @ d71d78c0（45 文件 rustfmt=0，workbench-app-nsh 0 告警，连续 3/3 轮 305/305 --locked 单测通过，0 GPUI / 0 QuickJS），提交全量台账停机交接待发起 F-Wave2B R2"
+    },
+    {
+      "at": "2026-12-26T10:25:00+08:00",
+      "ticketId": "213p",
+      "event": "nsh-migration:wave2b-r2-r8-closure-merged",
+      "summary": "F-Wave2B R2~R8 全部 11 张增量闭环单（213f~213p）通过 DeepSeek R-* 独立复审并合入 feat/nsh-migration @ 5d63d67b（7 文件 rustfmt=0，workbench-app-nsh 0 告警，连续 3/3 轮 380/380 --locked 单测通过，321 纯 crate 名 0 GPUI / 0 QuickJS，与 Wave 2C 三路 214/215/216 merge-tree 零冲突），提交全量台账停机跨机交接待发起 F-Wave2B R9"
     }
   ]
 }

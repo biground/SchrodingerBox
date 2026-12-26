@@ -1,0 +1,37 @@
+{
+  "ticket": "213l",
+  "title": "F-Wave2B R4 消费端（207/210/211）阻塞项与边界全量闭环 (E03 + F06/F07/F09/F10)",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213l-wave2b-r4-leaf-consumers",
+  "base_sha": "6451bb2058326dff85d5b44e34b67bdcc37eec6c",
+  "head_sha": "580b2afe2c93f25394c6c57ae4b764aebb4b7c02",
+  "merge_sha": "c22ca03acb34eb7c02625a8fcf27b07188a96152",
+  "merged_at": "2026-12-26T05:17:00+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2aefa9d94-672",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2af0bd33a-683",
+  "review_rounds": 1,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 5,
+  "review_report": ".workorders/213l/REVIEW_R1.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (355 passed; 0 failed)"
+  },
+  "modified_files": [
+    "crates/app-nsh/src/features/message_extras/mod.rs",
+    "crates/app-nsh/src/features/message_extras/preflight.rs",
+    "crates/app-nsh/src/features/message_extras/tests.rs",
+    "crates/app-nsh/src/features/transcript/pagination.rs",
+    "crates/app-nsh/src/features/transcript/stream.rs",
+    "crates/app-nsh/src/features/transcript/tests.rs",
+    "crates/app-nsh/src/features/workspace/files_library.rs",
+    "crates/app-nsh/src/features/workspace/mod.rs",
+    "crates/app-nsh/src/features/workspace/tests.rs"
+  ]
+}

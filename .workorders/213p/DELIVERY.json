@@ -1,0 +1,39 @@
+{
+  "ticket": "213p",
+  "title": "F-Wave2B R8 最后 6 项跨模块终态守恒 P1 (M01~M06) 与 N09/N11 终极收官闭环",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213p-wave2b-r8-final-closure",
+  "base_sha": "c99df9320ada109b0add5c827f96ce51e46e3949",
+  "head_sha": "2a7c1ad4741f8b5a3d470b0f4d113ec9fbeddd34",
+  "merge_sha": "5d63d67bef7840b3b84d1046bf2a71f5cb27adf4",
+  "merged_at": "2026-12-26T10:21:29+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2affb94c1-769",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2b0205f2f-781",
+  "review_rounds": 1,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 4,
+  "review_report": ".workorders/213p/REVIEW_R1.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (380 passed; 0 failed)",
+    "integrated_test_runs": "3/3 passed (380 passed; 0 failed)",
+    "pure_crate_names": 321,
+    "gpui_crates": 0,
+    "quickjs_crates": 0
+  },
+  "modified_files": [
+    "crates/app-nsh/src/bridge/dispatch.rs",
+    "crates/app-nsh/src/bridge/pump.rs",
+    "crates/app-nsh/src/bridge/recovery.rs",
+    "crates/app-nsh/src/bridge/reducer.rs",
+    "crates/app-nsh/src/features/cards/tests.rs",
+    "crates/app-nsh/src/features/message_extras/tests.rs",
+    "crates/app-nsh/src/store/mod.rs"
+  ]
+}

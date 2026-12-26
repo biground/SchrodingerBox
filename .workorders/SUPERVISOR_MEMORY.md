@@ -34,6 +34,19 @@
     - `213d`（`d71d78c0`，`R-213d` R3 `approve_with_notes` 0 P0 / 0 P1）
   - **合入后全量实证**：45 份修改 `.rs` `rustfmt=0`、`cargo check -p workbench-app-nsh --bins --tests --locked` 0 告警、连续 3/3 轮 **305/305** `--locked` 单测通过、0 GPUI / 0 QuickJS crate。
   - **接棒首步**：立刻恢复 `thr-1a2ad3ed441-475`（或新派 `codex / office/cpa/gpt-6.3-astra / ultra`）执行 **`F-Wave2B` Round 2 增量终审**（`b818ff95..d71d78c0`）→ 拿到 `go` 后合入已过 `R-*` 待命的 Wave 2C 三路（`214`/`215`/`216`）并派发 `F-Wave2C`！详见 `.workorders/HANDOFF_20261225_WAVE2B_CLOSURE.md`。
+- **NSH Wave 2B R2~R8 Closure Cross-Machine Handoff Checkpoint (2026-12-26 10:25)**:
+  - **当前主监督会话**：`thr-1a2ae4b7113-576`；阶段终审官：`thr-1a2ae4dc1bc-580`（`F-Wave2B` R2~R8）。
+  - **最新集成业务合并 HEAD**：`feat/nsh-migration @ 5d63d67bef7840b3b84d1046bf2a71f5cb27adf4`（紧随台账提交，工作区 100% 干净）。
+  - **本轮新增完成双审并 `--no-ff` 合入的 11 张闭环单（`213f`~`213p`）**：
+    - R2 -> `213f`/`213h`/`213g`（`dc8e53eb`，332/332 × 3）
+    - R3 -> `213j`/`213i`（`6451bb20`，350/350 × 3）
+    - R4 -> `213l`/`213k`（`5e69f552`，364/364 × 3）
+    - R5 -> `213m`（`5ee841f5`，369/369 × 3）
+    - R6 -> `213n`（`44054bb0`，372/372 × 3）
+    - R7 -> `213o`（`c99df932`，375/375 × 3，92/92 `PumpDriver` 锁覆盖）
+    - R8 -> **`213p`**（分支 HEAD `2a7c1ad4741f8b5a3d470b0f4d113ec9fbeddd34`，合入 `5d63d67bef7840b3b84d1046bf2a71f5cb27adf4`，`R-213p` R1 `approve_with_notes` 0 P0 / 0 P1 / 4 P2，闭合 `M01`~`M06` + `N09`/`N11`）。
+  - **合入后全量串行实证**：7 份修改 `.rs` `rustfmt=0`、`cargo check -p workbench-app-nsh --bins --tests --locked` 0 告警、连续 3/3 轮多线程 **`380 passed; 0 failed`**、321 纯 crate 名（0 GPUI / 0 QuickJS）、与 Wave 2C 三路（`wo/214` `f9fb7479`、`wo/215` `50695787`、`wo/216` `64fb7fbf`）`git merge-tree --write-tree` 全部 0 冲突。
+  - **跨机接棒首步**：新派 `codex / office/cpa/gpt-6.3-astra / ultra`（`--watch true`，无 `--watch-timeout-ms`）对 `c99df9320ada109b0add5c827f96ce51e46e3949..5d63d67bef7840b3b84d1046bf2a71f5cb27adf4` 执行 **`F-Wave2B` Round 9 增量终审**（输出 `.workorders/F-Wave2B/AUDIT_REPORT_R9.md`）→ `Verdict: go` 后立即 `--no-ff` 合入 Wave 2C（`214`/`215`/`216`）并发起 `F-Wave2C` → Stage 3（`217` -> `218`）！详见 `.workorders/HANDOFF_20261226_WAVE2B_R8_CLOSURE.md`。
 
 ## 3. 自动态势快照（由 wo.mjs 自动刷新）
 <!-- AUTO_STATUS_START -->

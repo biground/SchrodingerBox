@@ -1,0 +1,43 @@
+{
+  "ticket": "213m",
+  "title": "F-Wave2B R5 全量 7 项 P1 阻塞项闭环 (G01~G07) 与关联边界收口 (H08~H12 + 测试锁校准)",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213m-wave2b-r5-batch-closure",
+  "base_sha": "5e69f552b3ca39503d280ac9663b10867e81b292",
+  "head_sha": "505028b44dfd3ec3afb54db106b4e1f4b3b3dfd9",
+  "merge_sha": "5ee841f5934f667ca992554c7dc4676336bdd257",
+  "merged_at": "2026-12-26T07:06:33+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2af3c9036-706",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2af606902-720",
+  "review_rounds": 2,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 2,
+  "review_report": ".workorders/213m/REVIEW_R2.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (369 passed; 0 failed)",
+    "integrated_test_runs": "3/3 passed (369 passed; 0 failed)",
+    "pure_crate_names": 321,
+    "gpui_crates": 0,
+    "quickjs_crates": 0
+  },
+  "modified_files": [
+    "crates/app-nsh/src/bridge/dispatch.rs",
+    "crates/app-nsh/src/bridge/pump.rs",
+    "crates/app-nsh/src/bridge/recovery.rs",
+    "crates/app-nsh/src/bridge/reducer.rs",
+    "crates/app-nsh/src/features/cards/tests.rs",
+    "crates/app-nsh/src/features/commands/import_modal.rs",
+    "crates/app-nsh/src/features/commands/mod.rs",
+    "crates/app-nsh/src/features/commands/tests.rs",
+    "crates/app-nsh/src/features/message_extras/tests.rs",
+    "crates/app-nsh/src/features/workspace/tests.rs",
+    "crates/app-nsh/src/store/mod.rs"
+  ]
+}

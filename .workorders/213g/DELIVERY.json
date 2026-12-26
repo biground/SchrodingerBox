@@ -1,0 +1,38 @@
+{
+  "ticket": "213g",
+  "title": "F-Wave2B R2 对话流与消息增强阻断项闭环 (B01/B02 消费端 + B06 + B07 + N01/N03/N04/N06)",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213g-wave2b-r2-transcript-extras-closure",
+  "base_sha": "24df62078d99b5d7c2c4329abcbb0bdf94a62b2f",
+  "head_sha": "2355094f1935e2abeaa4d791b237a61be436ee56",
+  "merge_sha": "dc8e53eb37b788434373450c5e32d5bf0c40a038",
+  "merged_at": "2026-12-26T03:21:40+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2ae8d3bea-604",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2aea23402-624",
+  "review_rounds": 1,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 4,
+  "review_report": ".workorders/213g/REVIEW_R1.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (324 passed; 0 failed)",
+    "post_merge_integrated_test_runs": "3/3 passed (332 passed; 0 failed @ dc8e53eb)"
+  },
+  "modified_files": [
+    "crates/app-nsh/src/features/message_extras/annotations.rs",
+    "crates/app-nsh/src/features/message_extras/mod.rs",
+    "crates/app-nsh/src/features/message_extras/preflight.rs",
+    "crates/app-nsh/src/features/message_extras/tests.rs",
+    "crates/app-nsh/src/features/transcript/coords.rs",
+    "crates/app-nsh/src/features/transcript/pagination.rs",
+    "crates/app-nsh/src/features/transcript/stream.rs",
+    "crates/app-nsh/src/features/transcript/tests.rs",
+    "crates/app-nsh/src/features/transcript/watch_notice.rs"
+  ]
+}

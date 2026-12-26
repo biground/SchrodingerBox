@@ -1,0 +1,38 @@
+{
+  "ticket": "213j",
+  "title": "F-Wave2B R3 右栏检视器/消息增强/对话流消费端加固闭环 (C02 211 侧 + D06/D07/D08/D09/D10/D11/D13)",
+  "status": "human_check",
+  "target_branch": "feat/nsh-migration",
+  "branch": "wo/213j-wave2b-r3-leaf-domains",
+  "base_sha": "dc8e53eb37b788434373450c5e32d5bf0c40a038",
+  "head_sha": "504e2d44ac444832caa578ea78a4ae35a3bfca7e",
+  "merge_sha": "b095a482bf5ce897f840d436cab147c3369d73c9",
+  "merged_at": "2026-12-26T04:13:20+08:00",
+  "builder_model": "agy/gemini-4-neon/high",
+  "builder_thread_id": "thr-1a2aec29554-637",
+  "reviewer_model": "pi/office/group/deepseek-flash/high",
+  "reviewer_thread_id": "thr-1a2aed292bc-648",
+  "review_rounds": 1,
+  "review_verdict": "approve_with_notes",
+  "review_p0": 0,
+  "review_p1": 0,
+  "review_p2": 5,
+  "review_report": ".workorders/213j/REVIEW_R1.md",
+  "verification": {
+    "rustfmt_exit": 0,
+    "cargo_check_warnings_app_nsh": 0,
+    "worktree_test_runs": "3/3 passed (340 passed; 0 failed)"
+  },
+  "modified_files": [
+    "crates/app-nsh/src/features/message_extras/annotations.rs",
+    "crates/app-nsh/src/features/message_extras/mod.rs",
+    "crates/app-nsh/src/features/message_extras/preflight.rs",
+    "crates/app-nsh/src/features/message_extras/prompt_rail.rs",
+    "crates/app-nsh/src/features/message_extras/tests.rs",
+    "crates/app-nsh/src/features/transcript/stream.rs",
+    "crates/app-nsh/src/features/transcript/tests.rs",
+    "crates/app-nsh/src/features/workspace/files_library.rs",
+    "crates/app-nsh/src/features/workspace/mod.rs",
+    "crates/app-nsh/src/features/workspace/tests.rs"
+  ]
+}

@@ -76,6 +76,7 @@
 | 074 | 阶段5b（V4-10～V4-13）：4项精选鹰角动效（R-074 approve_with_notes，d38c568 已合流 main，阶段5收官，待人工验收） | codex://threads/80adbaf3-c921-43a3-8037-6316a45b98cb | antigravity (gemini-4-hydrogen/high) | 12-17 14:28 |
 
 | 075 | 阶段6（V4-14）：v4 许愿机全量黑盒验收（BLACKBOX_VERDICT: PASS，main @ d38c568，405/405 单测，单/双窗 32.95/36.73 MiB，12/12 场景全绿，待人工最终签收） | codex://threads/91671c7c-4af6-47dd-b913-bffc1abe0a53 | pi (magpie/group/deepseek-v4.1-flash/high) | 12-17 15:37 |
+| 213f~213p | NSH Wave 2B R2~R8 闭环 11 单全部过 DeepSeek R-* 复审并合入 `feat/nsh-migration @ 5d63d67b`（380/380 × 3 单测、0 告警、0 GPUI/QuickJS，待人工验收 & 跨机接棒发起 `F-Wave2B` R9） | thread://thr-1a2affb94c1-769 | agy (gemini-4-neon/high) | 12-26 10:25 |
 
 ## 待办
 
