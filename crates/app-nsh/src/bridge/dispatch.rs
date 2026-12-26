@@ -540,6 +540,7 @@ pub fn request_manual_interaction_reconcile(ui: &UiStore, key: &SharedInteractio
                 target_local_seq: None,
                 generation,
             });
+            ui.clear_reopening_remote_without_selection();
             invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
             cancel_remote_pages_except(ui, None, true, "远端会话视图已切换或关闭，历史分页已取消");
             ui.notify_recovery_target(
@@ -1245,6 +1246,7 @@ fn clear_pending_create_if_matches(ui: &UiStore, command_id: u64) {
             }
         };
         if rolled_back {
+            ui.clear_reopening_remote_without_selection();
             let _ = prune_invalid_navigation_backpressure(ui);
         }
     }
@@ -3484,6 +3486,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 target_local_seq,
                 generation,
             });
+            ui.clear_reopening_remote_without_selection();
             // R2-04: switching active transcript invalidates in-flight/queued Transcript
             // pagination without disturbing LibraryInspector pagination.
             invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
@@ -3682,6 +3685,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 host_id: clean_host.clone(),
                 shared_workspace_id: clean_sw.clone(),
             });
+            ui.clear_reopening_remote_without_selection();
             // R2-03 / R2-05 / R2-04: invalidate Transcript pagination BEFORE cancelling stale
             // thread recovery reload so `recovery_target_hook` never promotes a deferred page for
             // the old session during the transition to blank NewThread.
@@ -4936,6 +4940,7 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
             // `build_submit_command` succeed so rejected/invalid submits never taint selection!
             if let Some(new_sel) = pending_new_selection {
                 *ui.latest_selection.borrow_mut() = Some(new_sel);
+                ui.clear_reopening_remote_without_selection();
                 let _ = prune_invalid_navigation_backpressure(ui);
             }
             let pending_create_id = pending_create.as_ref().map(|p| p.command_id());
@@ -5993,6 +5998,7 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
             target_local_seq: None,
             generation,
         });
+        ui.clear_reopening_remote_without_selection();
         invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
         ui.notify_recovery_target(Some(local_id.to_owned()), None, None);
         let _ = dispatch_navigation_command(
@@ -6028,6 +6034,7 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
             target_local_seq: None,
             generation,
         });
+        ui.clear_reopening_remote_without_selection();
         invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
         ui.notify_recovery_target(
             None,

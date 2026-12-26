@@ -65,6 +65,26 @@ use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::{ActivePageRequest, DirtyFlags, Origin, PageDirection, RowKey, UiStore};
 use crate::theme::{ToastTone, UiPreferences, current_theme_untracked};
 
+struct LocalPrefsTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: crate::theme::UiPreferences,
+}
+
+impl LocalPrefsTestGuard {
+    fn acquire() -> Self {
+        let lock = crate::theme::preferences::test_preferences_lock();
+        let saved = crate::theme::current_ui_preferences();
+        crate::theme::preferences::reset_test_ui_preferences(crate::theme::UiPreferences::default());
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for LocalPrefsTestGuard {
+    fn drop(&mut self) {
+        crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+    }
+}
+
 use super::coords::{
     OuterTranscriptSelection, StructuredAnnotationSelectionPayload, TranscriptViewportSnapshot,
     format_user_message_markdown, utf8_byte_to_utf16_unit, utf16_unit_to_utf8_byte,
@@ -5104,6 +5124,7 @@ fn wo213d_r3_p2_4_system_notice_and_watch_cards_remain_copyable_but_refuse_qab()
 
 #[test]
 fn wo213g_b01_b02_transcript_page_outcomes_isolation_and_terminal_cleanup() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::{CommandSendError, SendDisposition, SequencedEvent};
     use workbench_core::control::SubscriberFrame;
 

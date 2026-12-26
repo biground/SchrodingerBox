@@ -577,21 +577,13 @@ impl CardDomainStore {
         true
     }
 
-    /// Transitions matching interaction(s) to terminal `Settled` and clears draft buffers.
-    ///
-    /// Matches full `(host_id, shared_workspace_id, thread_id, interaction_id)` when
-    /// `shared_workspace_id` is provided (`P2-3`). When `shared_workspace_id` is `None`:
-    /// - Local (`host_id.is_none()`): strictly matches `k.shared_workspace_id.is_none()`.
-    /// - Remote (`host_id.is_some()`): matches keys with `k.shared_workspace_id.is_none()`, or
-    ///   uniquely settles the single matching `(host_id, thread_id, interaction_id)` entry
-    ///   without cross-settling distinct workspaces.
-    pub fn settle_interaction(
+    fn settle_card_local_with_keys(
         &self,
         host_id: Option<&str>,
         shared_workspace_id: Option<&str>,
         thread_id: &str,
         interaction_id: &str,
-    ) -> bool {
+    ) -> (bool, Vec<InteractionSubmissionKey>) {
         let mut changed = false;
         let matched_keys: Vec<InteractionSubmissionKey> = {
             let mut map = self.submissions.borrow_mut();
@@ -664,6 +656,52 @@ impl CardDomainStore {
             drafts.retain(|k, _| !key_matches_cleanup(k));
             changed |= drafts.len() != before;
         }
+        (changed, matched_keys)
+    }
+
+    /// Updates ONLY `CardDomainStore`-local submissions, approval notes, and question drafts
+    /// without invoking parent `UiStore::clear_interaction_*` (`K03`: parent `bridge::reducer`
+    /// is the sole `CoreEvent` writer for `UiStore` shared interaction locks).
+    pub(crate) fn settle_card_local_only(
+        &self,
+        host_id: Option<&str>,
+        shared_workspace_id: Option<&str>,
+        thread_id: &str,
+        interaction_id: &str,
+    ) -> bool {
+        let (changed, _) = self.settle_card_local_with_keys(
+            host_id,
+            shared_workspace_id,
+            thread_id,
+            interaction_id,
+        );
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    /// Transitions matching interaction(s) to terminal `Settled` and clears draft buffers.
+    ///
+    /// Matches full `(host_id, shared_workspace_id, thread_id, interaction_id)` when
+    /// `shared_workspace_id` is provided (`P2-3`). When `shared_workspace_id` is `None`:
+    /// - Local (`host_id.is_none()`): strictly matches `k.shared_workspace_id.is_none()`.
+    /// - Remote (`host_id.is_some()`): matches keys with `k.shared_workspace_id.is_none()`, or
+    ///   uniquely settles the single matching `(host_id, thread_id, interaction_id)` entry
+    ///   without cross-settling distinct workspaces.
+    pub fn settle_interaction(
+        &self,
+        host_id: Option<&str>,
+        shared_workspace_id: Option<&str>,
+        thread_id: &str,
+        interaction_id: &str,
+    ) -> bool {
+        let (changed, matched_keys) = self.settle_card_local_with_keys(
+            host_id,
+            shared_workspace_id,
+            thread_id,
+            interaction_id,
+        );
         if let Some(ui) = self.store.upgrade() {
             for k in &matched_keys {
                 let _ = ui.clear_interaction_submission(&k.to_shared_key());
@@ -1083,13 +1121,9 @@ pub fn install(cx: &FeatureCtx) {
             interaction_id,
             ..
         } => {
-            domain.settle_interaction(None, None, &updated_thread.id, interaction_id);
-            let _ = ui.clear_interaction_submissions_matching(
-                None,
-                None,
-                &updated_thread.id,
-                interaction_id,
-            );
+            // K03: parent `bridge::reducer` is the sole `CoreEvent` writer for `UiStore` shared
+            // interaction locks; 209 observer only updates card-local submissions/notes/drafts.
+            let _ = domain.settle_card_local_only(None, None, &updated_thread.id, interaction_id);
         }
         CoreEvent::RemoteInteractionResolved {
             host_id,
@@ -1101,13 +1135,7 @@ pub fn install(cx: &FeatureCtx) {
                 .resolved_remote_interaction_workspace(host_id, thread_id, interaction_id)
                 .flatten()
                 .or_else(|| resolve_unique_remote_workspace_id(ui, host_id, thread_id));
-            domain.settle_interaction(
-                Some(host_id.as_str()),
-                shared_ws.as_deref(),
-                thread_id,
-                interaction_id,
-            );
-            let _ = ui.clear_interaction_submissions_matching(
+            let _ = domain.settle_card_local_only(
                 Some(host_id.as_str()),
                 shared_ws.as_deref(),
                 thread_id,
